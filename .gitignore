@@ -18,3 +18,7 @@ desktop.ini
 .DS_Store
 Thumbs.db
 .vscode/
+
+# Test caches
+.pytest_cache/
+pytest-cache-files-*/

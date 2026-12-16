@@ -1,8 +1,16 @@
-from fastapi import FastAPI
+import logging
+
+import httpx
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from postgrest.exceptions import APIError
+from storage3.exceptions import StorageApiError
 
 from app.config import get_settings
+from app.routers import admin_complaints, complaints, incidents, integrations, notifications, users
 
+logger = logging.getLogger(__name__)
 settings = get_settings()
 
 app = FastAPI(
@@ -15,10 +23,24 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
-    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# Database/storage failures become a clean 502 (with CORS headers) instead of a crash.
+# The real error goes to the server log, not to the browser.
+@app.exception_handler(APIError)
+@app.exception_handler(StorageApiError)
+@app.exception_handler(httpx.HTTPError)
+def upstream_error(request: Request, error: Exception):
+    logger.error("Upstream error on %s %s: %s", request.method, request.url.path, error)
+    return JSONResponse(status_code=502, content={"detail": "The database service returned an error"})
+
+
+# Each member adds their routers here
+for module in (users, complaints, admin_complaints, incidents, notifications, integrations):
+    app.include_router(module.router, prefix="/api")
 
 
 @app.get("/")
