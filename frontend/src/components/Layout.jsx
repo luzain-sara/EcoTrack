@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
+import { Link, NavLink, Outlet, useLocation } from 'react-router-dom'
 import { useAuth } from '../context/auth'
 import { api } from '../lib/api'
 import { supabase } from '../lib/supabase'
@@ -52,12 +52,12 @@ function useUnreadCount(userId) {
 
 export default function Layout() {
   const { profile, logout } = useAuth()
-  const navigate = useNavigate()
   const unread = useUnreadCount(profile.id)
 
   async function handleLogout() {
     await logout()
-    navigate('/login')
+    // full reload, so the next person does not inherit this user's page or data
+    window.location.assign('/login')
   }
 
   const navClass = ({ isActive }) =>

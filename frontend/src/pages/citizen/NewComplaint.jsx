@@ -23,7 +23,10 @@ export default function NewComplaint() {
     if (values.description.trim().length < 10) return setError('Please describe the problem in at least 10 characters.')
     setBusy(true)
     const form = new FormData()
-    Object.entries(values).forEach(([key, value]) => value !== '' && form.append(key, value))
+    Object.entries(values).forEach(([key, value]) => {
+      if (key === 'bin_id' && values.category !== 'OVERFLOWING_BIN') return
+      if (value !== '') form.append(key, value)
+    })
     if (image) form.append('image', image)
     try {
       const { data } = await api.post('/complaints', form)

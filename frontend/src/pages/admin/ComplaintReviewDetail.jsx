@@ -19,7 +19,12 @@ function Actions({ complaint, busy, run }) {
   const reviewable = open || status === 'VERIFIED'
 
   const verify = (decision) => run(
-    () => api.post(`${url}/verify`, { decision, note: note || null, duplicate_of: duplicateOf || null }),
+    () => api.post(`${url}/verify`, {
+      decision,
+      // the typed text is only for the action it was typed for
+      note: decision === 'REJECTED' ? note : null,
+      duplicate_of: decision === 'DUPLICATE' ? duplicateOf : null,
+    }),
     () => { setNote(''); setDuplicateOf('') })
   const patch = (body, done) => run(() => api.patch(url, body), done)
 

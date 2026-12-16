@@ -1,16 +1,16 @@
-# React + Vite
+# SmartWaste Frontend (React + Vite + Tailwind)
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+```powershell
+cd frontend
+npm install
+copy .env.example .env      # then fill in real values (docs/SUPABASE_SETUP.md)
+npm run dev                 # http://localhost:5173
+```
 
-Currently, two official plugins are available:
+- `npm run build` - production build
+- `npm test` - renders every page with sample data and checks role restrictions
+- `npm run lint`
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
-
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and Oxlint's TypeScript related rules in your project.
+## Deploy (Vercel)
+Root directory `frontend`, framework Vite. Add `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`
+and `VITE_API_URL` (your Render URL). `vercel.json` already handles page refreshes.

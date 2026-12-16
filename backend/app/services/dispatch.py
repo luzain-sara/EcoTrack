@@ -8,6 +8,8 @@ Proposed contract (see docs/API.md):
   POST {url}/api/dispatch/requests                -> {request_id, status, recommended_truck}
   POST {url}/api/dispatch/requests/{id}/approve   -> {request_id, status}
 """
+from urllib.parse import quote
+
 import httpx
 from fastapi import HTTPException
 
@@ -57,7 +59,7 @@ class HttpDispatchClient:
         return result
 
     def approve(self, request_id: str) -> dict:
-        return self._post(f"/api/dispatch/requests/{request_id}/approve")
+        return self._post(f"/api/dispatch/requests/{quote(request_id, safe='')}/approve")
 
 
 def get_dispatch_client():

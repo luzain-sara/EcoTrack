@@ -16,7 +16,7 @@ export default function LocationFields({ values, onChange }) {
     onChange: (event) => onChange({ [name]: event.target.value }),
   })
 
-  function useGps() {
+  function findMe() {
     setGpsError('')
     if (!navigator.geolocation) return setGpsError('This browser cannot read your location. Tap the map instead.')
     setLocating(true)
@@ -35,7 +35,7 @@ export default function LocationFields({ values, onChange }) {
   return (
     <fieldset className="space-y-3">
       <legend className="label">Location *</legend>
-      <button type="button" className="btn-secondary w-full sm:w-auto" onClick={useGps} disabled={locating}>
+      <button type="button" className="btn-secondary w-full sm:w-auto" onClick={findMe} disabled={locating}>
         {locating ? 'Finding you…' : '📍 Use my current location'}
       </button>
       <Alert type="warning">{gpsError}</Alert>

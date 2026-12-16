@@ -39,10 +39,11 @@ def list_complaints(
         query = query.eq("category", category)
     if area and area.strip():
         query = query.ilike("area", f"%{area.strip()}%")
+    # the dates mean Indian calendar days
     if from_date:
-        query = query.gte("created_at", from_date.isoformat())
+        query = query.gte("created_at", f"{from_date.isoformat()}T00:00:00+05:30")
     if to_date:
-        query = query.lt("created_at", (to_date + timedelta(days=1)).isoformat())
+        query = query.lt("created_at", f"{(to_date + timedelta(days=1)).isoformat()}T00:00:00+05:30")
     try:
         result = query.order("created_at", desc=True).range(offset, offset + limit - 1).execute()
     except APIError as error:
