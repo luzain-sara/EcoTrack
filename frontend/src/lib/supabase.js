@@ -4,8 +4,7 @@ import { createClient } from '@supabase/supabase-js'
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL
 const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY
 
-if (!supabaseUrl || !supabaseAnonKey) {
-  console.error('Missing VITE_SUPABASE_URL or VITE_SUPABASE_ANON_KEY. Copy frontend/.env.example to frontend/.env')
-}
+export const isConfigured = Boolean(supabaseUrl && supabaseAnonKey)
 
-export const supabase = createClient(supabaseUrl ?? '', supabaseAnonKey ?? '')
+// null when .env is missing; App shows setup instructions instead of crashing
+export const supabase = isConfigured ? createClient(supabaseUrl, supabaseAnonKey) : null
