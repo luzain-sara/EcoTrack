@@ -18,8 +18,11 @@ class Settings(BaseSettings):
     dispatch_api_url: str = ""
     # Member 1 (smart bins). Empty -> built-in MOCK bin directory.
     bin_api_url: str = ""
-    # Shared secret for server-to-server calls between modules.
-    integration_api_key: str = ""
+    # Server-to-server secrets. Use a DIFFERENT value for each: a service that
+    # receives one of our outgoing keys must not be able to call us with it.
+    integration_api_key: str = ""  # incoming: Member 2 -> our collection-status callback
+    dispatch_api_key: str = ""     # outgoing: us -> Member 2
+    bin_api_key: str = ""          # outgoing: us -> Member 1
 
     # Anti-spam limits (per user, per hour)
     complaints_per_hour: int = 10

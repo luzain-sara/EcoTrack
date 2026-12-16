@@ -28,7 +28,7 @@ def get_bin(bin_id: str) -> dict | None:
     bin_id = bin_id.strip().upper()
     if settings.bin_api_url:
         try:
-            headers = {"X-Integration-Key": settings.integration_api_key}
+            headers = {"X-Integration-Key": settings.bin_api_key} if settings.bin_api_key else {}
             response = httpx.get(f"{settings.bin_api_url.rstrip('/')}/api/bins/{quote(bin_id, safe='')}",
                                  headers=headers, timeout=10)
             response.raise_for_status()

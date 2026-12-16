@@ -11,9 +11,10 @@
 --   * The React app talks to Supabase ONLY for login/registration (anon key).
 --   * All data reads/writes go through the FastAPI backend, which verifies the
 --     user's JWT, checks their role, and uses the service-role key.
---   * RLS is still enabled on every table as defence-in-depth: if anyone queries
---     Supabase directly with a user token (e.g. Member 1's dashboard or Realtime),
---     they only see rows they are allowed to see. No client-side writes are allowed.
+--   * With a user token, Supabase allows only reading your own profile and
+--     notifications (admins: all profiles). Everything else goes through the API.
+--   * RLS is also enabled on every table as defence-in-depth.
+--     No client-side writes are allowed.
 -- =====================================================================
 
 -- ---------------------------------------------------------------------
@@ -304,8 +305,13 @@ create index if not exists audit_logs_created_idx on public.audit_logs (created_
 -- GRANTS
 -- Grants decide which tables a role can reach; RLS decides which rows.
 --   anon          (not logged in) : nothing
---   authenticated (logged in)     : read only, filtered by RLS
+--   authenticated (logged in)     : read profiles and notifications only (RLS filtered)
 --   service_role  (FastAPI only)  : full access
+--
+-- Complaints and incidents contain staff-only columns (priority, unapproved truck,
+-- officer ids), and RLS cannot hide columns. So browsers get no direct access to
+-- them at all; they are read through the API, which returns only safe fields.
+-- The RLS policies below stay as a second lock in case a grant is ever added.
 -- =====================================================================
 do $$
 declare t text;
@@ -315,10 +321,13 @@ begin
                            'notifications', 'audit_logs']
   loop
     execute format('revoke all on table public.%I from anon, authenticated', t);
-    execute format('grant select on table public.%I to authenticated', t);
     execute format('grant select, insert, update, delete on table public.%I to service_role', t);
   end loop;
 end $$;
+
+-- profiles: lets any module check the logged-in user's role
+-- notifications: needed for Supabase Realtime in the browser
+grant select on table public.profiles, public.notifications to authenticated;
 
 grant usage on schema public to authenticated, service_role;
 grant usage, select on all sequences in schema public to service_role;
@@ -416,13 +425,13 @@ values
 on conflict (id) do nothing;
 
 -- =====================================================================
--- REALTIME — lets the frontend receive new notifications / complaint updates live.
+-- REALTIME — lets the frontend receive new notifications live.
 -- (RLS above still applies to Realtime subscribers.)
 -- =====================================================================
 do $$
 declare t text;
 begin
-  foreach t in array array['notifications', 'complaints']
+  foreach t in array array['notifications']
   loop
     if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
        and not exists (select 1 from pg_publication_tables

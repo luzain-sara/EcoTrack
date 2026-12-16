@@ -1,3 +1,4 @@
+import httpx
 import pytest
 
 from app.config import get_settings
@@ -211,6 +212,26 @@ def test_collection_callback(client):
     assert client.post(url, json={**body, "request_id": "other"}, headers=good).status_code == 409
     assert client.post(url, json=body, headers=good).json() == {"status": "RESOLVED"}
     assert client.post(url, json=body, headers=good).status_code == 200  # safe to repeat
+
+
+def test_outgoing_calls_never_carry_the_incoming_key(monkeypatch, db):
+    from app.services import bins, dispatch
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "bin_api_url", "https://bins.invalid")
+    monkeypatch.setattr(settings, "bin_api_key", "bin-key")
+    monkeypatch.setattr(settings, "dispatch_api_url", "https://trucks.invalid")
+    monkeypatch.setattr(settings, "dispatch_api_key", "truck-key")
+    sent = []
+
+    def fake_get(url, headers, timeout):
+        sent.append(headers)
+        raise httpx.ConnectError("offline")
+
+    monkeypatch.setattr(bins.httpx, "get", fake_get)
+    assert bins.get_bin("BIN-001") is None
+    assert sent == [{"X-Integration-Key": "bin-key"}]
+    assert dispatch.get_dispatch_client().headers == {"X-Integration-Key": "truck-key"}
 
 
 # ---------------------------------------------------------------- incidents

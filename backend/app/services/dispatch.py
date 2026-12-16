@@ -63,5 +63,5 @@ class HttpDispatchClient:
 def get_dispatch_client():
     settings = get_settings()
     if settings.dispatch_api_url:
-        return HttpDispatchClient(settings.dispatch_api_url, settings.integration_api_key)
+        return HttpDispatchClient(settings.dispatch_api_url, settings.dispatch_api_key)
     return MockDispatchClient()
