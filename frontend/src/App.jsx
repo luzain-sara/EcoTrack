@@ -31,6 +31,44 @@ function Home() {
   return <Dashboard />
 }
 
+export function AppRoutes() {
+  return (
+    <Routes>
+      <Route path="/login" element={<Login />} />
+      <Route path="/register" element={<Register />} />
+
+      {/* any logged-in user */}
+      <Route element={<ProtectedRoute />}>
+        <Route element={<Layout />}>
+          <Route path="/" element={<Home />} />
+          <Route path="/notifications" element={<Notifications />} />
+          <Route path="/profile" element={<Profile />} />
+          <Route path="*" element={<Empty>Page not found. <Link className="link" to="/">Go home</Link></Empty>} />
+
+          <Route element={<ProtectedRoute roles={['citizen']} />}>
+            <Route path="/complaints" element={<MyComplaints />} />
+            <Route path="/complaints/new" element={<NewComplaint />} />
+            <Route path="/complaints/:id" element={<ComplaintDetail />} />
+            <Route path="/incidents" element={<MyIncidents />} />
+            <Route path="/incidents/new" element={<ReportIncident />} />
+            <Route path="/incidents/:id" element={<IncidentDetail />} />
+          </Route>
+
+          <Route element={<ProtectedRoute roles={['admin']} />}>
+            <Route path="/admin/complaints" element={<ComplaintReview />} />
+            <Route path="/admin/complaints/:id" element={<ComplaintReviewDetail />} />
+          </Route>
+
+          <Route element={<ProtectedRoute roles={['admin']} officerOnly />}>
+            <Route path="/admin/incidents" element={<IncidentReview />} />
+            <Route path="/admin/incidents/:id" element={<IncidentReviewDetail />} />
+          </Route>
+        </Route>
+      </Route>
+    </Routes>
+  )
+}
+
 export default function App() {
   if (!isConfigured) {
     return (
@@ -46,39 +84,7 @@ export default function App() {
   return (
     <AuthProvider>
       <BrowserRouter>
-        <Routes>
-          <Route path="/login" element={<Login />} />
-          <Route path="/register" element={<Register />} />
-
-          {/* any logged-in user */}
-          <Route element={<ProtectedRoute />}>
-            <Route element={<Layout />}>
-              <Route path="/" element={<Home />} />
-              <Route path="/notifications" element={<Notifications />} />
-              <Route path="/profile" element={<Profile />} />
-              <Route path="*" element={<Empty>Page not found. <Link className="link" to="/">Go home</Link></Empty>} />
-
-              <Route element={<ProtectedRoute roles={['citizen']} />}>
-                <Route path="/complaints" element={<MyComplaints />} />
-                <Route path="/complaints/new" element={<NewComplaint />} />
-                <Route path="/complaints/:id" element={<ComplaintDetail />} />
-                <Route path="/incidents" element={<MyIncidents />} />
-                <Route path="/incidents/new" element={<ReportIncident />} />
-                <Route path="/incidents/:id" element={<IncidentDetail />} />
-              </Route>
-
-              <Route element={<ProtectedRoute roles={['admin']} />}>
-                <Route path="/admin/complaints" element={<ComplaintReview />} />
-                <Route path="/admin/complaints/:id" element={<ComplaintReviewDetail />} />
-              </Route>
-
-              <Route element={<ProtectedRoute roles={['admin']} officerOnly />}>
-                <Route path="/admin/incidents" element={<IncidentReview />} />
-                <Route path="/admin/incidents/:id" element={<IncidentReviewDetail />} />
-              </Route>
-            </Route>
-          </Route>
-        </Routes>
+        <AppRoutes />
       </BrowserRouter>
     </AuthProvider>
   )
