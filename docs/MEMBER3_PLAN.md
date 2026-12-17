@@ -44,6 +44,19 @@ supabase/           migrations/ and tests/
 
 `users` from the brief is called `profiles` so it does not clash with Supabase's `auth.users`.
 
+## Repository snapshot (checked 2026-12-17)
+- `origin/main` and `origin/feature/truck-dispatch` both point at the initial README commit
+  (`c5139ae`). No Member 1 branch exists on the remote. No other member has pushed backend APIs,
+  tables, migrations or frontend code yet, so there was nothing to merge and nothing in conflict.
+- Consequence: the bin and dispatch integrations are still **mock adapters** (`services/bins.py`,
+  `services/dispatch.py`), labelled as mock in the UI. Real calls start when `BIN_API_URL` /
+  `DISPATCH_API_URL` are set; the contracts are in [API.md](API.md).
+- The only Supabase project visible to the author's account was an unrelated, inactive one, so no
+  shared EcoTrack project exists yet and the migration has not been run on real Supabase.
+- Re-check `git fetch --all` and the schema query in [SUPABASE_SETUP.md](SUPABASE_SETUP.md) step 2
+  before running the migration: if a teammate has added `profiles`, `complaints`, `incidents` or
+  `notifications` tables by then, agree on one schema first.
+
 ## Status
 
 ### Built
