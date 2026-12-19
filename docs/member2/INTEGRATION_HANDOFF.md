@@ -1,0 +1,46 @@
+# Integration Handoff — Member 2 (Fleet, GPS, Dispatch, Driver Portal)
+
+**Status: PROPOSAL for Member 1 and Member 3. Nothing below is implemented yet.** Full detail: `API_CONTRACT.md`. Please reply with objections before Phase 2 (approx. +5 h from approval).
+
+## TL;DR
+- I keep **Member 3's contract exactly as already written in their code** (`POST /api/dispatch/requests`, `POST …/{request_id}/approve` with no body, callback `POST /api/integrations/collection-status`). No `/v1`; changes are additive only.
+- My code lives in the **same FastAPI app** under `backend/app/fleet/` and the same React app under `pages/fleet`, `pages/driver`. New DB tables are prefixed `fleet_` in `supabase/migrations/002_member2_fleet_dispatch.sql` (needs your migration 001 first).
+- I identify your records only by an external string id (`source_id`). I never read your tables; you never read mine.
+
+## Member 3 (complaints / auth / incidents)
+**You can start without changes** — set `DISPATCH_API_URL` to the app's own base URL and `DISPATCH_API_KEY` (your existing setting); your payload is accepted unchanged. **But three changes are required for a robust flow** (found in QA review against your code): **M3-R1** surface my approve `409 detail` and clear/re-ask the stored truck on failure (today `request_dispatch` never re-asks once `assigned_truck_info` is set, so a failed approve strands the complaint); **M3-R3** call `…/cancel` when rejecting/duplicating a dispatched complaint; **M3-R2 (recommended)** send `{"truck_id": assigned_truck_id}` when approving so the truck shown is the truck reserved. Also: the callback schema is frozen exactly to your `CollectionStatusUpdate` and `notes` will be a template ("Collected by truck TR-002"), never raw driver text.
+
+What I send you (existing contract): `POST /api/integrations/collection-status` `{source_id, request_id, status: IN_PROGRESS|COLLECTED, notes}` with `X-Integration-Key = INTEGRATION_API_KEY`. `request_id` (`DR-…`) never changes for a given complaint, so your `dispatch_request_id` check keeps working.
+
+Requests (all optional, in priority order):
+1. **(Required, M3-R1) Show my 409 detail and allow re-dispatch.** Approval can return `409` with `{"detail": "...", "code": "INSUFFICIENT_CAPACITY"}` (capacity was taken between recommendation and approval). Your `HttpDispatchClient` turns every non-2xx into a 502 and your complaint keeps the stale truck.
+2. **(Optional) Accept `status: "ASSIGNED"`** in `/integrations/collection-status`. Until then my first approval of a complaint request must come from your flow (a dashboard JWT approval is refused with `APPROVAL_VIA_SOURCE_REQUIRED`); re-approval after a cancelled/declined assignment is allowed from my dashboard.
+3. **Send `estimated_quantity_kg`** (number, optional). Without it I use category defaults (e.g. OVERFLOWING_BIN 120 kg, ROAD_DUMPING 200 kg).
+4. **(Required, M3-R3) Call `POST /api/dispatch/requests/{id}/cancel`** `{reason}` when you reject/duplicate a complaint after a recommendation or approval (new endpoint; releases any reserved capacity). Also **(M3-R2, recommended)** send `{"truck_id": assigned_truck_id}` when approving.
+5. Serious-incident categories are **rejected with 422** if they ever reach me (`SUSPICIOUS_OBJECT, POSSIBLE_HUMAN_REMAINS, BIOMEDICAL_WASTE, CHEMICAL_HAZARD`). `HAZARDOUS_WASTE` is accepted as normal waste but only goes to trucks flagged hazardous-capable.
+6. Auth/roles: I reuse your `get_current_user`, `profiles.role` (`admin` for dashboard, `driver` for driver portal), and `audit_logs`. I will edit **only**: `main.py` (one include line), `.env.example` (append block), `App.jsx` and `Layout.jsx` (add routes/nav, replace the driver placeholder). Tell me if you're mid-edit on those.
+
+Behavioural notes: recommendations **never reserve capacity**; approval reserves it atomically. If no truck fits you get `200` with `recommended_truck: null` (as you specified) and can ask again.
+
+## Member 1 (smart bins / municipal dashboard)
+Create a collection requirement when a bin is full:
+```
+POST /api/dispatch/requests        X-Integration-Key: <FLEET_MEMBER1_KEY>   (I will generate a placeholder in .env.example)
+{ "source": "SMART_BIN", "source_id": "BIN-017", "reference": "BIN-017",
+  "latitude": 12.9784, "longitude": 77.6408, "category": "OVERFLOWING_BIN",
+  "priority": "HIGH", "estimated_quantity_kg": 120, "area": "Indiranagar" }
+```
+- Repeating the call for the same `source_id` is safe while the request is open (same `request_id`, no duplicate). After it is `COLLECTED`, a new POST for the same bin creates a **new** request (bins refill). Your key is scoped to `SMART_BIN` requests.
+- Read status: `GET /api/dispatch/requests?source=SMART_BIN&source_id=BIN-017` → `status` (`OPEN, PENDING_APPROVAL, NO_TRUCK_AVAILABLE, ASSIGNED, IN_PROGRESS, COLLECTED, CANCELLED`), assigned truck/driver, timestamps.
+- Dashboard embed: you can mount `frontend/src/pages/fleet/FleetDashboard.jsx` for admins, or call `GET /api/fleet/overview` (admin JWT). Please don't query `fleet_*` tables directly (RLS blocks the browser anyway).
+- Question: do you want a **push** instead of polling? If so give me a URL + key; I'd send the same payload as the Member 3 callback.
+- You do not exist on the remote yet, so I test with a mock caller; nothing in my code imports your code.
+
+## Shared conventions
+- Errors: `{"detail": "...", "code": "SOME_CODE"}` (your existing `detail` handling keeps working).
+- Times UTC ISO-8601 `Z`; weights in kg; coordinates WGS-84.
+- Keys: separate secret per direction, header `X-Integration-Key`.
+- Environment keys I add (placeholders only, no secrets): `FLEET_MEMBER1_KEY`, `GPS_STALE_AFTER_SECONDS` (120), `MAX_ACTIVE_ASSIGNMENTS` (3), `ROUTING_TIMEOUT_SECONDS` (2), `OSRM_BASE_URL` (empty = straight-line only), `DEMO_MODE` (false).
+
+## Questions I need answered
+1. M3: OK with requests 1–4? 2. M1: polling OK? Which fields do you want in the status? 3. Who creates the shared Supabase project and runs migration 001 (needed before I can test on real Supabase)? 4. Is `rach-m3` the branch I should build on, or is a PR to `main` coming first?

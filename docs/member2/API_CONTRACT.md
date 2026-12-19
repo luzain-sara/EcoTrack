@@ -1,0 +1,228 @@
+# Member 2 — API Contract (v1, proposed)
+
+Status: **Phase 0 draft — nothing here is implemented yet.** Base path `/api` on the shared FastAPI app; interactive docs will appear at `/docs` (FastAPI OpenAPI) once built.
+
+## 0. Conventions
+- **Versioning:** no `/v1` prefix. Member 3's code already hard-codes `/api/dispatch/requests…` **[VERIFIED]**. The contract is **additive-only**: new optional request fields, new response fields, new endpoints. Removing/renaming/changing the meaning of a field requires a new path and agreement with the consumer. Consumers must ignore unknown response fields.
+- **Times:** UTC ISO-8601 with `Z` (`2026-12-19T09:30:00Z`). **Weights:** kg, number, ≤ 2 decimals. **Coordinates:** WGS-84 decimal degrees (`latitude` −90..90, `longitude` −180..180).
+- **IDs:** `request_id` = `DR-<n>` (stable for the life of a request, including cancel/re-open). `truck_id` = truck code `TR-001`. Assignment/assistance ids are UUIDs. Callers never see internal truck UUIDs.
+- **Error body** (compatible with Member 3's `{"detail": ...}` **[VERIFIED]**, with one additive field):
+  ```json
+  { "detail": "Truck TR-001 has 50 kg free but this collection needs 180 kg.", "code": "INSUFFICIENT_CAPACITY", "extra": { "available_kg": 50, "required_kg": 180 } }
+  ```
+  Framework validation errors keep FastAPI's shape (`detail` is a list) and get `code: "VALIDATION_ERROR"`.
+- **Auth schemes:** `JWT` = Supabase access token `Authorization: Bearer …` (role from `profiles`); `KEY` = header `X-Integration-Key`.
+- **No-truck is not an error:** HTTP 200 with `recommended_truck: null`.
+
+## 1. Authentication matrix
+| Endpoint group | Allowed callers |
+|---|---|
+| `POST /dispatch/requests`, `GET /dispatch/requests*` | `KEY` (Member 3 / Member 1) **or** `JWT admin` |
+| `POST /dispatch/requests/{id}/recommendation` | `KEY` or `JWT admin` |
+| `POST /dispatch/requests/{id}/approve` | `KEY` (Member 3) or `JWT admin` |
+| `POST /dispatch/requests/{id}/cancel` | `KEY` or `JWT admin` |
+| `/fleet/*` | `JWT admin` (GPS ingest also `KEY` for hardware/simulator) |
+| `/driver/*` | `JWT driver` only (admins get 403) |
+| `/fleet/simulator/*`, `/fleet/demo/*` | `JWT admin` **and** `DEMO_MODE=true` (else 404) |
+
+Keys: Member 3 → me uses their existing `DISPATCH_API_KEY` (scope: `CITIZEN_COMPLAINT` requests only); me → Member 3 uses their `INTEGRATION_API_KEY`; Member 1 → me uses a separate `FLEET_MEMBER1_KEY` (scope: `SMART_BIN` only); hardware/simulator GPS uses `FLEET_GPS_KEY` (location ingest only). A key can read/list only requests of its own source type. An unset key never authenticates anything; if no key is configured the route returns `503`. Different secret per direction **[VERIFIED convention]**.
+
+## 2. Dispatch requests (Member 1 / Member 3 / dashboard)
+
+### POST `/api/dispatch/requests` — create (idempotent) and get a recommendation
+Request (fields marked **NEW** are additive and optional; Member 3's current payload is valid as-is **[VERIFIED]**):
+```json
+{
+  "source": "CITIZEN_COMPLAINT",
+  "source_id": "5b1f7c2e-1d0a-4c1e-9d3f-0a1b2c3d4e5f",
+  "reference": "BLR-CMP-1024",
+  "latitude": 12.9784,
+  "longitude": 77.6408,
+  "category": "OVERFLOWING_BIN",
+  "priority": "MEDIUM",
+  "estimated_quantity_kg": 180,
+  "area": "Indiranagar",
+  "address": "100 Feet Road, Indiranagar"
+}
+```
+| Field | Type | Rules |
+|---|---|---|
+| `source` | enum | `SMART_BIN`, `CITIZEN_COMPLAINT` (`DRIVER_ASSISTANCE` is internal; rejected `422` if sent by clients) |
+| `source_id` | string 1–64 | external id; **idempotency key together with `source`** |
+| `reference` | string ≤ 64, optional | human id for display |
+| `latitude`, `longitude` | number | range-checked |
+| `category` | enum | `OVERFLOWING_BIN, UNCOLLECTED_GARBAGE, MISSED_COLLECTION, ILLEGAL_DUMPING, ROAD_DUMPING, HAZARDOUS_WASTE, OTHER`. Serious-incident values (`SUSPICIOUS_OBJECT, POSSIBLE_HUMAN_REMAINS, BIOMEDICAL_WASTE, CHEMICAL_HAZARD`) → `422 SERIOUS_INCIDENT_NOT_DISPATCHABLE` |
+| `priority` | `LOW|MEDIUM|HIGH` | default `MEDIUM` |
+| `estimated_quantity_kg` **NEW** | number 1–2000, optional | else category default, reported in `estimated_quantity_source` |
+| `area`, `address` **NEW** | string, optional | display only |
+
+Response `201` (new) or `200` (existing request returned and recommendation refreshed):
+```json
+{
+  "request_id": "DR-5001",
+  "status": "PENDING_APPROVAL",
+  "is_new": true,
+  "estimated_quantity_kg": 180,
+  "estimated_quantity_source": "PROVIDED",
+  "recommended_truck": {
+    "truck_id": "TR-002",
+    "registration": "KA-01-FD-0002",
+    "driver_name": "Demo Driver 2",
+    "distance_km": 1.08,
+    "eta_minutes": 3,
+    "available_capacity_kg": 200,
+    "available_after_kg": 20,
+    "score": 8.25,
+    "reasons": [
+      "Closest eligible truck: about 3 min (1.1 km, straight-line estimate)",
+      "Has 200 kg free; this job needs 180 kg, leaving 20 kg",
+      "Carries 1 other active task (+3 min workload penalty)",
+      "Would be left with under 10% free capacity (+2 min penalty)"
+    ]
+  },
+  "candidates": [ { "truck_id": "TR-002", "rank": 1, "score": 8.25, "...": "same shape as recommended_truck" },
+                  { "truck_id": "TR-003", "rank": 2, "score": 11.23, "...": "..." } ],
+  "rejected": [
+    { "truck_id": "TR-001", "reasons": [ { "code": "INSUFFICIENT_CAPACITY",
+        "message": "Needs 180 kg but only 50 kg free (500 max − 450 load − 0 reserved)" } ] }
+  ],
+  "routing_method": "STRAIGHT_LINE_ESTIMATE",
+  "routing_fallback_reason": null,
+  "recommended_at": "2026-12-19T09:30:00Z"
+}
+```
+Compatibility with Member 3: `request_id`, `status`, and `recommended_truck.{truck_id, registration, driver_name, distance_km, available_capacity_kg, eta_minutes}` are exactly the fields they read **[VERIFIED]**. `eta_minutes` is rounded to an integer for them (the exact value is in `score` inputs). **No truck:** `"status":"NO_TRUCK_AVAILABLE","recommended_truck":null`, `rejected` lists every truck with reasons.
+**Idempotency:** same `(source, source_id)` ⇒ same `request_id`, no duplicate row. Terminal handling: `CANCELLED` ⇒ re-opened (`is_new:false`, audited); `COLLECTED` ⇒ `409 REQUEST_ALREADY_COLLECTED` for `CITIZEN_COMPLAINT`, but for `SMART_BIN` a **new** request (new `request_id`) is created because the bin can fill again; `ASSIGNED/IN_PROGRESS` ⇒ `200` with current status and **no** new recommendation (`recommended_truck` = the assigned truck). Body differences on a repeat call (e.g. changed weight) update the request only while it is `OPEN/PENDING_APPROVAL/NO_TRUCK_AVAILABLE`.
+
+### POST `/api/dispatch/requests/{request_id}/recommendation` — refresh
+No body. Recomputes ranking against live data; never reserves. Same response shape. Allowed in `OPEN, PENDING_APPROVAL, NO_TRUCK_AVAILABLE`; otherwise `409 REQUEST_NOT_APPROVABLE`.
+
+### POST `/api/dispatch/requests/{request_id}/approve` — approve and reserve (atomic)
+Member 3 calls this **with no body** **[VERIFIED]** → the **quoted truck** (the one last returned to a key caller; response field `recommendation_version` identifies it) is reserved; if it is no longer eligible the call fails `409` — **no other truck is ever substituted**. Dashboard refreshes do not change the quoted truck. Optional body (additive; Member 3 is asked to send `truck_id`, requirement M3-R2):
+```json
+{ "truck_id": "TR-003", "approved_by": "profile-uuid-or-email-of-officer" }
+```
+`truck_id` lets the dashboard approve a listed alternative; `approved_by` is recorded as *caller-asserted* when the call uses `KEY`. With `JWT admin` the identity is taken from the token and `approved_by` is ignored.
+Response `200`:
+```json
+{ "request_id": "DR-5001", "status": "ASSIGNED", "idempotent_replay": false,
+  "assignment": { "id": "uuid", "truck_id": "TR-002", "status": "ASSIGNED", "reserved_kg": 180 },
+  "truck": { "truck_id": "TR-002", "current_load_kg": 200, "reserved_kg": 280, "available_capacity_kg": 20 } }
+```
+(Member 3 ignores the body apart from 2xx **[VERIFIED]**.) Revalidation happens inside the database transaction (PRD BR-05). Errors `409`: `INSUFFICIENT_CAPACITY`, `TRUCK_NOT_ELIGIBLE` (extra lists failing reason codes), `ALREADY_ASSIGNED`, `REQUEST_NOT_APPROVABLE`, `NO_RECOMMENDATION`. The system **never substitutes a different truck silently**.
+**Idempotency:** repeating approve for the same truck returns the same assignment with `idempotent_replay:true`; a different truck → `409 ALREADY_ASSIGNED`.
+**Who may approve:** for `CITIZEN_COMPLAINT` requests the *first* approval must come with the source key (Member 3's flow); an admin JWT may approve only a **re-approval** after an assignment was cancelled/declined, otherwise `403 APPROVAL_VIA_SOURCE_REQUIRED` (architecture R5, BR-15). `SMART_BIN` and driver-assistance requests are approved from the dashboard (JWT) or by the Member 1 key.
+
+### POST `/api/dispatch/requests/{request_id}/cancel` — cancel (NEW endpoint, proposed to close Member 3's noted gap)
+```json
+{ "reason": "Complaint rejected after recommendation", "cancelled_by": "optional asserted id" }
+```
+Cancels the request and any active assignment; releases reserved capacity exactly once. Response `200 { "request_id", "status": "CANCELLED", "released_kg": 180 }`. Repeating returns `200` with `released_kg: 0`. `409 REQUEST_ALREADY_COLLECTED` if collected.
+
+### GET `/api/dispatch/requests/{request_id}` — status (Member 1 / Member 3 polling)
+```json
+{
+  "request_id": "DR-5001", "source": "CITIZEN_COMPLAINT", "source_id": "5b1f…", "reference": "BLR-CMP-1024",
+  "status": "IN_PROGRESS", "estimated_quantity_kg": 180, "actual_quantity_kg": null,
+  "assignment": { "id": "uuid", "status": "EN_ROUTE", "truck_id": "TR-002", "registration": "KA-01-FD-0002",
+                  "driver_name": "Demo Driver 2", "assigned_at": "…Z", "en_route_at": "…Z", "arrived_at": null, "completed_at": null },
+  "history": [ { "at": "…Z", "event": "ASSIGNMENT_APPROVED", "actor_kind": "USER", "details": {} } ],
+  "created_at": "…Z", "updated_at": "…Z"
+}
+```
+Lookup by external id: `GET /api/dispatch/requests?source=SMART_BIN&source_id=BIN-017` → `{ "items": [ …same shape, without history ], "total": n }`. Other filters: `status`, `limit` (≤100), `offset`.
+
+## 3. Outbound callback to Member 3 (existing contract, unchanged)
+After the database commit, for `CITIZEN_COMPLAINT` requests only, I call Member 3's `POST /api/integrations/collection-status` with `X-Integration-Key` **[VERIFIED endpoint]**:
+```json
+{ "source_id": "5b1f…", "request_id": "DR-5001", "status": "IN_PROGRESS", "notes": "" }
+```
+`status`: `IN_PROGRESS` when the driver sets en-route, `COLLECTED` on completion. **The payload is frozen exactly to these four fields** (their model forbids extras; `notes` ≤ 1000 chars) and `notes` is a **template** such as `"Collected by truck TR-002"` — raw driver text is never forwarded (their service copies `notes` into the citizen's notification). `COLLECTED` is **deferred** while a leftover child request is open and sent when the chain is collected. Their handler checks `request_id` equals the complaint's stored `dispatch_request_id` ⇒ **`request_id` must never change** (guaranteed, including re-open; the DR sequence is never reset). Delivery failure never rolls back my state: `callback_pending` is set inside the transition's transaction, the sender always sends the *latest* state and clears the field with compare-and-clear, and retries happen via a background task after driver actions and `POST /api/dispatch/callbacks/retry` (admin/KEY) — never inside a GET. Target URL is configurable (`COLLECTION_STATUS_URL`, default loopback `http://127.0.0.1:$PORT`). `409` from their side (e.g. complaint not yet `ASSIGNED`) is logged and surfaced on the dashboard.
+`SMART_BIN` requests: no push in P0; Member 1 polls `GET /dispatch/requests`. If Member 1 wants a push, I will send the same payload to a URL they provide (**open decision D4**).
+
+## 4. Fleet (admin dashboard) — `JWT admin`
+| Method & path | Purpose |
+|---|---|
+| `GET /fleet/overview` | One poll for the dashboard: `{ generated_at, summary:{trucks, by_status, total_capacity_kg, total_load_kg, total_reserved_kg, utilization_pct, stale_gps_count}, trucks:[Truck], open_requests:[RequestSummary], active_assignments:[AssignmentSummary], open_assistance:[Assistance], callbacks_failing:n }` |
+| `GET /fleet/trucks` · `POST /fleet/trucks` | list · create (`truck_code, registration, max_capacity_kg, waste_types?, home_area?, driver_id?`) → `409 DUPLICATE_TRUCK` |
+| `GET /fleet/trucks/{truck_id}` | one truck + active assignments |
+| `PATCH /fleet/trucks/{truck_id}` | `status`, `driver_id`, `waste_types`, `max_capacity_kg` (cannot drop below load+reserved → `409`). Leaving `ACTIVE` with active assignments → `409 TRUCK_HAS_ACTIVE_ASSIGNMENTS` unless `"cancel_assignments": true` |
+| `POST /fleet/trucks/{truck_id}/load-adjustment` | `{ "new_load_kg": 0, "reason": "Unloaded at depot" }` (or `delta_kg`); `409 LOAD_EXCEEDS_CAPACITY` |
+| `POST /fleet/trucks/{truck_id}/location` | GPS ingest (admin/simulator/`KEY`), body below |
+| `GET /fleet/trucks/{truck_id}/locations?limit=50` | recent track |
+| `GET /fleet/assignments?status=&truck_id=` · `GET /fleet/assignments/{id}` | progress / history |
+| `POST /fleet/assignments/{id}/cancel` | `{ "reason": "…" }` → releases; request returns to `OPEN` and a fresh recommendation is attached (`reassignment_suggestion`) — **a new approval is still required** |
+| `GET /fleet/assistance-requests?status=OPEN` · `POST /fleet/assistance-requests/{id}/dismiss` | driver assistance queue |
+| `POST /fleet/simulator/tick` · `POST /fleet/demo/reset` | `DEMO_MODE` only: move/heartbeat trucks; reload seed |
+
+**GPS body** (also used by `POST /driver/location`):
+```json
+{ "latitude": 12.9805, "longitude": 77.6340, "recorded_at": "2026-12-19T09:29:58Z", "source": "SIMULATOR" }
+```
+`source` ∈ `SIMULATOR | DRIVER_PHONE | API`; `recorded_at` optional (defaults to server time). Responses: `200 {"accepted": true, "freshness": "FRESH"}` · `200 {"accepted": false, "reason": "OUT_OF_ORDER", "last_recorded_at": "…Z"}` (not an error, so streaming clients don't retry) · `422 INVALID_COORDINATES` · `422 TIMESTAMP_IN_FUTURE` (> now + 60 s).
+
+**Truck object:**
+```json
+{ "truck_id": "TR-002", "registration": "KA-01-FD-0002", "status": "ACTIVE", "activity": "IDLE",
+  "max_capacity_kg": 500, "current_load_kg": 200, "reserved_kg": 100, "available_capacity_kg": 200, "utilization_pct": 40, "committed_pct": 60,
+  "waste_types": ["GENERAL"], "home_area": "Ulsoor",
+  "driver": { "id": "uuid", "name": "Demo Driver 2" },
+  "location": { "latitude": 12.9805, "longitude": 77.6340, "recorded_at": "…Z", "age_seconds": 12, "freshness": "FRESH", "source": "SIMULATOR" },
+  "active_assignments": 1 }
+```
+`activity` ∈ `IDLE | EN_ROUTE | AT_SITE` (derived). `freshness` ∈ `FRESH | STALE | NO_FIX`.
+
+## 5. Driver portal — `JWT driver`
+| Method & path | Purpose |
+|---|---|
+| `GET /driver/me` | `{ driver:{id,name}, truck: Truck|null, tasks:[Task], open_assistance:[…] }` — `truck:null` ⇒ "no truck assigned" empty state |
+| `GET /driver/assignments/{id}` | one task (404 if not on my truck) |
+| `POST /driver/assignments/{id}/accept` · `/decline` (`{reason}`) · `/en-route` · `/arrive` | lifecycle |
+| `POST /driver/assignments/{id}/complete` | `{ "actual_kg": 175, "leftover_kg": 0, "note": "" }` → `409 LOAD_EXCEEDS_CAPACITY` (`extra.max_actual_kg`) when it would not fit |
+| `POST /driver/assistance` | `{ "assignment_id": "uuid", "kind": "EXTRA_WASTE", "estimated_extra_kg": 180, "note": "Garbage outside the bin" }`. `EXTRA_WASTE` / `TRUCK_FULL` (kg > 0) auto-create a linked `DRIVER_ASSISTANCE` request with a ready recommendation for staff; `BREAKDOWN` / `OTHER` only notify staff. Never changes existing assignments |
+| `POST /driver/location` | GPS (own truck only) |
+| `POST /driver/truck/unload` | `{ "new_load_kg": 0 }` own truck, audited |
+
+**Task object:** `{ "id", "request_id", "status", "reserved_kg", "category", "priority", "address", "area", "latitude", "longitude", "navigation": { "google_maps_url": "https://www.google.com/maps/dir/?api=1&destination=12.9784,77.6408", "geo_uri": "geo:12.9784,77.6408" }, "assigned_at", … }`. It contains no citizen data, no incident data, no other trucks.
+Transitions are table-driven; illegal ones return `409 INVALID_TRANSITION`.
+
+## 6. Error codes
+| HTTP | `code` | Meaning |
+|---|---|---|
+| 401 | `UNAUTHENTICATED` / `INVALID_INTEGRATION_KEY` | missing/invalid token or key |
+| 403 | `FORBIDDEN` · `APPROVAL_VIA_SOURCE_REQUIRED` | wrong role (e.g. admin on driver routes) · first approval of a complaint request attempted with a JWT |
+| 404 | `NOT_FOUND` | unknown **or not yours** (drivers) |
+| 409 | `INSUFFICIENT_CAPACITY` · `TRUCK_NOT_ELIGIBLE` · `ALREADY_ASSIGNED` · `REQUEST_NOT_APPROVABLE` · `REQUEST_ALREADY_COLLECTED` · `NO_RECOMMENDATION` · `INVALID_TRANSITION` · `LOAD_EXCEEDS_CAPACITY` · `TRUCK_HAS_ACTIVE_ASSIGNMENTS` · `DUPLICATE_TRUCK` · `DRIVER_ALREADY_ASSIGNED` · `TRY_AGAIN` (deadlock/serialization retry exhausted) | business rule conflicts |
+| 422 | `VALIDATION_ERROR` · `INVALID_COORDINATES` · `TIMESTAMP_IN_FUTURE` · `SERIOUS_INCIDENT_NOT_DISPATCHABLE` · `UNSUPPORTED_SOURCE` | invalid input |
+| 502 | `UPSTREAM_UNAVAILABLE` | database/callback target failure (routing failure is **not** an error: it degrades) |
+| 503 | `NOT_CONFIGURED` | missing server configuration |
+
+## 7. Idempotency summary
+| Operation | Behaviour on repeat |
+|---|---|
+| Create request | same `(source, source_id)` → same `request_id`; refreshes recommendation if not assigned/terminal |
+| Approve | same truck → `200 idempotent_replay:true`; other truck → `409 ALREADY_ASSIGNED` |
+| Cancel / decline | second call → `200`, `released_kg: 0`, no double release |
+| Driver transitions | repeating the *same* target state → `200` unchanged; moving to a state not legal from the current one → `409 INVALID_TRANSITION`. Allowed shortcut: `ASSIGNED → EN_ROUTE` (accept implied) |
+| Complete | repeat after completion → `200` unchanged (no double load) — an explicit exception to "illegal move = 409", returned as a no-op replay |
+| Any refresh/recompute | only while status ∈ `OPEN, PENDING_APPROVAL, NO_TRUCK_AVAILABLE` |
+| GPS | older/equal timestamp → `200 accepted:false` |
+| Outbound callback | Member 3's handler is idempotent **[VERIFIED]** |
+
+## 8. Integration instructions
+
+### Member 3 (complaints) — your payload works unchanged, but three changes are **required** for a robust flow
+1. Set `DISPATCH_API_URL` to this app's base URL and `DISPATCH_API_KEY`; keep `INTEGRATION_API_KEY` for my callback. Both already exist in your `config.py`.
+2. **M3-R1 (required):** approval can return `409` (e.g. `INSUFFICIENT_CAPACITY` because another job took the space). Today your client turns it into a generic 502 and, because `request_dispatch` only re-asks when `assigned_truck_info` is empty, the complaint can never be re-dispatched. Please surface `detail` and clear the stored truck (or add a "recommend again" action) on approve failure.
+3. **M3-R3 (required):** call `POST …/cancel` when you reject or mark duplicate a complaint that has a recommendation or assignment; otherwise a truck can stay dispatched for a rejected complaint.
+4. **M3-R2 (recommended):** send `{"truck_id": <assigned_truck_id>}` in the approve body so the truck the officer saw is the truck reserved.
+5. **Optional/additive:** `estimated_quantity_kg` in the create payload; accept `ASSIGNED` in `/integrations/collection-status`; C6: decide how a cancelled in-progress dispatch is represented in your complaint states.
+5. Your `MockDispatchClient` remains the fallback while `DISPATCH_API_URL` is empty.
+
+### Member 1 (bins / municipal dashboard)
+1. Create requests with `source: "SMART_BIN"`, `source_id` = bin id, bin coordinates, `category: "OVERFLOWING_BIN"`, `priority` by fill level, and `estimated_quantity_kg` if known. Send `X-Integration-Key: <FLEET_MEMBER1_KEY>` (I will add to `.env.example` as a placeholder).
+2. Poll `GET /api/dispatch/requests?source=SMART_BIN&source_id=…` for status. Embedding my fleet map: mount `frontend/src/pages/fleet/FleetDashboard.jsx` (admin) — no direct DB access to `fleet_*` tables.
+3. I never read your tables; I need nothing from you except the request above. Until you have an API I test with a mock caller script.
+
+## 9. Open contract questions (decide before Phase 2)
+C1 Member 3 sends `estimated_quantity_kg`? · C2 Member 3 accepts `ASSIGNED` in callback and surfaces `409`? · C3 Member 1 push-callback URL needed? · C4 Is the proposed `cancel` endpoint acceptable? · C5 Does `X-Integration-Key` stay the single header for all callers?
