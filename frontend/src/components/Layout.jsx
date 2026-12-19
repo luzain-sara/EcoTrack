@@ -61,7 +61,7 @@ export default function Layout() {
   }
 
   const navClass = ({ isActive }) =>
-    `whitespace-nowrap rounded-lg px-3 py-1.5 text-sm font-medium ${isActive ? 'bg-emerald-100 text-emerald-900' : 'text-slate-600 hover:bg-slate-100'}`
+    `whitespace-nowrap rounded-lg px-3 py-2 text-sm font-medium ${isActive ? 'bg-emerald-100 text-emerald-900' : 'text-slate-600 hover:bg-slate-100'}`
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
@@ -78,13 +78,13 @@ export default function Layout() {
                 </span>
               )}
             </Link>
-            <Link to="/profile" className="max-w-32 truncate rounded-lg p-2 text-sm font-medium hover:bg-slate-100 sm:max-w-48">
+            <Link to="/profile" className="max-w-24 truncate rounded-lg p-2 text-sm font-medium hover:bg-slate-100 min-[360px]:max-w-32 sm:max-w-48">
               {profile.full_name || 'My profile'}
             </Link>
             <button type="button" className="btn-secondary !px-3 !py-1.5" onClick={handleLogout}>Log out</button>
           </div>
         </div>
-        <nav className="mx-auto flex max-w-5xl gap-1 overflow-x-auto px-3 pb-2">
+        <nav aria-label="Main" className="mx-auto flex max-w-5xl flex-wrap gap-1 px-3 pb-2">
           {linksFor(profile).map(([to, text]) => (
             <NavLink key={to} to={to} end className={navClass}>{text}</NavLink>
           ))}

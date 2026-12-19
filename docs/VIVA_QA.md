@@ -181,11 +181,11 @@ connection is two environment variables once their APIs exist.
 
 **33. How did you test it?**
 - 40 backend API tests using an in-memory fake Supabase.
-- 26 frontend tests (page rendering and role guards).
+- 30 frontend tests (page rendering, role guards, empty/404/bad-link messages, mobile nav).
 - 22 database tests that run the real migration SQL in PGlite.
 - 162 checks in `e2e_real_supabase.py` against the real Supabase project.
 - Manual browser walk-through of every screen and button.
-Total 250 automated checks, all passing, plus lint and a production build.
+Total 254 automated checks, all passing, plus lint and a production build.
 
 **34. The backend tests use a fake Supabase. Why trust them?**
 Fake tests are fast but could hide real differences, which is why the real-project script exists.

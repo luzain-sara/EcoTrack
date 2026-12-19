@@ -38,5 +38,7 @@ function sample(url) {
 }
 
 export function useLoad(url) {
+  // a test can force one response, e.g. an empty list or a 404
+  if (globalThis.__useLoadOverride) return { reload() {}, setData() {}, loading: false, data: null, error: '', ...globalThis.__useLoadOverride }
   return { data: sample(url), error: '', loading: false, reload() {}, setData() {} }
 }

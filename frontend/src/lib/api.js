@@ -13,11 +13,15 @@ api.interceptors.request.use(async (config) => {
   return config
 })
 
+const BAD_LINK = 'This link is not valid. Go back and open the item from your list.'
+
 /** Turns any API error into a sentence that can be shown to the user. */
 export function errorMessage(error) {
   const detail = error?.response?.data?.detail
   if (typeof detail === 'string') return detail
   if (Array.isArray(detail)) {
+    // A problem in the address (e.g. /complaints/abc) is not something the user typed in a form
+    if (detail.some((item) => item.loc?.[0] === 'path')) return BAD_LINK
     return detail.map((item) => `${item.loc?.at(-1) ?? 'input'}: ${item.msg}`).join('. ')
   }
   if (error?.code === 'ERR_NETWORK') return 'Cannot reach the server. Check that the backend is running.'

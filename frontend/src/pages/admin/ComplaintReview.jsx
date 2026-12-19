@@ -15,6 +15,8 @@ export default function ComplaintReview() {
   Object.entries(filters).forEach(([key, value]) => value && query.set(key, value))
   const state = useLoad(`/admin/complaints?${query}`)
 
+  const filtered = Object.values(filters).some(Boolean)
+
   const filter = (name) => ({
     'aria-label': name, className: 'input', value: filters[name],
     onChange: (e) => { setFilters({ ...filters, [name]: e.target.value }); setPage(0) },
@@ -40,7 +42,9 @@ export default function ComplaintReview() {
         {({ items, total }) => (
           <>
             <p className="text-sm text-slate-500">{total} complaint{total === 1 ? '' : 's'}</p>
-            {items.length === 0 && <Empty>No complaints match these filters.</Empty>}
+            {items.length === 0 && (
+              <Empty>{filtered ? 'No complaints match these filters.' : 'No complaints have been submitted yet.'}</Empty>
+            )}
             {items.map((c) => (
               <ComplaintCard key={c.id} complaint={c} to={`/admin/complaints/${c.id}`}>
                 <p className="text-xs text-slate-500">

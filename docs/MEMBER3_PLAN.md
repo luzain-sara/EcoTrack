@@ -73,7 +73,7 @@ supabase/           migrations/ and tests/
 |---|---|
 | API rules, permissions, lifecycle, uploads, incidents, notifications | `backend` → `pytest` (fake Supabase) — 40 tests |
 | Migration, sign-up trigger, Row Level Security, grants | `supabase/tests` → `npm test` (PGlite, stand-in for Supabase's auth/storage schemas) — 22 tests |
-| Every page renders; roles are blocked from other roles' pages | `frontend` → `npm test` — 26 tests |
+| Every page renders; roles are blocked from other roles' pages | `frontend` → `npm test` — 30 tests |
 
 ### Tested on the real shared Supabase project (2026-12-19)
 Run with `backend` → `python -m scripts.e2e_real_supabase` against a running backend (162 checks):
@@ -93,7 +93,7 @@ Run with `backend` → `python -m scripts.e2e_real_supabase` against a running b
 - [x] Spam limits (incidents 5/hour → 429)
 - [x] Browser (Chrome): login/logout, dashboard, complaint form with map pin + photo, tracking page,
   notifications, profile edit, incident form + emergency guidance, admin review + dispatch,
-  officer incident queue, role-blocked pages, mobile width (390 px) without horizontal scroll,
+  officer incident queue, role-blocked pages, mobile widths (320, 360, 390 px) without horizontal scroll and with every nav tab visible,
   no console errors, no 5xx from the backend
 
 ### Not tested / known limits
