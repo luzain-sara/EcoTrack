@@ -10,7 +10,7 @@ Status: **Phase 0 draft — nothing here is implemented yet.** Base path `/api` 
   ```json
   { "detail": "Truck TR-001 has 50 kg free but this collection needs 180 kg.", "code": "INSUFFICIENT_CAPACITY", "extra": { "available_kg": 50, "required_kg": 180 } }
   ```
-  Framework validation errors keep FastAPI's shape (`detail` is a list) and get `code: "VALIDATION_ERROR"`.
+  Framework (Pydantic) validation errors keep FastAPI's shape — `detail` is a list and there is **no `code`** — because a global validation handler would change the 422 shape Member 3's clients already depend on (verified in Phase 1). Business-rule rejections raised by this module (`FleetError`) always carry `code`, e.g. `SERIOUS_INCIDENT_NOT_DISPATCHABLE`, `INVALID_COORDINATES` for GPS updates, `TIMESTAMP_IN_FUTURE`. Until Phase 2 wires the create endpoint, a serious-incident category is rejected by the request model and appears in `detail[].msg`.
 - **Auth schemes:** `JWT` = Supabase access token `Authorization: Bearer …` (role from `profiles`); `KEY` = header `X-Integration-Key`.
 - **No-truck is not an error:** HTTP 200 with `recommended_truck: null`.
 
@@ -70,18 +70,17 @@ Response `201` (new) or `200` (existing request returned and recommendation refr
     "driver_name": "Demo Driver 2",
     "distance_km": 1.08,
     "eta_minutes": 3,
-    "available_capacity_kg": 200,
-    "available_after_kg": 20,
-    "score": 8.25,
-    "reasons": [
-      "Closest eligible truck: about 3 min (1.1 km, straight-line estimate)",
-      "Has 200 kg free; this job needs 180 kg, leaving 20 kg",
-      "Carries 1 other active task (+3 min workload penalty)",
-      "Would be left with under 10% free capacity (+2 min penalty)"
-    ]
+    "available_capacity_kg": 200
   },
-  "candidates": [ { "truck_id": "TR-002", "rank": 1, "score": 8.25, "...": "same shape as recommended_truck" },
-                  { "truck_id": "TR-003", "rank": 2, "score": 11.23, "...": "..." } ],
+  "candidates": [
+    { "rank": 1, "truck_id": "TR-002", "registration": "KA-01-FD-0002", "driver_name": "Demo Driver 2",
+      "distance_km": 1.08, "eta_minutes": 3.25, "available_capacity_kg": 200, "available_after_kg": 20, "score": 8.25,
+      "reasons": [
+        "Closest eligible truck: about 3 min (1.1 km, straight-line estimate)",
+        "Has 200 kg free; this job needs 180 kg, leaving 20 kg",
+        "Carries 1 other active task (+3 min workload penalty)",
+        "Would be left with under 10% free capacity (+2 min penalty)" ] },
+    { "rank": 2, "truck_id": "TR-003", "score": 11.23, "...": "same shape" } ],
   "rejected": [
     { "truck_id": "TR-001", "reasons": [ { "code": "INSUFFICIENT_CAPACITY",
         "message": "Needs 180 kg but only 50 kg free (500 max − 450 load − 0 reserved)" } ] }
@@ -91,7 +90,7 @@ Response `201` (new) or `200` (existing request returned and recommendation refr
   "recommended_at": "2026-12-19T09:30:00Z"
 }
 ```
-Compatibility with Member 3: `request_id`, `status`, and `recommended_truck.{truck_id, registration, driver_name, distance_km, available_capacity_kg, eta_minutes}` are exactly the fields they read **[VERIFIED]**. `eta_minutes` is rounded to an integer for them (the exact value is in `score` inputs). **No truck:** `"status":"NO_TRUCK_AVAILABLE","recommended_truck":null`, `rejected` lists every truck with reasons.
+Compatibility with Member 3 **[VERIFIED in Phase 1 against `services/dispatch.py`, `routers/admin_complaints.py`, `services/complaints.py`]**: `request_id`, `status`, and `recommended_truck.{truck_id, registration, driver_name, distance_km, available_capacity_kg, eta_minutes}` are exactly the fields they read. **`recommended_truck` is deliberately limited to those six fields** (Phase 1 decision): Member 3 stores that whole object in `complaints.assigned_truck_info` and shows `registration` and `eta_minutes` to **citizens** once the complaint is assigned, so scores, reasons and capacity internals live only in the top-level `candidates` (which they ignore). `eta_minutes` is a whole number in `recommended_truck` and a decimal in `candidates`. **No truck:** `"status":"NO_TRUCK_AVAILABLE","recommended_truck":null`, `rejected` lists every truck with reasons.
 **Idempotency:** same `(source, source_id)` ⇒ same `request_id`, no duplicate row. Terminal handling: `CANCELLED` ⇒ re-opened (`is_new:false`, audited); `COLLECTED` ⇒ `409 REQUEST_ALREADY_COLLECTED` for `CITIZEN_COMPLAINT`, but for `SMART_BIN` a **new** request (new `request_id`) is created because the bin can fill again; `ASSIGNED/IN_PROGRESS` ⇒ `200` with current status and **no** new recommendation (`recommended_truck` = the assigned truck). Body differences on a repeat call (e.g. changed weight) update the request only while it is `OPEN/PENDING_APPROVAL/NO_TRUCK_AVAILABLE`.
 
 ### POST `/api/dispatch/requests/{request_id}/recommendation` — refresh
@@ -137,7 +136,7 @@ After the database commit, for `CITIZEN_COMPLAINT` requests only, I call Member 
 ```json
 { "source_id": "5b1f…", "request_id": "DR-5001", "status": "IN_PROGRESS", "notes": "" }
 ```
-`status`: `IN_PROGRESS` when the driver sets en-route, `COLLECTED` on completion. **The payload is frozen exactly to these four fields** (their model forbids extras; `notes` ≤ 1000 chars) and `notes` is a **template** such as `"Collected by truck TR-002"` — raw driver text is never forwarded (their service copies `notes` into the citizen's notification). `COLLECTED` is **deferred** while a leftover child request is open and sent when the chain is collected. Their handler checks `request_id` equals the complaint's stored `dispatch_request_id` ⇒ **`request_id` must never change** (guaranteed, including re-open; the DR sequence is never reset). Delivery failure never rolls back my state: `callback_pending` is set inside the transition's transaction, the sender always sends the *latest* state and clears the field with compare-and-clear, and retries happen via a background task after driver actions and `POST /api/dispatch/callbacks/retry` (admin/KEY) — never inside a GET. Target URL is configurable (`COLLECTION_STATUS_URL`, default loopback `http://127.0.0.1:$PORT`). `409` from their side (e.g. complaint not yet `ASSIGNED`) is logged and surfaced on the dashboard.
+`status`: `IN_PROGRESS` when the driver sets en-route, `COLLECTED` on completion. **The payload is frozen exactly to these four fields** (their model forbids extras; `notes` ≤ 1000 chars) and `notes` is a fixed **template** (`"Collection is in progress."` / `"The waste has been collected."`) — never driver text, truck codes, driver names or dispatch details, because their service copies `notes` into the citizen's notification (`change_status` → `events.notify`). Implemented and tested in `backend/app/fleet/integration/member3.py`. `COLLECTED` is **deferred** while a leftover child request is open and sent when the chain is collected. Their handler checks `request_id` equals the complaint's stored `dispatch_request_id` ⇒ **`request_id` must never change** (guaranteed, including re-open; the DR sequence is never reset). Delivery failure never rolls back my state: `callback_pending` is set inside the transition's transaction, the sender always sends the *latest* state and clears the field with compare-and-clear, and retries happen via a background task after driver actions and `POST /api/dispatch/callbacks/retry` (admin/KEY) — never inside a GET. Target URL is configurable (`COLLECTION_STATUS_URL`, default loopback `http://127.0.0.1:$PORT`). `409` from their side (e.g. complaint not yet `ASSIGNED`) is logged and surfaced on the dashboard.
 `SMART_BIN` requests: no push in P0; Member 1 polls `GET /dispatch/requests`. If Member 1 wants a push, I will send the same payload to a URL they provide (**open decision D4**).
 
 ## 4. Fleet (admin dashboard) — `JWT admin`
@@ -193,7 +192,7 @@ Transitions are table-driven; illegal ones return `409 INVALID_TRANSITION`.
 | 403 | `FORBIDDEN` · `APPROVAL_VIA_SOURCE_REQUIRED` | wrong role (e.g. admin on driver routes) · first approval of a complaint request attempted with a JWT |
 | 404 | `NOT_FOUND` | unknown **or not yours** (drivers) |
 | 409 | `INSUFFICIENT_CAPACITY` · `TRUCK_NOT_ELIGIBLE` · `ALREADY_ASSIGNED` · `REQUEST_NOT_APPROVABLE` · `REQUEST_ALREADY_COLLECTED` · `NO_RECOMMENDATION` · `INVALID_TRANSITION` · `LOAD_EXCEEDS_CAPACITY` · `TRUCK_HAS_ACTIVE_ASSIGNMENTS` · `DUPLICATE_TRUCK` · `DRIVER_ALREADY_ASSIGNED` · `TRY_AGAIN` (deadlock/serialization retry exhausted) | business rule conflicts |
-| 422 | `VALIDATION_ERROR` · `INVALID_COORDINATES` · `TIMESTAMP_IN_FUTURE` · `SERIOUS_INCIDENT_NOT_DISPATCHABLE` · `UNSUPPORTED_SOURCE` | invalid input |
+| 422 | `VALIDATION_ERROR` (generic Pydantic errors: list-shaped `detail`, no `code`) · `INVALID_COORDINATES` · `TIMESTAMP_IN_FUTURE` · `SERIOUS_INCIDENT_NOT_DISPATCHABLE` · `UNSUPPORTED_SOURCE` | invalid input |
 | 502 | `UPSTREAM_UNAVAILABLE` | database/callback target failure (routing failure is **not** an error: it degrades) |
 | 503 | `NOT_CONFIGURED` | missing server configuration |
 

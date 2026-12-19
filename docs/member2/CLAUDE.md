@@ -9,18 +9,18 @@ Read next: `REVIEW_FINDINGS.md` (binding design amendments), then `PRD.md`, `ARC
 
 ## Phase restrictions and boundaries
 - Work **one phase at a time** per `IMPLEMENTATION_PLAN.md`. At the end of each phase: run that phase's tests, update the progress log (section 10 of the plan), report PASS/BLOCKED honestly, **stop, and wait for the user's explicit approval** before starting the next phase.
-- Phase 0 is documents only. No dependency installs, no application code, no external resources, no deployment before the user approves the relevant phase.
-- Never commit, push, open a PR, or change git branches unless the user asks.
+- Phase 0 was documents only. From Phase 1: install only from existing lockfiles, no external resources (no shared/real Supabase, no deployment), no migrations against anything but a throwaway local database, unless the user approves.
+- Never commit, push, open a PR, or change git branches unless the user asks. (Phase 1 exception, granted by the user: one local docs checkpoint commit, a recovery branch and a local merge of `origin/rach-m3`. Phase 1 *work* is left uncommitted. Pushing was never authorised.)
 - Never record a test result you did not run. Distinguish *verified* from *proposed* in all docs.
 
 ## Ownership
-- **Mine (create/edit freely):** `backend/app/fleet/`, `backend/tests/fleet/`, `backend/scripts/{seed_fleet,simulate_gps}.py`, `frontend/src/{pages/fleet,pages/driver,components/fleet}`, `frontend/src/lib/fleet*.js`, `frontend/tests/fleet/`, `supabase/migrations/002_member2_*.sql`, `supabase/tests/fleet.test.mjs`, `docs/member2/`.
-- **Shared, additive edits only, announce first:** `backend/app/main.py`, `backend/.env.example`, `frontend/src/App.jsx`, `frontend/src/components/Layout.jsx`, `supabase/tests/package.json`.
+- **Mine (create/edit freely):** `backend/app/fleet/` (`settings, errors, constants, domain, schemas, deps`, `routers/`, `integration/`), `backend/tests/test_fleet_*.py` (flat files, no `__init__.py`, to avoid name clashes with Member 3's tests), `backend/scripts/{seed_fleet,simulate_gps}.py` (future), `frontend/src/{pages/fleet,pages/driver,components/fleet}`, `frontend/src/lib/fleet*.js`, `frontend/tests/fleet/`, `supabase/migrations/002_member2_*.sql`, `supabase/seed/fleet_demo_seed.sql`, `supabase/tests/fleet.test.mjs`, `docs/member2/` (incl. `RUNBOOK.md`).
+- **Shared, additive edits only, announce first:** `backend/app/main.py`, `backend/.env.example`, `frontend/src/App.jsx`, `frontend/src/components/Layout.jsx`, `frontend/package.json` (test script only), `supabase/tests/package.json` (test script only).
 - **Do not modify:** Member 3's `auth.py`, `config.py`, `schemas.py`, `services/*`, `routers/*`, migration `001_*`, their pages/tests. **Never touch** Member 1's code. Never overwrite another member's file.
 
 ## Engineering conventions
 - Keep the established stack: FastAPI + Pydantic + supabase-py; React 19 + Vite + Tailwind 4 in **plain JS/JSX**; `pytest`, `node --test`. Do not add TypeScript, Vitest, Lucide, Redis, Celery, Kafka or new infra without asking.
-- Capacity-changing logic lives **only** in Postgres functions called via `db.rpc()`; lock order is request → truck → assignment; never update `reserved_kg`/`current_load_kg` from Python with separate statements.
+- Capacity-changing logic lives **only** in Postgres functions called via `db.rpc()` (Phase 2); never update `reserved_kg`/`current_load_kg` from Python with separate statements. Lock order: read ids unlocked, then lock requests in id order, then trucks in id order, then assignments (see ARCHITECTURE §8).
 - Every `fleet_*` SQL function: `SECURITY INVOKER`, fixed `search_path`, exact-signature `REVOKE`, validate before the first write, lock requests→trucks→assignments in id order. Python never mutates request status/snapshot/capacity with plain statements.
 - Integration keys: empty/unset keys never authenticate; keys are scoped per source. Callback payload is frozen to Member 3's schema; notes are templated.
 - Preserve the JS/JSX stack and `node --test`; do not add TypeScript or Vitest.
@@ -30,15 +30,17 @@ Read next: `REVIEW_FINDINGS.md` (binding design amendments), then `PRD.md`, `ARC
 - Drivers are restricted to their own truck's tasks (`404` otherwise). Serious-incident data must never enter this module.
 - Structured logs for approvals, transitions and callback failures; no PII.
 
-## Test commands (confirm in Phase 1; none run yet)
-- Backend: `cd backend && pytest` (and `pytest tests/fleet`)
-- Database functions: `cd supabase/tests && npm test`
-- Frontend: `cd frontend && npm test && npm run lint && npm run build`
+## Test commands (confirmed working in Phase 1; see RUNBOOK.md for setup)
+- Backend: `cd backend && ../venv/Scripts/python -m pytest -q` (Windows; `../venv/bin/python` elsewhere). My files: `tests/test_fleet_*.py`.
+- Database: `cd supabase/tests && npm test` (runs Member 3's `migration.test.mjs` and my `fleet.test.mjs`).
+- Frontend: `cd frontend && npm test && npm run lint`. **Build gotcha:** without `VITE_SUPABASE_URL`/`VITE_SUPABASE_ANON_KEY` Vite tree-shakes the whole app away (`isConfigured` is statically false), so a plain `npm run build` proves nothing. Build with placeholder public values in the environment (never in a file): `VITE_SUPABASE_URL=https://example-placeholder.supabase.co VITE_SUPABASE_ANON_KEY=placeholder npm run build`.
+- Always capture each command's own exit code (`set -o pipefail`); never judge success from `| tail`.
 
 ## Subagent coordination
 - Parallelize **read-only** work only; the main agent consolidates and owns every decision and every file write in shared areas.
 - One writer per file. Give each subagent a disjoint file list; do not let two agents edit the same file.
 - Model choice: Haiku for file discovery/summaries; Sonnet for implementation, tests, docs; Opus for transaction/concurrency design, security review, algorithm changes. Consult the Opus advisor before consequential architecture changes.
+- Every subagent brief must start with: "Read docs/member2/CLAUDE.md first."
 - Subagent output is advisory: re-verify claims against the repository before relying on them. Do not spawn redundant agents.
 
 ## Progress tracking

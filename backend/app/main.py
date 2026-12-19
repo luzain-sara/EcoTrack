@@ -8,6 +8,7 @@ from postgrest.exceptions import APIError
 from storage3.exceptions import StorageApiError
 
 from app.config import get_settings
+from app.fleet import register as register_fleet
 from app.routers import admin_complaints, complaints, incidents, integrations, notifications, users
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,9 @@ def upstream_error(request: Request, error: Exception):
 # Each member adds their routers here
 for module in (users, complaints, admin_complaints, incidents, notifications, integrations):
     app.include_router(module.router, prefix="/api")
+
+# Member 2 (fleet / dispatch): one additive hook, see app/fleet/__init__.py
+register_fleet(app)
 
 
 @app.get("/")

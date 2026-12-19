@@ -8,7 +8,7 @@
 - I identify your records only by an external string id (`source_id`). I never read your tables; you never read mine.
 
 ## Member 3 (complaints / auth / incidents)
-**You can start without changes** — set `DISPATCH_API_URL` to the app's own base URL and `DISPATCH_API_KEY` (your existing setting); your payload is accepted unchanged. **But three changes are required for a robust flow** (found in QA review against your code): **M3-R1** surface my approve `409 detail` and clear/re-ask the stored truck on failure (today `request_dispatch` never re-asks once `assigned_truck_info` is set, so a failed approve strands the complaint); **M3-R3** call `…/cancel` when rejecting/duplicating a dispatched complaint; **M3-R2 (recommended)** send `{"truck_id": assigned_truck_id}` when approving so the truck shown is the truck reserved. Also: the callback schema is frozen exactly to your `CollectionStatusUpdate` and `notes` will be a template ("Collected by truck TR-002"), never raw driver text.
+**You can start without changes** — set `DISPATCH_API_URL` to the app's own base URL and `DISPATCH_API_KEY` (your existing setting); your payload is accepted unchanged. **But three changes are required for a robust flow** (found in QA review against your code): **M3-R1** surface my approve `409 detail` and clear/re-ask the stored truck on failure (today `request_dispatch` never re-asks once `assigned_truck_info` is set, so a failed approve strands the complaint); **M3-R3** call `…/cancel` when rejecting/duplicating a dispatched complaint; **M3-R2 (recommended)** send `{"truck_id": assigned_truck_id}` when approving so the truck shown is the truck reserved. Also: the callback schema is frozen exactly to your `CollectionStatusUpdate` and `notes` will be a fixed template ("Collection is in progress." / "The waste has been collected."), never driver text or dispatch details. **Verified in Phase 1:** `recommended_truck` is limited to exactly the six fields you read, because you store the whole object and show `registration` + `eta_minutes` to citizens; everything else stays in the response's top-level `candidates` (which you ignore).
 
 What I send you (existing contract): `POST /api/integrations/collection-status` `{source_id, request_id, status: IN_PROGRESS|COLLECTED, notes}` with `X-Integration-Key = INTEGRATION_API_KEY`. `request_id` (`DR-…`) never changes for a given complaint, so your `dispatch_request_id` check keeps working.
 
@@ -35,6 +35,9 @@ POST /api/dispatch/requests        X-Integration-Key: <FLEET_MEMBER1_KEY>   (I w
 - Dashboard embed: you can mount `frontend/src/pages/fleet/FleetDashboard.jsx` for admins, or call `GET /api/fleet/overview` (admin JWT). Please don't query `fleet_*` tables directly (RLS blocks the browser anyway).
 - Question: do you want a **push** instead of polling? If so give me a URL + key; I'd send the same payload as the Member 3 callback.
 - You do not exist on the remote yet, so I test with a mock caller; nothing in my code imports your code.
+
+## Heads-up for Member 3 (found while verifying the baseline)
+`npm run build` succeeds **without** `VITE_SUPABASE_URL` / `VITE_SUPABASE_ANON_KEY`, but the output is an empty app: `isConfigured` is statically false, so Vite removes the whole application. Make sure the Vercel project defines both variables at build time, and don't treat a green build without them as proof the app compiles. (Our tests build with placeholder public values; see RUNBOOK.md.)
 
 ## Shared conventions
 - Errors: `{"detail": "...", "code": "SOME_CODE"}` (your existing `detail` handling keeps working).

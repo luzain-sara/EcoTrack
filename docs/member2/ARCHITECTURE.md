@@ -80,7 +80,7 @@ flowchart LR
 | `backend/requirements*.txt` | Member 3 | none expected (httpx already present) | none |
 | `frontend/src/App.jsx` | Member 3 | add `/fleet/*` (`admin`) and `/driver/*` (`driver`) routes; replace the driver placeholder in `Home` | **medium** |
 | `frontend/src/components/Layout.jsx` | Member 3 | nav links for admin/driver | medium |
-| `frontend/package.json` | Member 3 | none expected | none |
+| `frontend/package.json` | Member 3 | `test` script extended to include `tests/fleet/*.test.mjs` (Phase 1; no dependency changes) | low |
 | `supabase/tests/package.json` | Member 3 | add second test file to `test` script | low |
 
 **Not touched by me:** `app/auth.py`, `app/config.py` (I use my own `app/fleet/settings.py` so no shared-config edits), `services/dispatch.py` (Member 3's client for my API), `schemas.py`, migration 001, their pages.
@@ -110,7 +110,10 @@ backend/app/fleet/
     callbacks.py         # outbound collection-status publisher (retry state)
     gps.py               # validation + rpc record_gps + freshness
 backend/scripts/ seed_fleet.py, simulate_gps.py
-backend/tests/fleet/ test_eligibility.py, test_ranking.py, test_routing.py, test_api_*.py
+backend/tests/test_fleet_*.py   # flat files (foundation, auth, member3_contract exist; eligibility/ranking/routing/api to come)
+backend/app/fleet/constants.py, domain.py   # enums + pure capacity/GPS helpers (Phase 1)
+backend/app/fleet/integration/member3.py     # boundary adapter for Member 3's contract (Phase 1)
+supabase/seed/fleet_demo_seed.sql            # fictional repeatable demo data (Phase 1)
 supabase/migrations/002_member2_fleet_dispatch.sql
 supabase/tests/fleet.test.mjs
 frontend/src/pages/fleet/    FleetDashboard.jsx, RequestDetail.jsx, TruckDetail.jsx
@@ -132,7 +135,7 @@ The name `app/fleet/` (not `routers/dispatch.py`) is deliberate: `services/dispa
 | Citizen PII | Member 3 | never received, never stored |
 
 ## 6. Database design [PROPOSED]
-Table prefix `fleet_` avoids clashes with the other members' tables. Weights are `numeric(9,2)`; times `timestamptz` (UTC). Illustrative — finalised in Phase 2.
+Table prefix `fleet_` avoids clashes with the other members' tables. Weights are `numeric(9,2)` **including `max_capacity_kg`** (the diagram below says `int`; Phase 1 chose one precision everywhere); times `timestamptz` (UTC). **Implemented in Phase 1** in `supabase/migrations/002_member2_fleet_dispatch.sql` (the diagram is the design; the SQL file is authoritative). Deviations made while implementing: `fleet_assistance_requests.driver_id` is nullable (`on delete set null`, API always fills it); no foreign keys to Member 3's `complaints` or Member 1's bins (external text ids only) — the only FKs outside `fleet_*` are `driver_id`/`approved_by` → `profiles(id) on delete set null`.
 
 ```mermaid
 erDiagram
@@ -225,7 +228,7 @@ erDiagram
 ```
 Additional columns/indexes from the QA review: `fleet_collection_requests.quoted_truck_id`, `recommendation_version int`, `callback_pending text`, `callback_attempts int`; **partial unique index** `fleet_collection_requests(source_type, source_id) WHERE status <> 'COLLECTED'` (replaces a plain UNIQUE so a bin can be collected repeatedly); **partial unique index** `fleet_trucks(driver_id) WHERE driver_id IS NOT NULL`; leftover/assistance child requests use their own row UUID as `source_id` and copy category, waste type and coordinates from the parent. `fleet_truck_locations.recorded_at` is clamped to `received_at`; freshness is computed from `least(recorded_at, received_at)`. `utilization_pct = load/max`; `committed_pct = (load+reserved)/max`. Migration 002 grants explicitly (`GRANT … TO service_role` on every `fleet_*` table and sequence, because 001's grants don't cover later objects) and is re-runnable using guarded `DO` blocks / `DROP … IF EXISTS` for policies, constraints and functions. **Invariant helper:** `fleet_check_invariants()` verifies `reserved_kg = Σ active assignment reserved_kg` per truck and the CHECK bounds; tests call it after every operation.
 
-Key constraints: `CHECK (current_load_kg >= 0 AND reserved_kg >= 0 AND current_load_kg + reserved_kg <= max_capacity_kg)`; `UNIQUE (source_type, source_id)` on requests; **partial unique index** `fleet_assignments(request_id) WHERE status IN ('ASSIGNED','ACCEPTED','EN_ROUTE','ARRIVED')`; CHECKs on every status/enum column; coordinate range CHECKs; indexes on `(truck_id, status)`, `(status)`, and `fleet_truck_locations(truck_id, recorded_at desc)`. RLS: enabled on all `fleet_*` tables with **no** policies for `anon/authenticated` (service role only), mirroring Member 3's "browser reads nothing directly" stance **[VERIFIED pattern in 001]**. SQL functions are `revoke … from public, anon, authenticated; grant execute … to service_role`.
+Key constraints: `CHECK (current_load_kg >= 0 AND reserved_kg >= 0 AND current_load_kg + reserved_kg <= max_capacity_kg)`; the partial unique index `(source_type, source_id) WHERE status <> 'COLLECTED'` on requests (the plain UNIQUE in the first draft was superseded by review #7); **partial unique index** `fleet_assignments(request_id) WHERE status IN ('ASSIGNED','ACCEPTED','EN_ROUTE','ARRIVED')`; CHECKs on every status/enum column; coordinate range CHECKs; indexes on `(truck_id, status)`, `(status)`, and `fleet_truck_locations(truck_id, recorded_at desc)`. RLS: enabled on all `fleet_*` tables with **no** policies for `anon/authenticated` (service role only), mirroring Member 3's "browser reads nothing directly" stance **[VERIFIED pattern in 001]**. SQL functions are `revoke … from public, anon, authenticated; grant execute … to service_role`.
 
 **Audit/history:** no new audit table. State changes are written to the existing `audit_logs` *inside the same SQL function/transaction* (`entity_type='collection_request'`, `entity_id=<request uuid>`, `details` carries `assignment_id`, `from`, `to`, `actor_kind`, `truck_code`, `kg`). One query yields the full per-request timeline including reassignments (`supersedes_assignment_id` links the chain).
 

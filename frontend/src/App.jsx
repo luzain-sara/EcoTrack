@@ -11,6 +11,8 @@ import IncidentReview from './pages/admin/IncidentReview'
 import IncidentReviewDetail from './pages/admin/IncidentReviewDetail'
 import Login from './pages/auth/Login'
 import Register from './pages/auth/Register'
+import DriverHome from './pages/driver/DriverHome'
+import FleetDashboard from './pages/fleet/FleetDashboard'
 import ComplaintDetail from './pages/citizen/ComplaintDetail'
 import Dashboard from './pages/citizen/Dashboard'
 import IncidentDetail from './pages/citizen/IncidentDetail'
@@ -57,6 +59,14 @@ export function AppRoutes() {
           <Route element={<ProtectedRoute roles={['admin']} />}>
             <Route path="/admin/complaints" element={<ComplaintReview />} />
             <Route path="/admin/complaints/:id" element={<ComplaintReviewDetail />} />
+          </Route>
+
+          {/* Member 2: fleet module (placeholders until Phases 4-5) */}
+          <Route element={<ProtectedRoute roles={['admin']} />}>
+            <Route path="/fleet" element={<FleetDashboard />} />
+          </Route>
+          <Route element={<ProtectedRoute roles={['driver']} />}>
+            <Route path="/driver" element={<DriverHome />} />
           </Route>
 
           <Route element={<ProtectedRoute roles={['admin']} officerOnly />}>
