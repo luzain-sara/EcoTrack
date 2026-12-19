@@ -1,0 +1,25 @@
+import axios from 'axios'
+import { supabase } from './supabase'
+
+export const api = axios.create({
+  baseURL: `${(import.meta.env.VITE_API_URL || 'http://localhost:8000').replace(/\/$/, '')}/api`,
+  timeout: 60000, // free hosting can take a while to wake up
+})
+
+// Attach the logged-in user's token to every request
+api.interceptors.request.use(async (config) => {
+  const { data } = await supabase.auth.getSession()
+  if (data.session) config.headers.Authorization = `Bearer ${data.session.access_token}`
+  return config
+})
+
+/** Turns any API error into a sentence that can be shown to the user. */
+export function errorMessage(error) {
+  const detail = error?.response?.data?.detail
+  if (typeof detail === 'string') return detail
+  if (Array.isArray(detail)) {
+    return detail.map((item) => `${item.loc?.at(-1) ?? 'input'}: ${item.msg}`).join('. ')
+  }
+  if (error?.code === 'ERR_NETWORK') return 'Cannot reach the server. Check that the backend is running.'
+  return error?.message || 'Something went wrong'
+}

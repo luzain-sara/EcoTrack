@@ -80,7 +80,7 @@ The project focuses on Bengaluru's municipal waste management requirements by co
 
 | Member 2 | Intelligent Truck Allocation, GPS \& Driver Portal | feature/truck-dispatch |
 
-| Member 3 | Citizen Portal \& Incident Management | feature/citizen-portal |
+| Member 3 | Citizen Portal \& Incident Management | rach-m3 |
 
 
 
@@ -98,7 +98,7 @@ Hardware development will be handled separately.
 
 \- `feature/truck-dispatch` — Member 2 development.
 
-\- `feature/citizen-portal` — Member 3 development.
+\- `rach-m3` — Member 3 development.
 
 
 
@@ -120,3 +120,26 @@ Under Development
 
 EcoTrack is an academic mini-project prototype and is not officially affiliated with BBMP or any law enforcement agency.
 
+---
+
+## Running the Citizen Portal (Member 3)
+
+One-time setup: follow [docs/SUPABASE_SETUP.md](docs/SUPABASE_SETUP.md). Then, in two terminals:
+
+```powershell
+# terminal 1 - API
+.\venv\Scripts\Activate.ps1
+cd backend
+uvicorn app.main:app --reload --port 8000
+
+# terminal 2 - web app (http://localhost:5173)
+cd frontend
+npm install
+npm run dev
+```
+
+Tests: `pytest` in `backend`, and `npm test` in `frontend` and in `supabase/tests`.
+
+More: [API and integration contracts](docs/API.md) · [Module plan and status](docs/MEMBER3_PLAN.md)
+
+Police referrals in this project are **simulated**. It does not file an FIR or contact the police.
