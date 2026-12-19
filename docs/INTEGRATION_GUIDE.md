@@ -73,6 +73,14 @@ We never choose the truck.
   If the complaint is still `ASSIGNED` we step through `IN_PROGRESS` automatically.
 - Repeating a call is harmless. Wrong key → 401. Key not configured on our side → 503.
   `request_id` that does not belong to that complaint → 409. Unknown complaint → 404.
+- The body is strict: any field other than `source_id`, `request_id`, `status`, `notes` → 422;
+  `status` other than `IN_PROGRESS` / `COLLECTED` → 422; `notes` ≤ 1000 characters.
+- The complaint must already be `ASSIGNED` (an official approved your recommendation). A callback for a
+  complaint that is still `VERIFIED` is refused with 409. `COLLECTED` on an `ASSIGNED` complaint is
+  accepted and steps through `IN_PROGRESS` itself.
+- `category` in the request we send you is one of `OVERFLOWING_BIN`, `UNCOLLECTED_GARBAGE`,
+  `MISSED_COLLECTION`, `ILLEGAL_DUMPING`, `ROAD_DUMPING`, `HAZARDOUS_WASTE`, `OTHER`; `priority` is
+  `LOW`, `MEDIUM` or `HIGH`. Do not reject values you do not recognise.
 
 ### Things Member 2 should know
 - Send **only** the `source_id` we gave you; do not look up complaints in our tables.
@@ -125,6 +133,38 @@ every request, and `components/ProtectedRoute.jsx` guards routes. Reuse them rat
 another login.
 
 ---
+
+## What changed since the first written contract
+Baseline: `docs/MEMBER3_PLAN.md` §4–5 at commit `d3ec436` (2026-12-03), the first place the contracts
+were written down. Every Member 1 / Member 2 item there was labelled *proposed*; neither teammate has
+pushed code, so no one has built against a version yet. Checked against `docs/API.md`, this guide, and
+the code at `92fd312`.
+
+**Breaking (a consumer written to the baseline text must change)**
+| Change | Commit | Who must act |
+|---|---|---|
+| The single shared `INTEGRATION_API_KEY` is split in three. Baseline had one secret for the callback; the first backend commit (`f41694c`) also used it for our outgoing calls. Now `INTEGRATION_API_KEY` is **only** Member 2 → us, `DISPATCH_API_KEY` is us → Member 2, `BIN_API_KEY` is us → Member 1. A key we send out is rejected on our callback. | `c8f09e9` | Member 2: check `DISPATCH_API_KEY` on your two endpoints, send `INTEGRATION_API_KEY` on the callback. Member 1: check `BIN_API_KEY`. |
+| Browsers and user tokens can no longer read `complaints`, `complaint_*`, `incidents`, `incident_history`, `police_referrals`, `audit_logs` directly. Baseline said Member 1 could read `complaints` with an admin token. Live check on 2026-12-19: 403. | `c8f09e9` | Member 1: use `GET /api/admin/complaints` or mount our pages. |
+
+**Backward-compatible additions and clarifications**
+- `POST …/dispatch/requests`: baseline said `201`; we accept any 2xx. `request_id` is required (else
+  502 to the official). `recommended_truck: null` is supported. Timeout 15 s. A second request for the same
+  complaint replaces the stored `request_id`.
+- `POST …/approve`: the `request_id` is URL-encoded; any 2xx JSON body is accepted.
+- Callback: error codes 401 / 503 / 404 / 409 / 422 and the strict body are now documented (above).
+- New `category` value `UNCOLLECTED_GARBAGE` (the migration originally allowed six categories). A consumer
+  with a fixed list of categories must handle it.
+- Bins API (`GET {BIN_API_URL}/api/bins/{bin_id}`) and `complaints.bin_id`: the baseline only mentioned
+  the optional column; the request/response shape is new and still *proposed*.
+- Our own API: `/complaints/my/stats` gained `in_progress` and `closed_without_action` (the baseline keys
+  remain); `POST /complaints` accepts `bin_id`; `POST /notifications/read-all`, rate limits (429) and
+  413 for large files were added.
+- Sign-up hardening: new accounts are always `citizen`; `handle_new_user()` truncates name/phone and
+  can no longer be executed by browsers. No role can be set from the sign-up form or from `PATCH /users/me`.
+
+**Unchanged:** all paths, the dispatch request payload, the recommendation response fields, the
+callback payload and status values, the `X-Integration-Key` header name, the status flow, role values
+(`citizen`, `admin`, `driver`), and the single shared `profiles` table.
 
 ## Joint checklist before the final demo
 - [ ] `git fetch --all`; compare table names in the Supabase schema with the migration (query in

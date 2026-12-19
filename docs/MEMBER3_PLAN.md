@@ -71,7 +71,7 @@ supabase/           migrations/ and tests/
 ### Tested locally (no real database)
 | What | How |
 |---|---|
-| API rules, permissions, lifecycle, uploads, incidents, notifications | `backend` → `pytest` (fake Supabase) — 40 tests |
+| API rules, permissions, lifecycle, uploads, incidents, notifications | `backend` → `pytest` (fake Supabase) — 41 tests |
 | Migration, sign-up trigger, Row Level Security, grants | `supabase/tests` → `npm test` (PGlite, stand-in for Supabase's auth/storage schemas) — 22 tests |
 | Every page renders; roles are blocked from other roles' pages | `frontend` → `npm test` — 30 tests |
 
@@ -96,11 +96,40 @@ Run with `backend` → `python -m scripts.e2e_real_supabase` against a running b
   officer incident queue, role-blocked pages, mobile widths (320, 360, 390 px) without horizontal scroll and with every nav tab visible,
   no console errors, no 5xx from the backend
 
+### Registration test on the real shared project (2026-12-19, *Confirm email* off)
+Luzain switched *Confirm email* off for the classroom demo (`/auth/v1/settings` →
+`mailer_autoconfirm: true`). Real sign-up through the form at `/register` in Chrome, local frontend and
+backend against project `urhrlenxavrdiwkkrecv`:
+
+| Check | Result |
+|---|---|
+| Register a new citizen (fictional name, deliverable-domain address) | Accepted; app went straight to the citizen dashboard, no "check your email" step |
+| Account in Supabase Auth | Created, `email_confirmed_at` set at creation, provider `email` |
+| Profile row | Created by the trigger: `role = citizen`, `is_incident_officer = false` |
+| Dashboard | `GET /users/me`, `/complaints/my`, `/complaints/my/stats`, `/notifications` all 200; no console errors |
+| Logout, then dashboard URL | Session cleared, redirected to `/login` |
+| Log in again | Dashboard opens; same 200 responses |
+| Citizen opens `/admin/complaints` | "You do not have permission to open this page" |
+| Hostile sign-up (`role: admin`, `is_incident_officer: true` in metadata) | Profile still `citizen` / `false` |
+| Browser-key `PATCH`/`POST` on `profiles` | 403 (no grant) |
+| `PATCH /users/me` with `role` or `is_incident_officer` | 422 |
+| `GET /admin/complaints`, `GET /admin/incidents` as that user | 403 |
+| Auth `updateUser({data:{role:'admin'}})` | Accepted by Auth, but the profile role stays `citizen` (roles come from `profiles`, never from metadata) |
+
+The three throwaway accounts used for this were deleted afterwards (profiles cascade); the five
+`m3test.*` accounts were left untouched. Same day, with a throwaway user: Row Level Security returns
+only the user's own profile and notifications, the seven staff tables return 403 to the browser key,
+browser inserts are denied, and a Realtime `INSERT` on `notifications` reached the subscribed browser client.
+
 ### Not tested / known limits
-- [ ] **Real registration through the sign-up form.** Supabase rejects non-deliverable email
-  domains and the shared project currently has *Confirm email* **on**, so a new citizen cannot log in
-  until they click a mail link. Test accounts were created with the admin API instead. Decide with
-  Luzain whether to turn *Confirm email* off for the demo (see [SUPABASE_SETUP.md](SUPABASE_SETUP.md)).
+- [ ] The *Confirm email ON* sign-up path with a real inbox (the app shows "check your email"). Turn it
+  back on and re-test before any use beyond the classroom demo.
+- [ ] Reading the project's migration history, policy catalog and Realtime publication directly. The
+  Supabase connector had no permission on this project on 2026-12-19 and no database connection string
+  was available, so the checks above are behavioural. Use the SQL editor to confirm
+  `select * from supabase_migrations.schema_migrations;` (it may be empty: the migration was pasted into
+  the SQL editor) and `select pg_get_functiondef('public.handle_new_user'::regproc), has_function_privilege('authenticated','public.handle_new_user()','execute');`
+  (expect `false`).
 - [ ] GPS ("Use my current location") — needs a real device / permission prompt
 - [ ] Phone browsers (only a 390 px viewport was checked)
 - [ ] Supabase "Leaked password protection" is off (Pro plan only)

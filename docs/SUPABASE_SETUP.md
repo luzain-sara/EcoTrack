@@ -39,11 +39,12 @@ It creates the tables, Row Level Security rules, two **private** storage buckets
 ## 4. Authentication settings
 These settings are **shared by all three modules** — agree any change with the team first.
 - Authentication → Sign In / Providers → **Email** enabled. *(already on)*
-- For a classroom demo, turn **Confirm email** off so new accounts can log in immediately.
-  (If you leave it on, the app shows "check your email".) **Currently ON** in the shared project
-  (`https://<ref>.supabase.co/auth/v1/settings` shows `"mailer_autoconfirm": false`). With it on,
-  a live demo needs a real inbox, and Supabase's built-in mail sender allows only a few emails per
-  hour. Either switch it off, or register the demo citizens beforehand.
+- For a classroom demo, **Confirm email** is off so new accounts can log in immediately.
+  **Currently OFF** in the shared project, as set by Luzain for the classroom demonstration
+  (`https://<ref>.supabase.co/auth/v1/settings` shows `"mailer_autoconfirm": true`, checked
+  2026-12-19). If it is switched back on, the app shows "check your email" and a live demo needs a
+  real inbox; Supabase's built-in mail sender also allows only a few emails per hour. Turn it back
+  on (and re-verify registration) before any real use.
 - Authentication → URL Configuration → Site URL `http://localhost:5173`; add your Vercel URL to
   Redirect URLs after deploying.
 - Sign-up rejects addresses on domains that cannot receive mail (`@example.com`, `@x.test` ...).
@@ -96,7 +97,12 @@ Done on 2026-12-19:
     they only answer "is the caller an admin?".
   - Leaked password protection disabled — only available on the Pro plan.
   - (`handle_new_user()` was flagged too; the migration now revokes its EXECUTE rights.)
-- [ ] Register a citizen through the sign-up form — blocked until *Confirm email* is decided (step 4).
+- [x] Register a citizen through the sign-up form (2026-12-19, *Confirm email* off). Result: the
+  account is created in Auth already confirmed, the trigger creates a `citizen` profile, the app opens
+  the citizen dashboard immediately, and logout and login again both work. A sign-up that smuggles
+  `role: admin` / `is_incident_officer: true` into its metadata still gets `citizen` / `false`; direct
+  profile writes with the browser key return 403 and `PATCH /users/me` with `role` returns 422.
+  Details in [MEMBER3_PLAN.md](MEMBER3_PLAN.md). The test accounts were deleted afterwards.
 
 To re-run the automated checks against the real project (backend running on port 8000, test accounts
 created, `E2E_PASSWORD` set to their shared password): `python -m scripts.e2e_real_supabase`. It

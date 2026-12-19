@@ -70,9 +70,11 @@ bug could read it. React escapes output and we render no raw HTML, which reduces
 production system could move to httpOnly cookies. I list this as a known limitation.
 
 **13. Email confirmation?**
-The shared project has "Confirm email" on. A new user must click the emailed link before logging
-in. Because Supabase rejects fake domains, I created my five test accounts through the admin API.
-A real sign-up with a real inbox has not been tried yet, so I would not claim it is verified.
+For the classroom demo the shared project has "Confirm email" switched off, so a new citizen can log
+in straight after registering. I tested that through the real form on 2026-12-19: account created,
+citizen profile created by the trigger, dashboard opened, logout and login worked. With the setting
+on, a new user would have to click the emailed link first; I have not tested that path with a real
+inbox. My five older test accounts were made through the admin API because Supabase rejects fake domains.
 
 ## C. Complaints
 
@@ -180,7 +182,7 @@ connection is two environment variables once their APIs exist.
 ## G. Testing and quality
 
 **33. How did you test it?**
-- 40 backend API tests using an in-memory fake Supabase.
+- 41 backend API tests using an in-memory fake Supabase.
 - 30 frontend tests (page rendering, role guards, empty/404/bad-link messages, mobile nav).
 - 22 database tests that run the real migration SQL in PGlite.
 - 162 checks in `e2e_real_supabase.py` against the real Supabase project.
@@ -194,7 +196,8 @@ users. I fixed it in the migration and added a regression test that fails on the
 
 **35. What did the real testing find?**
 Besides that, it showed that Supabase rejects non-deliverable email domains, and that the project's
-Confirm-email setting is on. Both are documented in `docs/SUPABASE_SETUP.md`.
+Confirm-email setting was on (it has since been switched off for the demo and registration re-tested).
+Both are documented in `docs/SUPABASE_SETUP.md`.
 
 ## H. Limitations — say these before the examiner does
 
