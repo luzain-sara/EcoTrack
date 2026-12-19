@@ -7,7 +7,7 @@ Phase 1 defines the shapes only; endpoints using them are added in later phases.
 from datetime import datetime
 from typing import Annotated
 
-from pydantic import (AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field,
+from pydantic import (computed_field, AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field,
                       field_validator, model_validator)
 
 from app.fleet.constants import (MAX_ESTIMATE_KG, SERIOUS_INCIDENT_CATEGORIES, WASTE_CATEGORIES,
@@ -178,14 +178,17 @@ class TruckOut(_Out):
             raise ValueError("; ".join(problems))
         return self
 
+    @computed_field  # serialized, as API_CONTRACT promises
     @property
     def available_capacity_kg(self) -> float:
         return available_capacity_kg(self.max_capacity_kg, self.current_load_kg, self.reserved_kg)
 
+    @computed_field  # serialized, as API_CONTRACT promises
     @property
     def utilization_pct(self) -> float:
         return round(100 * self.current_load_kg / self.max_capacity_kg, 1)
 
+    @computed_field  # serialized, as API_CONTRACT promises
     @property
     def committed_pct(self) -> float:
         return round(100 * (self.current_load_kg + self.reserved_kg) / self.max_capacity_kg, 1)

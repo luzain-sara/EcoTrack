@@ -290,6 +290,13 @@ def test_register_a_truck(client, sdb):
     assert sent["p_truck_code"] == "TR-100" and sent["p_waste_types"] == ["GENERAL"]
 
 
+def test_truck_response_carries_the_capacity_fields_the_contract_promises(client, sdb):
+    # regression (found by the hosted run): properties were not serialized, so they were missing
+    sdb.rows("fleet_trucks").append(truck_row("TR-100", max_capacity_kg=500, current_load_kg=200, reserved_kg=100))
+    body = client.get("/api/fleet/trucks/TR-100", headers=auth("admin")).json()
+    assert (body["available_capacity_kg"], body["utilization_pct"], body["committed_pct"]) == (200, 40.0, 60.0)
+
+
 @pytest.mark.parametrize("body", [{"truck_id": "bad code", "registration": "KA-01", "max_capacity_kg": 100},
                                   {"truck_id": "TR-1", "registration": "KA-01-1", "max_capacity_kg": 0},
                                   {"truck_id": "TR-1", "registration": "KA-01-1", "max_capacity_kg": 100, "reserved_kg": 5},
