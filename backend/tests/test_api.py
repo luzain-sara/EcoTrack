@@ -214,6 +214,26 @@ def test_collection_callback(client):
     assert client.post(url, json=body, headers=good).status_code == 200  # safe to repeat
 
 
+def test_collection_callback_is_strict(client):
+    """Documented in docs/INTEGRATION_GUIDE.md: Member 2 must send exactly these fields, after approval."""
+    cid = submit_complaint(client)["id"]
+    verify(client, cid)
+    requested = client.post(f"/api/complaints/{cid}/dispatch", headers=auth("admin")).json()
+    request_id = requested["dispatch"]["request_id"]
+    url, good = "/api/integrations/collection-status", {"X-Integration-Key": INTEGRATION_KEY}
+    body = {"source_id": cid, "request_id": request_id, "status": "IN_PROGRESS"}
+
+    # recommended but not yet approved by an official: the complaint is still VERIFIED
+    assert client.post(url, json=body, headers=good).status_code == 409
+    client.post(f"/api/complaints/{cid}/dispatch/approve", headers=auth("admin"))
+
+    assert client.post(url, json={**body, "extra": 1}, headers=good).status_code == 422
+    assert client.post(url, json={**body, "status": "DONE"}, headers=good).status_code == 422
+    assert client.post(url, json={**body, "notes": "x" * 1001}, headers=good).status_code == 422
+    assert client.post(url, json={**body, "source_id": "not-a-uuid"}, headers=good).status_code == 404
+    assert client.post(url, json=body, headers=good).json() == {"status": "IN_PROGRESS"}
+
+
 def test_outgoing_calls_never_carry_the_incoming_key(monkeypatch, db):
     from app.services import bins, dispatch
 
