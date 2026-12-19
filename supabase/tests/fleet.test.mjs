@@ -13,6 +13,7 @@ const read = (file) => readFileSync(new URL(file, import.meta.url), 'utf8')
 const stub = read('./supabase_stub.sql')
 const m001 = read('../migrations/001_member3_citizen_portal.sql')
 const m002 = read('../migrations/002_member2_fleet_dispatch.sql')
+const m003 = read('../migrations/003_member2_fleet_operations.sql')
 const seed = read('../seed/fleet_demo_seed.sql')
 
 // Older Supabase projects auto-grant everything on new objects (and newer ones nothing).
@@ -65,12 +66,14 @@ for (const [label, setup] of [['with automatic grants', AUTO_GRANTS], ['without 
       await db.exec(setup)
       await db.exec(m001)
       await db.exec(m002)
+      await db.exec(m003)
       await db.exec(seed)
     })
     after(() => db.close())
 
     test('migration 002 and the seed can be run a second time', async () => {
       await db.exec(m002)
+      await db.exec(m003)
       const before = [await count('fleet_trucks'), await count('fleet_collection_requests'), await count('fleet_assignments')]
       await db.exec(seed)
       await db.exec(seed)

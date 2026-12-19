@@ -39,3 +39,39 @@ Readiness check: `curl localhost:8000/api/fleet/health` → `{"module":"fleet","
 
 ## Contract tests against Member 3's real code
 `backend/tests/test_fleet_member3_contract.py` drives Member 3's own endpoints (submit → verify → dispatch → approve → callbacks) with a recording dispatcher that returns this module's response models. Verifies: request payload accepted by `DispatchRequestCreate`; response stored by their code; citizen view contains no dispatch internals; callbacks accepted by their strict `CollectionStatusUpdate`; notifications contain no truck/driver details.
+
+## Phase 2: transactional operations (migration 003)
+
+**Apply order (hand-applied in the Supabase SQL editor, like 001/002):** `001` → `002` → `003` → (demo only) `seed/fleet_demo_seed.sql`. 003 is re-runnable. Never run against a shared project without agreement.
+
+**RPC signatures** (all return `jsonb`; `ok:false` means nothing changed; callable only by `service_role`; `SECURITY INVOKER`, `search_path=public`):
+
+| Function | Parameters |
+|---|---|
+| `fleet_create_truck` | `p_truck_code, p_registration, p_max_capacity_kg, p_waste_types, p_home_area, p_actor` |
+| `fleet_update_truck` | `p_truck_code, p_changes jsonb, p_cancel_assignments, p_actor` (allow-list: status, max_capacity_kg, waste_types, home_area, registration, driver_id) |
+| `fleet_record_gps` | `p_truck_code, p_lat, p_lon, p_recorded_at, p_source, p_future_tolerance_s` |
+| `fleet_adjust_load` | `p_truck_code, p_new_load_kg, p_reason, p_actor, p_actor_kind, p_driver_id` |
+| `fleet_create_request` | `p_source, p_source_id, p_reference, p_lat, p_lon, p_area, p_address, p_category, p_priority, p_estimated_kg, p_estimated_kg_source, p_actor_kind` |
+| `fleet_approve_assignment` | `p_request, p_truck_code, p_actor, p_actor_kind, p_asserted_by, p_stale_s, p_max_active` |
+| `fleet_transition_assignment` | `p_assignment, p_to, p_actor, p_actor_kind, p_driver_id, p_reason` |
+| `fleet_cancel_assignment` / `fleet_cancel_request` | `(p_assignment\|p_request, p_reason, p_actor, p_actor_kind)` |
+| `fleet_complete_assignment` | `p_assignment, p_actual_kg, p_leftover_kg, p_actor, p_actor_kind, p_driver_id` |
+| `fleet_create_assistance` | `p_assignment, p_driver_id, p_kind, p_extra_kg, p_note` |
+| `fleet_ack_callback` | `p_request, p_sent, p_delivered` |
+
+**Lock order:** request → truck(s) ascending id → assignment. Replays (same state / terminal) return before locking. `40P01/40001` are retried once by `app/fleet/rpc.py`, then `409 TRY_AGAIN`.
+
+**Capacity semantics:** approval reserves the estimate (conditional UPDATE + CHECK); cancel/decline releases exactly once; completion releases that assignment's reservation and adds the **actual** weight; if actual + load + *other* reservations > max → `409 LOAD_EXCEEDS_CAPACITY` with `max_actual_kg`, nothing changes (no clamping); `leftover_kg` creates a linked follow-up request. Check consistency any time: `GET /api/fleet/invariants` (admin) or `select * from fleet_check_invariants();` — empty means healthy.
+
+**Assignment transitions:** ASSIGNED→ACCEPTED|EN_ROUTE|DECLINED; ACCEPTED→EN_ROUTE|DECLINED; EN_ROUTE→ARRIVED; ARRIVED→COMPLETED; staff cancel from any active state. Repeats of the same state are no-ops; terminal states reject changes.
+
+**Error mapping:** business codes → HTTP in `app/fleet/rpc.py::CODE_STATUS` (404 not found, 422 validation, 403 `APPROVAL_VIA_SOURCE_REQUIRED`, 409 conflicts incl. `INSUFFICIENT_CAPACITY`, `TRUCK_NOT_ELIGIBLE`, `LOAD_EXCEEDS_CAPACITY`, `CAPACITY_BELOW_COMMITMENTS`, `DRIVER_ALREADY_ASSIGNED`, `TRY_AGAIN`); database failures → 503 `DATABASE_UNAVAILABLE`/`DATABASE_ERROR` with no SQL text.
+
+**Linking a demo driver to a truck (no fabricated identities):**
+1. Register the driver in the app like any user (Member 3's sign-up).
+2. `cd backend && python -m scripts.set_role <email> driver` (Member 3's script).
+3. As an admin: `PATCH /api/fleet/trucks/TR-001` with `{"driver_id": "<profiles.id>"}`.
+The demo seed deliberately leaves `driver_id` empty, so until you do this no truck is eligible for approval (rule E6). GPS must also be fresh (≤120 s): `POST /api/fleet/trucks/TR-001/location` with the GPS key.
+
+**Phase 2 test commands:** `cd supabase/tests && npm test` (150); `cd backend && ../venv/Scripts/python -m pytest -q` (208). Python rpc tests use scripted results checked against the SQL signatures in 003; SQL behaviour is tested in `fleet_ops.test.mjs`. **Still unverified:** real Supabase/PostgREST and parallel sessions (Phase 3 gate).

@@ -391,3 +391,8 @@ RoutingService.estimate_many(origins, destination) -> {method, per_truck:{distan
 | 10 | Stay JS/JSX, `node --test` | TS + Vitest | Consistency with the codebase; fewer compile-time guarantees (offset by Pydantic and JSDoc) |
 | 11 | Haversine default, OSRM optional | OSRM required | Always works offline; ETA is approximate, clearly labelled |
 | 12 | Browser never reads `fleet_*` directly (RLS on, no policies) | Supabase Realtime from browser | Matches Member 3's security model; costs polling |
+
+## Phase 2 amendments (2026-12-19)
+- RPC names as built: `fleet_cancel` → `fleet_cancel_assignment` + `fleet_cancel_request`; `fleet_complete` → `fleet_complete_assignment`; `fleet_set_truck_status` → `fleet_update_truck` (allow-listed changes). Signatures: RUNBOOK.md.
+- §7/§8 step 3: `fleet_approve_assignment` accepts requests in `OPEN`, `PENDING_APPROVAL` or `NO_TRUCK_AVAILABLE` when a truck is named explicitly, because the recommendation engine arrives in Phase 3. It always revalidates eligibility and capacity under locks and never trusts a recommendation.
+- `fleet_create_request` interim behaviour: new requests are `OPEN` with no recommendation.

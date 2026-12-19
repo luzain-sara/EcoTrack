@@ -225,3 +225,12 @@ Transitions are table-driven; illegal ones return `409 INVALID_TRANSITION`.
 
 ## 9. Open contract questions (decide before Phase 2)
 C1 Member 3 sends `estimated_quantity_kg`? · C2 Member 3 accepts `ASSIGNED` in callback and surfaces `409`? · C3 Member 1 push-callback URL needed? · C4 Is the proposed `cancel` endpoint acceptable? · C5 Does `X-Integration-Key` stay the single header for all callers?
+
+
+## 10. Phase 2 implementation notes (verified 2026-12-19)
+
+- **Interim create response:** until Phase 3, `POST /api/dispatch/requests` returns `status: "OPEN"`, `recommended_truck: null`, `routing_method: null`, empty `candidates`. `routing_method` is therefore nullable.
+- **Approve:** optional body `{truck_id, approved_by}`. Allowed from `OPEN`, `PENDING_APPROVAL`, `NO_TRUCK_AVAILABLE` when a truck is named (or quoted). Body-less with no quoted truck → `409 NO_RECOMMENDATION`.
+- **Added endpoints:** `POST /api/fleet/trucks/{code}/load-adjustment`, `GET /api/fleet/trucks/{code}/locations?limit≤200`, `GET /api/fleet/assignments[/{id}]`, `POST /api/fleet/assignments/{id}/cancel`, `GET /api/fleet/assistance-requests`, `GET /api/fleet/invariants`, `POST /api/dispatch/requests/{id}/cancel`, `GET /api/driver/me`, `POST /api/driver/{assignments/{id}/accept|decline|en-route|arrive|complete, assistance, location, truck/unload}`.
+- **Added error codes:** `CAPACITY_BELOW_COMMITMENTS`, `DRIVER_ALREADY_ASSIGNED`, `NOT_A_DRIVER`, `TRUCK_HAS_ACTIVE_ASSIGNMENTS`, `REQUEST_NOT_APPROVABLE`, `DUPLICATE_TRUCK`, `SOURCE_NOT_ALLOWED` (403), `TRY_AGAIN`, `CONFLICT`, `DATABASE_ERROR`, `DATABASE_UNAVAILABLE`, `LOAD_EXCEEDS_CAPACITY` (with `extra.max_actual_kg`).
+- **Limitation:** the `gps` key is not bound to particular trucks.

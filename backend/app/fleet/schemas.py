@@ -11,7 +11,7 @@ from pydantic import (AfterValidator, AwareDatetime, BaseModel, ConfigDict, Fiel
                       field_validator, model_validator)
 
 from app.fleet.constants import (MAX_ESTIMATE_KG, SERIOUS_INCIDENT_CATEGORIES, WASTE_CATEGORIES,
-                                 Activity, AssignmentStatus, ExternalSource, Freshness, GpsSource,
+                                 Activity, AssignmentStatus, AssistanceKind, ExternalSource, Freshness, GpsSource,
                                  Priority, RequestStatus, RoutingMethod, TruckStatus, WasteType)
 from app.fleet.domain import available_capacity_kg, capacity_violations, to_utc
 
@@ -126,7 +126,7 @@ class DispatchRequestResponse(_Out):
     estimated_quantity_source: str
     candidates: list[Candidate] = []
     rejected: list[RejectedTruck] = []
-    routing_method: RoutingMethod
+    routing_method: RoutingMethod | None = None       # None until the recommendation engine exists (Phase 3)
     routing_fallback_reason: str | None = None
     recommendation_version: int = 0
     recommended_at: UtcDatetime | None = None
@@ -167,6 +167,9 @@ class TruckOut(_Out):
     home_area: str | None = None
     location: LocationOut | None = None
     active_assignments: int = 0
+    driver_id: str | None = None
+    driver_name: str | None = None
+    last_gps_at: UtcDatetime | None = None
 
     @model_validator(mode="after")
     def capacity_invariant(self):
@@ -204,3 +207,48 @@ class CollectionStatusPayload(_Strict):
 def utc_iso(value: datetime) -> str:
     """Serialise like the API does (UTC, trailing Z)."""
     return to_utc(value).isoformat().replace("+00:00", "Z")
+
+
+# ------------------------------------------------------------------ Phase 2 request bodies
+TruckCode = Annotated[str, Field(pattern=r"^[A-Z0-9-]{2,20}$")]
+
+
+class TruckCreate(_Strict):
+    truck_id: TruckCode
+    registration: str = Field(min_length=3, max_length=20)
+    max_capacity_kg: float = Field(gt=0, le=100000)
+    waste_types: list[WasteType] = Field(default_factory=lambda: ["GENERAL"], min_length=1)
+    home_area: str | None = Field(None, max_length=120)
+
+
+class TruckPatch(_Strict):
+    """Only these fields can change. reserved_kg / current_load_kg / GPS are impossible here
+    (extra='forbid'); load has its own endpoint and reservations only move through assignments."""
+    status: TruckStatus | None = None
+    max_capacity_kg: float | None = Field(None, gt=0, le=100000)
+    waste_types: list[WasteType] | None = Field(None, min_length=1)
+    home_area: str | None = Field(None, max_length=120)
+    registration: str | None = Field(None, min_length=3, max_length=20)
+    driver_id: str | None = None
+    cancel_assignments: bool = False
+
+
+class LoadAdjustment(_Strict):
+    new_load_kg: float = Field(ge=0, le=100000)
+    reason: str = Field(min_length=1, max_length=200)
+
+
+class CompleteBody(_Strict):
+    actual_kg: float = Field(gt=0, le=100000)
+    leftover_kg: float = Field(0, ge=0, le=5000)
+
+
+class DeclineBody(_Strict):
+    reason: str | None = Field(None, max_length=200)
+
+
+class AssistanceBody(_Strict):
+    assignment_id: str
+    kind: AssistanceKind
+    estimated_extra_kg: float | None = Field(None, gt=0, le=5000)
+    note: str | None = Field(None, max_length=500)

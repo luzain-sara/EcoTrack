@@ -26,16 +26,15 @@ NOW = datetime(2026, 12, 19, 9, 30, tzinfo=timezone.utc)
 def test_health_is_public_and_reveals_nothing(client):
     response = client.get("/api/fleet/health")
     assert response.status_code == 200
-    assert response.json() == {"module": "fleet", "status": "ok", "stage": "foundation"}
+    assert response.json() == {"module": "fleet", "status": "ok", "stage": "operations"}
 
 
-def test_only_the_health_route_is_registered_yet(client):
+def test_phase2_routes_exist_and_later_phase_routes_do_not(client):
     paths = set(client.get("/openapi.json").json()["paths"])
-    mine = {p for p in paths if p.startswith(("/api/fleet", "/api/dispatch"))}
-    assert mine == {"/api/fleet/health"}
-    # unfinished business endpoints are 404, never a fake success; Member 3's mock stays in charge
-    assert client.post("/api/dispatch/requests", json={}).status_code == 404
-    assert client.get("/api/fleet/trucks").status_code == 404
+    assert {"/api/fleet/health", "/api/fleet/trucks", "/api/dispatch/requests", "/api/driver/me"} <= paths
+    # Phase 3+ (recommendations, callback delivery, simulator) must not exist as fake successes
+    assert not {p for p in paths if "simulat" in p or "recommend" in p or "collection-status" in p and "/fleet" in p}
+    assert client.post("/api/dispatch/requests/DR-1/recommend").status_code in (404, 405)
 
 
 def test_member3_routes_and_error_shape_are_untouched(client):

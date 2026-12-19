@@ -47,3 +47,25 @@ POST /api/dispatch/requests        X-Integration-Key: <FLEET_MEMBER1_KEY>   (I w
 
 ## Questions I need answered
 1. M3: OK with requests 1–4? 2. M1: polling OK? Which fields do you want in the status? 3. Who creates the shared Supabase project and runs migration 001 (needed before I can test on real Supabase)? 4. Is `rach-m3` the branch I should build on, or is a PR to `main` coming first?
+
+## Phase 2 status — what is operational and what is not (verified 2026-12-19)
+
+| Endpoint | State | Notes |
+|---|---|---|
+| `POST /api/dispatch/requests` | **Operational, interim** | Creates/updates idempotently per `(source, source_id)`. Returns `status: OPEN`, `recommended_truck: null`, `routing_method: null` = "not evaluated yet" (different from `NO_TRUCK_AVAILABLE`). No recommendation engine until Phase 3. Serious-incident categories → `422 SERIOUS_INCIDENT_NOT_DISPATCHABLE`. A key may create only its own source; an admin JWT only `SMART_BIN`. A collected complaint → `409 REQUEST_ALREADY_COLLECTED`; a collected bin may be requested again. |
+| `POST /api/dispatch/requests/{id}/approve` | **Operational, with a gap** | Capacity is reserved atomically. Member 3's body-less call returns `409 NO_RECOMMENDATION` until Phase 3 provides a quoted truck. An explicit `{"truck_id": "TR-002"}` works (staff/tests). |
+| `POST /api/dispatch/requests/{id}/cancel` | **Operational, not yet called by anyone** | Needs M3-R3. |
+| `GET /api/dispatch/requests[/{id}]` | Operational | Scoped to the caller's source. |
+| `POST /api/integrations/collection-status` (Member 3's, we call it) | **Not built** | SQL sets `callback_pending` (IN_PROGRESS on en-route; COLLECTED once the whole chain is collected); the sender is Phase 3. |
+| Fleet, GPS, driver endpoints | Operational | See API_CONTRACT. |
+
+**Keep `DISPATCH_API_URL` empty on Member 3's side until Phase 3.** With it set, their "request dispatch" safely stores `recommended_truck: null` (verified by a test driving their real route through ours; no 500), but their approve then refuses with their own 409 ("has not recommended a truck"), so nothing can be approved until Phase 3.
+
+### Required teammate changes (documented only; I did not edit their code)
+| ID | Current behaviour (file) | Required change | Impact if not done | Blocks |
+|---|---|---|---|---|
+| **M3-R1** | `app/routers/admin_complaints.py` `request_dispatch` / `approve_dispatch` and `app/services/dispatch.py` `HttpDispatchClient._post` turn **every** non-2xx from us into a generic `502`, and once `assigned_truck_info` is set they never ask again. | Show our `detail`/`code` (409 `INSUFFICIENT_CAPACITY`, `TRUCK_NOT_ELIGIBLE`, `NO_RECOMMENDATION`) to the officer, and allow clearing `assigned_truck_info` to re-request a recommendation. | Officer sees "dispatch unavailable" for a stale quote and cannot retry. | Phase 6 / final integration only |
+| **M3-R3** | `verify_complaint` with REJECTED/DUPLICATE never tells us. | Call `POST /api/dispatch/requests/{request_id}/cancel` with `{"reason": "..."}` (their key). | A rejected complaint keeps its reservation until an admin cancels the assignment. | Phase 6 only |
+| M3-R2 (optional) | Approve is sent with no body. | Send `{"truck_id": <quoted registration's truck_id>}`. | None (we use the quoted truck). | — |
+
+Compatibility approach: our endpoints accept their current payload unchanged; nothing in their code needs to change before Phase 6.
