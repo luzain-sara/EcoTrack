@@ -71,14 +71,19 @@ export function Empty({ children }) {
   return <div className="card text-center text-slate-500">{children}</div>
 }
 
-/** Wraps a useLoad() result: spinner, error with retry, then the content. */
+// Asking again cannot fix these: the item does not exist or the address is malformed
+const PERMANENT_ERRORS = [404, 422]
+
+/** Wraps a useLoad() result: spinner, error (with retry unless it is permanent), then the content. */
 export function Loaded({ state, children }) {
   if (state.loading) return <Spinner />
   if (state.error) {
     return (
       <Alert>
         {state.error}{' '}
-        <button type="button" className="cursor-pointer font-semibold underline" onClick={state.reload}>Try again</button>
+        {!PERMANENT_ERRORS.includes(state.status) && (
+          <button type="button" className="cursor-pointer font-semibold underline" onClick={state.reload}>Try again</button>
+        )}
       </Alert>
     )
   }

@@ -112,6 +112,24 @@ Individual modules will be developed in separate branches and integrated into ma
 
 Under Development
 
+### Member 3 module (branch `rach-m3`) — citizen portal, complaints, incidents
+
+Tested against the shared Supabase project on 2026-12-19; details and limits in
+[docs/MEMBER3_PLAN.md](docs/MEMBER3_PLAN.md). Member 1 / Member 2 integrations are **mock adapters**
+labelled `MOCK DATA` until their APIs exist ([docs/API.md](docs/API.md)).
+
+Run locally (Windows PowerShell, from the repository root; keys go in the git-ignored
+`backend/.env` and `frontend/.env`, see [docs/SUPABASE_SETUP.md](docs/SUPABASE_SETUP.md)):
+
+```powershell
+.\venv\Scripts\Activate.ps1
+cd backend; uvicorn app.main:app --port 8000        # http://localhost:8000/health
+cd frontend; npm install; npm run dev               # http://localhost:5173  (second terminal)
+```
+
+Tests: `cd backend; pytest` · `cd frontend; npm test; npm run lint; npm run build` ·
+`cd supabase/tests; npm test` · against the real project: `cd backend; python -m scripts.e2e_real_supabase`.
+
 
 
 \## Disclaimer
@@ -140,6 +158,8 @@ npm run dev
 
 Tests: `pytest` in `backend`, and `npm test` in `frontend` and in `supabase/tests`.
 
-More: [API and integration contracts](docs/API.md) · [Module plan and status](docs/MEMBER3_PLAN.md)
+More: [API and integration contracts](docs/API.md) · [Module plan and status](docs/MEMBER3_PLAN.md) ·
+[Demo script](docs/DEMO_SCRIPT.md) · [Viva Q&A](docs/VIVA_QA.md) ·
+[Guide for Members 1 and 2](docs/INTEGRATION_GUIDE.md)
 
 Police referrals in this project are **simulated**. It does not file an FIR or contact the police.

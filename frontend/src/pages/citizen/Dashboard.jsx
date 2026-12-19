@@ -5,7 +5,7 @@ import { useAuth } from '../../context/auth'
 import { useLoad } from '../../hooks/useLoad'
 
 const TILES = [
-  ['total', 'Submitted'], ['pending', 'Pending'], ['under_review', 'Under review'],
+  ['total', 'Total'], ['pending', 'Pending'], ['under_review', 'Under review'],
   ['in_progress', 'Being collected'], ['resolved', 'Resolved'],
 ]
 

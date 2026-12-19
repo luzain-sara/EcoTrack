@@ -81,3 +81,39 @@ test('a visitor gets no protected content', () => {
     assert.ok(!renderPage(path, null).includes('BLR-'), path)
   }
 })
+
+// ---- small usability fixes ----
+const withLoad = (override, fn) => {
+  globalThis.__useLoadOverride = override
+  try { return fn() } finally { delete globalThis.__useLoadOverride }
+}
+
+test('admin list with nothing submitted says so, not "match these filters"', () => {
+  const html = withLoad({ data: { items: [], total: 0 } }, () => renderPage('/admin/complaints', admin))
+  assert.ok(html.includes('No complaints have been submitted yet.'))
+  assert.ok(!html.includes('match these filters'))
+})
+
+test('a 404 has no retry button but a server error does', () => {
+  const missing = withLoad({ error: 'Complaint not found', status: 404 }, () => renderPage('/complaints/c1', citizen))
+  assert.ok(missing.includes('Complaint not found'))
+  assert.ok(!missing.includes('Try again'))
+  const broken = withLoad({ error: 'Database error', status: 502 }, () => renderPage('/complaints/c1', citizen))
+  assert.ok(broken.includes('Try again'))
+})
+
+test('a malformed id in the address gives a plain sentence', async () => {
+  const { errorMessage } = await import(pathToFileURL(`${outDir}/entry.mjs`))
+  const bad = { response: { status: 422, data: { detail: [{ loc: ['path', 'incident_id'], msg: 'Input should be a valid UUID' }] } } }
+  assert.equal(errorMessage(bad), 'This link is not valid. Go back and open the item from your list.')
+  const form = { response: { data: { detail: [{ loc: ['body', 'address'], msg: 'too short' }] } } }
+  assert.equal(errorMessage(form), 'address: too short')
+})
+
+test('the navigation wraps on small screens instead of scrolling sideways', () => {
+  const html = renderPage('/', citizen)
+  const nav = html.match(/<nav[^>]*>/)[0]
+  assert.ok(nav.includes('flex-wrap'))
+  assert.ok(!nav.includes('overflow-x'))
+  for (const tab of ['Dashboard', 'Report', 'My complaints', 'Incidents']) assert.ok(html.includes(tab), tab)
+})

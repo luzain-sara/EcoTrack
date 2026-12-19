@@ -337,6 +337,12 @@ revoke execute on function public.is_incident_officer() from public, anon;
 grant execute on function public.is_admin() to authenticated, service_role;
 grant execute on function public.is_incident_officer() to authenticated, service_role;
 
+-- handle_new_user() is a trigger function: only the auth.users trigger needs it, and a trigger
+-- does not check the signed-in user's EXECUTE right when it fires. Nobody should call it directly.
+-- (is_admin / is_incident_officer must stay executable by signed-in users because the RLS
+-- policies above call them with the user's own rights; they only report on the caller.)
+revoke execute on function public.handle_new_user() from public, anon, authenticated;
+
 -- =====================================================================
 -- ROW LEVEL SECURITY
 -- Only SELECT policies are defined. With RLS on and no INSERT/UPDATE/DELETE
