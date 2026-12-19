@@ -143,6 +143,16 @@ for (const [label, setup] of [['with automatic grants', AUTO_GRANTS], ['without 
       assert.equal(rows.length, 1)
     })
 
+    test('the sign-up trigger function cannot be called by browsers, the role helpers only by users', async () => {
+      const can = async (role, fn) =>
+        (await one(`select has_function_privilege($1, $2, 'execute') as ok`, [role, fn])).ok
+      for (const role of ['anon', 'authenticated']) {
+        assert.equal(await can(role, 'public.handle_new_user()'), false, `${role} handle_new_user`)
+      }
+      assert.equal(await can('anon', 'public.is_admin()'), false)
+      assert.equal(await can('authenticated', 'public.is_admin()'), true) // RLS policies need it
+    })
+
     test('buckets are private', async () => {
       const rows = (await db.query('select id, public from storage.buckets order by id')).rows
       assert.deepEqual(rows, [
