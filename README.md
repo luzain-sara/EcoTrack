@@ -158,6 +158,8 @@ npm run dev
 
 Tests: `pytest` in `backend`, and `npm test` in `frontend` and in `supabase/tests`.
 
-More: [API and integration contracts](docs/API.md) · [Module plan and status](docs/MEMBER3_PLAN.md)
+More: [API and integration contracts](docs/API.md) · [Module plan and status](docs/MEMBER3_PLAN.md) ·
+[Demo script](docs/DEMO_SCRIPT.md) · [Viva Q&A](docs/VIVA_QA.md) ·
+[Guide for Members 1 and 2](docs/INTEGRATION_GUIDE.md)
 
 Police referrals in this project are **simulated**. It does not file an FIR or contact the police.
