@@ -71,3 +71,11 @@ POST /api/dispatch/requests        X-Integration-Key: <FLEET_MEMBER1_KEY>   (I w
 Compatibility approach: our endpoints accept their current payload unchanged; nothing in their code needs to change before Phase 6.
 
 **Completion callback (Phase 2.5, verified in DB tests):** `COLLECTED` is sent only when the complaint and every leftover/extra-waste child are collected. If a leftover is cancelled the complaint is never reported collected; Member 3's officer closes it manually.
+
+**Member 3 update `613b569` (merged 2026-12-19, docs + one test only; no `backend/app` or migration change) — requirements for the Phase 3 callback sender:**
+- Send exactly `source_id`, `request_id`, `status`, `notes` (≤ 1000 chars); any extra field → 422, status other than `IN_PROGRESS`/`COLLECTED` → 422. Already how the frozen payload is defined.
+- Their callback returns **409 while the complaint is still `VERIFIED`** (recommended but not yet approved). Our sender must only fire after our approve succeeded, and must treat 409 as retry-later, not as delivered; 401/503 = key problem, 404 = unknown complaint (do not retry forever).
+- Send `INTEGRATION_API_KEY` on the callback; their outgoing `DISPATCH_API_KEY` is what we check (verified mapping, `app/fleet/deps.py`).
+- `UNCOLLECTED_GARBAGE` and the other six categories are accepted by migration 002 and `WASTE_CATEGORIES` (a test keeps this in sync with their enum). No change needed.
+- Their doc line 3 of `docs/INTEGRATION_GUIDE.md` ("neither teammate has pushed code") is now stale; not ours to edit.
+- They ask for a hosted check of `has_function_privilege('authenticated','public.handle_new_user()','execute')` (expect false): same query is in our SQL Editor steps.
