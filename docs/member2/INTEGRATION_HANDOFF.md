@@ -69,3 +69,5 @@ POST /api/dispatch/requests        X-Integration-Key: <FLEET_MEMBER1_KEY>   (I w
 | M3-R2 (optional) | Approve is sent with no body. | Send `{"truck_id": <quoted registration's truck_id>}`. | None (we use the quoted truck). | — |
 
 Compatibility approach: our endpoints accept their current payload unchanged; nothing in their code needs to change before Phase 6.
+
+**Completion callback (Phase 2.5, verified in DB tests):** `COLLECTED` is sent only when the complaint and every leftover/extra-waste child are collected. If a leftover is cancelled the complaint is never reported collected; Member 3's officer closes it manually.

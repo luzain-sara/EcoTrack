@@ -38,6 +38,7 @@ drop function if exists public.fleet_update_truck(text, jsonb, boolean, uuid);
 drop function if exists public.fleet_create_truck(text, text, numeric, text[], text, uuid);
 drop function if exists public.fleet_release_assignment(uuid, text, text, uuid, text, text);
 drop function if exists public.fleet_mark_chain_collected(uuid);
+drop function if exists public.fleet_chain_root(uuid);
 drop function if exists public.fleet_assignment_json(public.fleet_assignments);
 drop function if exists public.fleet_request_json(public.fleet_collection_requests);
 drop function if exists public.fleet_truck_json(public.fleet_trucks);
@@ -113,25 +114,35 @@ begin
   return a.reserved_kg;
 end $$;
 
--- When a request is collected, tell Member 3 ONCE the whole chain (request + any leftover children)
--- is collected. Only CITIZEN_COMPLAINT roots are reported. Deferred while any leftover is still open.
-create function public.fleet_mark_chain_collected(p_request uuid)
-returns void language plpgsql security invoker set search_path = public as $$
-declare v_root uuid := p_request; v_parent uuid; v_open boolean;
+-- Root of a request's parent chain (read without locks; parent links never change after insert).
+create function public.fleet_chain_root(p_request uuid)
+returns uuid language plpgsql stable security invoker set search_path = public as $$
+declare v_root uuid := p_request; v_parent uuid; v_n integer := 0;
 begin
   loop
     select parent_request_id into v_parent from public.fleet_collection_requests where id = v_root;
-    exit when v_parent is null;
-    v_root := v_parent;
+    exit when v_parent is null or v_n > 50;
+    v_root := v_parent; v_n := v_n + 1;
   end loop;
+  return v_root;
+end $$;
 
+-- When a request is collected, tell Member 3 ONCE that the whole chain (request + every leftover /
+-- extra-waste child) is collected. Only CITIZEN_COMPLAINT roots are reported.
+-- HONESTY RULE: only COLLECTED counts as done. An open child defers the callback; a CANCELLED child
+-- means that waste was never picked up, so COLLECTED is NEVER sent (the complaint stays in progress
+-- on Member 3's side for an officer to close manually). The caller already holds the root's row lock.
+create function public.fleet_mark_chain_collected(p_request uuid)
+returns void language plpgsql security invoker set search_path = public as $$
+declare v_root uuid := public.fleet_chain_root(p_request); v_unfinished boolean;
+begin
   with recursive d(id, status) as (
     select id, status from public.fleet_collection_requests where parent_request_id = v_root
     union all
     select c.id, c.status from public.fleet_collection_requests c join d on c.parent_request_id = d.id)
-  select exists (select 1 from d where status not in ('COLLECTED', 'CANCELLED')) into v_open;
+  select exists (select 1 from d where status <> 'COLLECTED') into v_unfinished;
 
-  if not v_open then
+  if not v_unfinished then
     update public.fleet_collection_requests
        set callback_pending = 'COLLECTED', callback_attempts = 0
      where id = v_root and source_type = 'CITIZEN_COMPLAINT' and status = 'COLLECTED';
@@ -442,6 +453,8 @@ begin
   if p_reason is null or char_length(btrim(p_reason)) not between 1 and 500 then
     return public.fleet_fail('VALIDATION_ERROR', 'A reason (1-500 characters) is required');
   end if;
+  perform 1 from public.fleet_collection_requests
+   where id in (public.fleet_chain_root(p_request), p_request) order by id for update;    -- chain root + this request, id order
   select * into r from public.fleet_collection_requests where id = p_request for update;
   if not found then return public.fleet_fail('REQUEST_NOT_FOUND', 'Request not found'); end if;
   if r.status = 'COLLECTED' then return public.fleet_fail('REQUEST_ALREADY_COLLECTED', 'This request has already been collected'); end if;
@@ -460,10 +473,7 @@ begin
      set status = 'CANCELLED', callback_pending = null, recommendation = null, recommended_truck_id = null,
          quoted_truck_id = null, recommended_at = null
    where id = r.id returning * into r;
-  -- a cancelled leftover/extra-waste child may be the last open piece of its complaint (BR-17)
-  if r.parent_request_id is not null then
-    perform public.fleet_mark_chain_collected(r.id);
-  end if;
+  -- a cancelled leftover/extra-waste child means that waste was NOT collected: it never lets the chain report COLLECTED
   perform public.fleet_audit(p_actor, 'REQUEST_CANCELLED', 'collection_request', r.id::text,
     jsonb_build_object('reason', p_reason, 'released_kg', v_released, 'actor_kind', p_actor_kind));
   return jsonb_build_object('ok', true, 'released_kg', v_released, 'request', public.fleet_request_json(r));
@@ -681,7 +691,9 @@ begin
                              jsonb_build_object('status', a.status));
   end if;
 
-  select * into r from public.fleet_collection_requests where id = a.request_id for update;      -- 1. request
+  perform 1 from public.fleet_collection_requests                                                -- 1. request(s): chain root + this one,
+   where id in (public.fleet_chain_root(a.request_id), a.request_id) order by id for update;    --    in id order (no lost COLLECTED callback)
+  select * into r from public.fleet_collection_requests where id = a.request_id for update;
   select * into t from public.fleet_trucks where id = a.truck_id for update;                     -- 2. truck
   select * into a from public.fleet_assignments where id = p_assignment for update;              -- 3. assignment (re-read)
   if a.status = 'COMPLETED' then

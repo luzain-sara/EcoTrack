@@ -280,7 +280,7 @@ for (const [label, setup] of [['with automatic grants', AUTO_GRANTS], ['without 
       assert.deepEqual(await invariants(), [])
     }))
 
-    test('cancelling the leftover child lets the complaint finish (callback queued)', () => tx(async () => {
+    test('cancelling the leftover child NEVER reports COLLECTED (that waste was not collected)', () => tx(async () => {
       await setupTr3()
       const c = await newReq('C-CANCEL-CHILD', 120, 'CITIZEN_COMPLAINT')
       const a = (await approve(c.request.id, 'TR-003', 'INTEGRATION', 'complaints')).assignment
@@ -290,6 +290,42 @@ for (const [label, setup] of [['with automatic grants', AUTO_GRANTS], ['without 
       assert.notEqual((await pending()).callback_pending, 'COLLECTED')
       const r = await call('fleet_cancel_request', done.leftover_request.id, 'spurious', null, 'USER')
       assert.equal(r.ok, true, JSON.stringify(r))
+      assert.notEqual((await pending()).callback_pending, 'COLLECTED')
+      assert.deepEqual(await invariants(), [])
+    }))
+
+    test('a cancelled sibling blocks COLLECTED even when the other leftover is later collected', () => tx(async () => {
+      await setupTr3()
+      const c = await newReq('C-SIBLINGS', 120, 'CITIZEN_COMPLAINT')
+      const a = (await approve(c.request.id, 'TR-003', 'INTEGRATION', 'complaints')).assignment
+      for (const to of ['EN_ROUTE', 'ARRIVED']) await call('fleet_transition_assignment', a.id, to, drv1, 'USER', drv1, null)
+      // two extra-waste children while the assignment is active, then the root completes in full
+      const e1 = await call('fleet_create_assistance', a.id, drv1, 'EXTRA_WASTE', 10, null)
+      const e2 = await call('fleet_create_assistance', a.id, drv1, 'EXTRA_WASTE', 15, null)
+      assert.equal(e1.ok && e2.ok, true, JSON.stringify([e1, e2]))
+      await call('fleet_complete_assignment', a.id, 120, 0, drv1, 'USER', drv1)
+      const pending = () => one(`select callback_pending from public.fleet_collection_requests where id = $1`, [c.request.id])
+      assert.notEqual((await pending()).callback_pending, 'COLLECTED')        // two children still open
+      await call('fleet_cancel_request', e1.request.id, 'not real', null, 'USER')
+      const a2 = (await approve(e2.request.id, 'TR-003', 'USER', 'dispatcher')).assignment
+      for (const to of ['EN_ROUTE', 'ARRIVED']) await call('fleet_transition_assignment', a2.id, to, drv1, 'USER', drv1, null)
+      const done = await call('fleet_complete_assignment', a2.id, 15, 0, drv1, 'USER', drv1)
+      assert.equal(done.ok, true, JSON.stringify(done))
+      assert.notEqual((await pending()).callback_pending, 'COLLECTED')        // e1 was cancelled = uncollected
+      assert.deepEqual(await invariants(), [])
+    }))
+
+    test('every piece collected (children included) queues COLLECTED exactly for the root', () => tx(async () => {
+      await setupTr3()
+      const c = await newReq('C-ALL-DONE', 120, 'CITIZEN_COMPLAINT')
+      const a = (await approve(c.request.id, 'TR-003', 'INTEGRATION', 'complaints')).assignment
+      for (const to of ['EN_ROUTE', 'ARRIVED']) await call('fleet_transition_assignment', a.id, to, drv1, 'USER', drv1, null)
+      const done = await call('fleet_complete_assignment', a.id, 80, 40, drv1, 'USER', drv1)
+      const pending = () => one(`select callback_pending from public.fleet_collection_requests where id = $1`, [c.request.id])
+      assert.notEqual((await pending()).callback_pending, 'COLLECTED')
+      const a2 = (await approve(done.leftover_request.id, 'TR-003', 'USER', 'dispatcher')).assignment
+      for (const to of ['EN_ROUTE', 'ARRIVED']) await call('fleet_transition_assignment', a2.id, to, drv1, 'USER', drv1, null)
+      await call('fleet_complete_assignment', a2.id, 40, 0, drv1, 'USER', drv1)
       assert.equal((await pending()).callback_pending, 'COLLECTED')
       assert.deepEqual(await invariants(), [])
     }))

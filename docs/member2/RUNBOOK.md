@@ -63,6 +63,7 @@ Readiness check: `curl localhost:8000/api/fleet/health` → `{"module":"fleet","
 **Lock order:** request → truck(s) ascending id → assignment. Replays (same state / terminal) return before locking. `40P01/40001` are retried once by `app/fleet/rpc.py`, then `409 TRY_AGAIN`.
 
 **Capacity semantics:** approval reserves the estimate (conditional UPDATE + CHECK); cancel/decline releases exactly once; completion releases that assignment's reservation and adds the **actual** weight; if actual + load + *other* reservations > max → `409 LOAD_EXCEEDS_CAPACITY` with `max_actual_kg`, nothing changes (no clamping); `leftover_kg` creates a linked follow-up request. Check consistency any time: `GET /api/fleet/invariants` (admin) or `select * from fleet_check_invariants();` — empty means healthy.
+**Completion callback honesty (Phase 2.5):** `COLLECTED` is queued for a complaint only when every request in its chain (leftover / extra-waste children, recursively) is `COLLECTED`. An open child defers it; a **cancelled** child means that waste was never collected, so `COLLECTED` is **never** queued for that complaint — it stays in progress on Member 3's side until an officer closes it. Completion and request-cancel lock the chain root and the request in id order before the truck.
 
 **Assignment transitions:** ASSIGNED→ACCEPTED|EN_ROUTE|DECLINED; ACCEPTED→EN_ROUTE|DECLINED; EN_ROUTE→ARRIVED; ARRIVED→COMPLETED; staff cancel from any active state. Repeats of the same state are no-ops; terminal states reject changes.
 
