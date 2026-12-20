@@ -17,6 +17,7 @@ Read this table before trusting anything else in this document.
 | Firmware `hardware/esp32_sensor_test/` | **Written, NOT compiled** | no C++ compiler, `arduino-cli` or Arduino IDE was available where it was written, and downloading one was blocked. Only a mechanical check was done (brackets balanced, every constant used is defined). **First action when you open it in the Arduino IDE: press Verify and fix whatever it reports** |
 | `hardware/tests/test_bin_math.cpp` | **Written, NOT run** | PC unit test of the arithmetic; the expected numbers were calculated independently in Python |
 | Telemetry example `telemetry.h` | **Proposed example, off by default, NOT compiled** | not connected to any endpoint |
+| Dual-bin firmware `hardware/esp32_dual_bin/` (section 12) | **Written, NOT compiled, NOT run on a board** | approved by Luzain; the single-bin sketch is unchanged; its contract tests pass against the backend code, which proves agreement on paper only |
 | Physical behaviour (readings, calibration, mounting, noise, range) | **NOT tested** | nothing has been assembled |
 | Telemetry contract | **Proposed, now implemented in the backend (unreviewed)** | `feature/member1-backend` implements it ([SMART_BIN_BACKEND.md](SMART_BIN_BACKEND.md)) and a test checks the firmware sources against the server; Vaishnavi has not confirmed it, and nothing has been run end to end with a device |
 
@@ -350,3 +351,132 @@ Copy this list into your notes and tick it as you go. Nothing is ticked yet beca
 | `hardware/esp32_sensor_test/secrets.example.h` | template for `secrets.h` (git-ignored) |
 | `hardware/tests/test_bin_math.cpp` | PC unit test (not yet run) |
 | `hardware/.gitignore` | keeps `secrets.h` out of git |
+| `hardware/esp32_dual_bin/` | the two-bin sketch (`esp32_dual_bin.ino`, `config.h`, `dual_core.h`, `telemetry.h`, `bin_math.h` copy, `secrets.example.h`); section 12 |
+| `hardware/tests/test_dual_core.cpp` | PC unit test of the two-bin decisions (not yet run) |
+
+## 12. Two bins on one ESP32 (dual-bin firmware `hardware/esp32_dual_bin/`)
+
+Luzain approved building the two-bin variant (design: [DUAL_BIN_FIRMWARE_DESIGN.md](DUAL_BIN_FIRMWARE_DESIGN.md)). **One bin stays the default**; the single-bin sketch in
+`hardware/esp32_sensor_test/` is **unchanged** (a test pins its files byte for byte), so a rollback is just flashing it again. Everything in this section is **written, not compiled
+and not physically tested**; the status table in section 1 applies to it as well.
+
+### 12.1 Status of the dual-bin pieces
+
+| Item | Status |
+|---|---|
+| `hardware/esp32_dual_bin/` sketch, `dual_core.h`, `telemetry.h`, `config.h` | **Written, NOT compiled** (no compiler or Arduino tooling on the machine that wrote them) |
+| `hardware/tests/test_dual_core.cpp` (PC unit test of the decisions) | **Written, NOT run** |
+| `backend/tests/test_smartbins_dual_firmware.py` | **Runs and passes.** It reads the firmware sources, runs a Python mirror of the decision rules and feeds the result to the real backend code (fake database). It proves the two sides agree on paper; it does not prove the firmware compiles |
+| GPIO 27, 34, 35, 16 for bin B | **Proposed**; confirm on the actual board (a compile-time check already refuses duplicate, strapping, flash and serial pins and output on an input-only pin) |
+| Wiring, dividers, mounting, power, crosstalk, timing | **NOT tested**; nothing has been assembled |
+| Wi-Fi, HTTP, keys, the 403 mismatch, key revocation | **NOT tested against any server** (`ENABLE_TELEMETRY` 0, `TELEMETRY_DRY_RUN` 1 by default) |
+
+### 12.2 Quantities for two bins
+
+| Part | Qty | Part | Qty |
+|---|---|---|---|
+| ESP32 DevKit V1 | 1 | Bin with a lid for the sensor | 2 |
+| HC-SR04 (5 V type) | 2 | Load cell mounting plates | 4 |
+| HX711 module | 2 | Spacers 5-10 mm (2 per cell) | 4 |
+| Full-bridge 4-wire load cell, **5 kg or 10 kg, chosen per bin** | 2 | Mounting screws and nuts | 2 sets |
+| 1 kΩ resistor (ECHO divider, upper) | 2 | Overload stop (bolt or block) | 2 |
+| 2 kΩ resistor (ECHO divider, lower) | 2 | Larger breadboard (830 points) or two | 1 |
+| Jumper wires (about 24 used) | 1 kit | USB data cable | 1 |
+| 5 V supply, at least 1 A (2 A gives margin) | 1 | Optional 100 nF + 10 µF at each HX711 | 2 pairs |
+
+If the HC-SR04 modules are the 3.3 V type (HC-SR04P), connect ECHO directly and omit the divider resistors; both sensors must then be the same type.
+
+### 12.3 Wiring (bin A keeps the single-bin pins; bin B is purely additive)
+
+| From | To | Note |
+|---|---|---|
+| ESP32 VIN (5 V) | HC-SR04 A VCC and HC-SR04 B VCC | 5 V sensors |
+| ESP32 3V3 | HX711 A VCC and HX711 B VCC | 3.3 V so DOUT swings to 3.3 V |
+| ESP32 GND | common rail: both HC-SR04 GND, both HX711 GND, both dividers' 2 kΩ | one common ground |
+| GPIO 25 | HC-SR04 A TRIG | |
+| HC-SR04 A ECHO | divider A: 1 kΩ in series, 2 kΩ to GND; the junction goes to **GPIO 26** | about 3.3 V |
+| GPIO 27 | HC-SR04 B TRIG | |
+| HC-SR04 B ECHO | divider B: its **own** 1 kΩ and 2 kΩ; the junction goes to **GPIO 34** (input-only pin) | about 3.3 V |
+| HX711 A DT / SCK | GPIO 32 / GPIO 33 | |
+| HX711 B DT / SCK | **GPIO 35** (input-only) / **GPIO 16** | each HX711 has its own clock and data line: never share them |
+| Load cell A, B: E+ E- A+ A- | HX711 A, B: E+ E- A+ A- | the load cell manufacturer's diagram wins (3.4); channel B inputs of each HX711 stay open |
+
+```
+ HC-SR04 A ECHO ──[ 1 kΩ ]──┬── GPIO 26          HC-SR04 B ECHO ──[ 1 kΩ ]──┬── GPIO 34
+                            [ 2 kΩ ]                                         [ 2 kΩ ]
+                             GND                                              GND
+```
+
+* **Two separate dividers.** Never join the two ECHO lines or share a divider: the sensors would drive each other. Measure each junction (about 3.3 V) with the sensor pinging **before** it is connected to the board.
+* TRIG is driven at 3.3 V, which the HC-SR04 accepts (3.2). Pins avoided on purpose: 0, 2, 12, 15 (boot), 6-11 (flash), 1 and 3 (serial), 14, 36 and 39.
+* Power on paper: about 0.6 A worst case (Wi-Fi peaks dominate), so a 1 A supply is enough and 2 A gives margin. **Not measured.**
+
+### 12.4 Mechanical arrangement and safe load-cell mounting for two bins
+
+* Each bin has its **own** platform, load cell, spacers and overload stop, built exactly as in 4.2. Never put both bins on one cell, and never let one platform rest on the other bin.
+* Point each ultrasonic sensor at **its own bin** and keep the two beams from crossing: bins side by side are fine, a sensor facing the other bin's sensor is not.
+* Weigh platform + bin for **each** bin and enter it (`a tarekg`, `b tarekg`): the rating applies to platform + bin + waste (4.3). A bin whose platform and bin take more than half of a 5 kg rating should use the 10 kg cell.
+* Avoid shock loads and leaning on either platform; keep each overload stop (4.2) set.
+
+### 12.5 Configurable 5 kg or 10 kg, per bin
+
+Each bin's load cell is **5 kg or 10 kg and they may differ**. Enter each rating once: `a rated 5`, `b rated 10`, then `save`. Until a bin's rating is entered the firmware sends **no weight** for that bin
+(the fill level still goes), because every threshold in this section is a share of the rating. The backend registers the same value as `rated_kg` for that bin.
+
+### 12.6 Build and upload (installation commands, nothing was run)
+
+```
+arduino-cli core update-index
+arduino-cli core install esp32:esp32
+arduino-cli lib install HX711
+arduino-cli compile --fqbn esp32:esp32:esp32 hardware/esp32_dual_bin          # PENDING: not run
+arduino-cli upload  --fqbn esp32:esp32:esp32 -p COM3 hardware/esp32_dual_bin   # your port; PENDING
+```
+
+Optional PC check of the decision code (any C++11 compiler): `g++ -std=c++11 -Wall -Wextra -o test_dual_core hardware/tests/test_dual_core.cpp && ./test_dual_core` (**PENDING, not run**).
+Record the esp32 core and HX711 library versions here when it has been compiled. Telemetry additionally needs `secrets.h` copied from `secrets.example.h`, with **two different** device keys (one per bin); see [HARDWARE_INTEGRATION.md](HARDWARE_INTEGRATION.md) section 8.
+
+### 12.7 Serial commands, calibration and saved data (per bin)
+
+Every command names its bin, so a calibration can never go to the wrong bin: `a tare`, `b cal 2.0`, `b rated 10`, `a empty`, `a full`, `a interval 30`, `a show`, `all show`, `save` (both bins), `a save`, `b reset`, `help`.
+A command without `a` or `b` is refused and nothing changes. `all` works only for `show`, `save`, `raw` and `interval` (it never calibrates both bins at once). Calibrate one bin at a time, with the other bin's platform empty and still, following section 7.
+Bin A is saved in the flash namespace `bin0` and bin B in `bin1`; changing one never changes the other. Bin A with no values of its own **reads once** the single-bin sketch's namespace `bintest` (read-only; type `a save` to keep it), and `bintest` is never written or erased, so flashing the single-bin sketch back finds its calibration.
+
+### 12.8 What the firmware sends and when it stays silent
+
+| Situation | What is sent for that bin |
+|---|---|
+| Both sensors good and calibrated | weight, fill and distance |
+| Ultrasonic fails (no echo, too few pings, beyond empty) | **weight only**: `fill_level_percent` and `distance_cm` are `null` |
+| Load cell fails (HX711 silent, saturated, overload, negative weight) | **fill only**: `weight_kg` is `null` |
+| Distances still placeholders (`empty`/`full` not measured) | no fill; weight only |
+| Not tared, no scale factor, or rating not entered | no weight; fill only |
+| Nothing usable | **no payload** (the backend would answer 422 `NO_MEASUREMENT`) |
+| Weight a little below zero (under 2 % of the rating) | sent as `0.00`; a clearly negative weight is withheld (the backend accepts 0 and above only) |
+
+Unlike the single-bin sketch, nothing is sent from an uncalibrated sensor: the backend turns a weight or fill level at the collection threshold into an automatic collection request.
+One bin's failure never stops the other: each bin has its own flags, health, queue, key and retry clock, and a sensor silent for 3 cycles is probed only every 5 s, doubling up to 60 s, so it cannot slow the other bin.
+
+### 12.9 Sequential pinging
+
+A single `PingGuard` is the only code that decides when a ping may start: one ping in the air at a time, 60 ms between pings of one sensor, **at least 100 ms of silence between bin A's last ping and bin B's first**.
+A cycle is ping A (5 pings), ping B (5 pings), then both load cells: about 2.6 s when healthy, so the measurement interval is 3 s (a compile-time check refuses less). The telemetry interval is per bin and unchanged (30 s).
+
+### 12.10 Two-bin test checklist (all **NOT RUN**; bench tests need hardware)
+
+| # | Check | Pass when |
+|---|---|---|
+| T1 | `arduino-cli compile` of the dual sketch; record versions | no errors |
+| T2 | Wire only bin A and use `a ...` commands | behaves like the single-bin sketch |
+| T3 | Add bin B; measure both divider junctions while the sensors ping | about 3.3 V, never 5 V on a GPIO |
+| T4 | GPIO 27, 34, 35 and 16 on the real board | as designed |
+| T5 | Cover sensor A, then B, while the other reads a still target | the other reading does not move beyond its normal noise |
+| T6 | Log ping timestamps | never two pings in flight; gaps at least 60 ms and 100 ms |
+| T7 | Calibrate A, then B (5 and 10 kg cells if available) | each within about 1 % of its rating; A's calibration does not change B's |
+| T8 | Power-cycle | both calibrations return; `bintest` unchanged |
+| T9 | Unplug the HC-SR04 of one bin, then its load cell | that bin keeps sending the other signal; the other bin is unaffected |
+| T10 | Dry run with telemetry on | two JSON payloads, each with its own `bin_id` |
+| T11 | Real send to **test** bins with **test** keys | two bins appear with independent values |
+| T12 | Send B's reading with A's key (test setup only) | 403 `BIN_MISMATCH` |
+| T13 | Revoke B's key | B reports 401 and stops; A continues |
+| T14 | Wi-Fi outage of 2 minutes | queues deliver afterwards (readings older than 4 minutes are dropped) |

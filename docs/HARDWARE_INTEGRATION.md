@@ -176,3 +176,20 @@ unsent readings wait in a queue of 10 (the oldest is dropped when full, about 5 
 | Member 1's dispatch trigger with a duplicate-request rule | Vaishnavi + Luzain | SMART_BIN dispatch |
 
 Member 3 needs nothing further from the hardware work. Optional, only if the demo needs it before her API exists: one sample `IND-001` entry in our mock bin directory (not done).
+
+## 8. Two bins on one ESP32 (dual-bin firmware)
+
+Approved by Luzain; written, **not compiled, not run on a board**. Wiring and the build commands are in [HARDWARE_SETUP.md](HARDWARE_SETUP.md) section 12, the design in [DUAL_BIN_FIRMWARE_DESIGN.md](DUAL_BIN_FIRMWARE_DESIGN.md).
+
+* **Backend: no change for the telemetry contract.** Two bins are two registrations (`IND-001`, `IND-002`), each with its own `rated_kg` (5 or 10), `capacity_kg`, distances and interval, and **two device keys**
+  (`POST /api/smart-bins/{bin_id}/devices` for each). A key is valid for its own bin only: a reading sent with the other bin's key is answered **403 `BIN_MISMATCH`**; a revoked key is **401** and stops only that bin.
+* **Same payload, same endpoint** (`POST /api/telemetry/readings`, header `X-Device-Key`): the format string of the dual sketch is byte for byte the single-bin one, one POST per bin per interval.
+* **Weight-only and fill-only are valid payloads.** If the ultrasonic sensor fails, a bin sends `{"bin_id":"IND-001","weight_kg":3.21,"fill_level_percent":null,"distance_cm":null,"timestamp":null}`; if the load cell fails,
+  `weight_kg` is `null` and the fill level and distance go. Neither is ever invented. With nothing usable no payload is built (the backend answers 422 `NO_MEASUREMENT` to an empty one). The backend keeps a
+  separate "last weight" and "last fill" time per bin, and the automatic collection rules use only the signals that are fresh ([SMART_BIN_BACKEND.md](SMART_BIN_BACKEND.md)).
+* **Weights are 0 and above.** The backend refuses a negative `weight_kg` (422). The dual sketch reports noise a little under zero (below 2 % of the rating) as `0.00` and withholds a clearly negative weight (it also flags it).
+* **Nothing from an uncalibrated sensor.** Because a weight or fill level at the collection threshold creates a collection request, the dual sketch sends no weight until the bin is tared, scaled and its rating entered, and no fill level until `empty` and `full` are measured.
+* **Per-bin queues and retries.** Ten readings per bin, oldest dropped first, readings older than 4 minutes dropped (the backend ignores device clocks more than 5 minutes off), at most 20 attempts per reading, a retry delay per bin
+  of 2 s doubling to 30 s. `401`, `403` and other `4xx` (except 408 and 429) are dropped with a message naming the bin; network errors, 408, 429 and `5xx` are retried. One HTTP request per loop, alternating bins; Wi-Fi reconnects with backoff.
+* **Two keys in `secrets.h`** (`TELEMETRY_DEVICE_KEY_A`, `TELEMETRY_DEVICE_KEY_B`), git-ignored, never in a tracked file; the sketch refuses to send if the keys are placeholders, JWT-looking or **identical**. Telemetry is off and dry-run by default.
+* **Hosted and hardware verification: none.** The firmware tests read the sources and drive the backend code with a fake database; see [HOSTED_VERIFICATION_CHECKLIST.md](HOSTED_VERIFICATION_CHECKLIST.md).

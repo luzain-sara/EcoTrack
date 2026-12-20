@@ -6,6 +6,8 @@ Standalone test firmware for the EcoTrack smart bin (ESP32 DevKit V1 + HC-SR04 +
 * **Data contract and open questions for Member 1:** [docs/HARDWARE_INTEGRATION.md](../docs/HARDWARE_INTEGRATION.md).
 * `esp32_sensor_test/`: the Arduino sketch. Serial monitor only; Wi-Fi/HTTP code is off by default and not connected to any endpoint.
 * `tests/test_bin_math.cpp`: PC unit test of the arithmetic.
+* `esp32_dual_bin/`: the **two-bin** variant (one ESP32, two HC-SR04, two HX711, two 5 kg or 10 kg load cells; bin ids `IND-001` and `IND-002`). Approved by Luzain; the single-bin sketch above is unchanged. See [docs/HARDWARE_SETUP.md](../docs/HARDWARE_SETUP.md) section 12.
+* `tests/test_dual_core.cpp`: PC unit test of the two-bin decisions (not yet run).
 
-**Status:** written before the hardware arrived. **Not compiled, not physically tested.** Press *Verify* in the Arduino IDE first.
+**Status:** written before the hardware arrived. **Not compiled, not physically tested** (both sketches). Press *Verify* in the Arduino IDE first.
 Never put Wi-Fi passwords or keys in tracked files: copy `secrets.example.h` to `secrets.h` (git-ignored) only if you enable telemetry.
