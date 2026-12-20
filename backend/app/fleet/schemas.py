@@ -10,7 +10,7 @@ from typing import Annotated
 from pydantic import (computed_field, AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field,
                       field_validator, model_validator)
 
-from app.fleet.constants import (MAX_ESTIMATE_KG, SERIOUS_INCIDENT_CATEGORIES, WASTE_CATEGORIES,
+from app.fleet.constants import (MAX_ESTIMATE_KG, MIN_ESTIMATE_KG, SERIOUS_INCIDENT_CATEGORIES, WASTE_CATEGORIES,
                                  Activity, AssignmentStatus, AssistanceKind, ExternalSource, Freshness, GpsSource,
                                  Priority, RequestStatus, RoutingMethod, TruckStatus, WasteType)
 from app.fleet.domain import available_capacity_kg, capacity_violations, to_utc
@@ -45,9 +45,16 @@ class DispatchRequestCreate(BaseModel):
     longitude: Longitude
     category: str
     priority: Priority = "MEDIUM"
-    estimated_quantity_kg: float | None = Field(None, gt=0, le=MAX_ESTIMATE_KG)   # additive, optional
+    estimated_quantity_kg: float | None = Field(None, ge=MIN_ESTIMATE_KG, le=MAX_ESTIMATE_KG)   # additive, optional; floor = what numeric(9,2) can store
     area: str | None = Field(None, max_length=120)
     address: str | None = Field(None, max_length=300)
+
+    @field_validator("estimated_quantity_kg")
+    @classmethod
+    def stored_precision(cls, value: float | None) -> float | None:
+        """Round to the 2 decimals the column stores BEFORE the call, so a repeat with `180.126` equals the stored `180.13`
+        (003 compares the raw parameter with the rounded column: an unrounded repeat looked like a change every time)."""
+        return None if value is None else round(value, 2)
 
     @field_validator("category")
     @classmethod
@@ -250,8 +257,13 @@ class LoadAdjustment(_Strict):
 
 
 class CompleteBody(_Strict):
-    actual_kg: float = Field(gt=0, le=100000)
-    leftover_kg: float = Field(0, ge=0, le=5000)
+    actual_kg: float = Field(ge=MIN_ESTIMATE_KG, le=100000)     # numeric(9,2): below 0.01 would be stored as 0.00
+    leftover_kg: float = Field(0, ge=0, le=5000)                # below 0.005 rounds to 0 (no leftover child), never to a failing 0.00 child
+
+    @field_validator("actual_kg", "leftover_kg")
+    @classmethod
+    def stored_precision(cls, value: float) -> float:
+        return round(value, 2)
 
 
 class DeclineBody(_Strict):
@@ -261,5 +273,10 @@ class DeclineBody(_Strict):
 class AssistanceBody(_Strict):
     assignment_id: str
     kind: AssistanceKind
-    estimated_extra_kg: float | None = Field(None, gt=0, le=5000)
+    estimated_extra_kg: float | None = Field(None, ge=MIN_ESTIMATE_KG, le=5000)
     note: str | None = Field(None, max_length=500)
+
+    @field_validator("estimated_extra_kg")
+    @classmethod
+    def stored_precision(cls, value: float | None) -> float | None:
+        return None if value is None else round(value, 2)

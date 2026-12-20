@@ -120,6 +120,9 @@ def request_details(db, rows: list[dict]) -> list[dict]:
     for a in (db.table("fleet_assignments").select("*").in_("request_id", ids).order("assigned_at", desc=True)
               .execute().data or []):
         by_request.setdefault(a["request_id"], []).append(a)
+    for lst in by_request.values():       # newest first; a tie on assigned_at and created_at (one transaction) is broken by supersedes_assignment_id
+        lst.sort(key=lambda a: (str(a.get("assigned_at") or ""), str(a.get("created_at") or ""),
+                                1 if a.get("supersedes_assignment_id") else 0), reverse=True)     # a row that supersedes another is newer
     trucks = {t["id"]: t["truck_code"] for t in db.table("fleet_trucks").select("id, truck_code")
               .in_("id", sorted({a["truck_id"] for lst in by_request.values() for a in lst})).execute().data or []} \
         if by_request else {}

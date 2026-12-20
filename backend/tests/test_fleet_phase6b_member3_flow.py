@@ -189,11 +189,12 @@ class Settings:
 
 @pytest.mark.parametrize("pending", ["IN_PROGRESS", "COLLECTED"])
 def test_a_callback_refused_while_the_complaint_is_verified_parks_and_staff_can_requeue_it_after_the_receiver_is_fixed(client, sdb, pending):
-    """Member 3 answers 409 COMPLAINT_NOT_ASSIGNED for a complaint that is VERIFIED (withdrawn; the fleet re-approved on its
-    dashboard and the officer has not adopted that truck yet). We classify 409 as RETRY, so the callback burns all its attempts
-    and is PARKED (callback_attempts = 1000 in SQL): neither the scheduler nor POST /api/dispatch/callbacks/retry selects it again.
-    Recovery (Opus review I2, migration 007): staff POST /api/dispatch/callbacks/{id}/requeue AFTER Member 3's receiver accepts the
-    report; the normal pass then delivers it exactly once. Until Member 3 ships that, requeueing only burns 8 attempts again."""
+    """STAND-IN receiver: it refuses every report with 409 (the behaviour of Member 3's receiver BEFORE 7346ce3, and still what the
+    real one answers while our fleet status is unreadable or unconfirmed). We classify 409 as RETRY, so the callback burns all its
+    attempts and is PARKED (callback_attempts = 1000 in SQL): neither the scheduler nor POST /api/dispatch/callbacks/retry selects it
+    again. Recovery (Opus review I2, migration 007): staff POST /api/dispatch/callbacks/{id}/requeue once the refusal is cured; the
+    normal pass then delivers it exactly once. The REAL receiver (which now reconciles a VERIFIED complaint from our GET) is
+    exercised in test_fleet_phase6b_receiver_e2e.py."""
     row = {"id": "r1", "public_id": "DR-5001", "source_id": "c-1", "source_type": "CITIZEN_COMPLAINT", "callback_pending": pending,
            "callback_attempts": 0, "updated_at": NOW.isoformat()}
     sdb.rows("fleet_collection_requests").append(row)

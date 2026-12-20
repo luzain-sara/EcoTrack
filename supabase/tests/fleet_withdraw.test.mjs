@@ -329,6 +329,33 @@ for (const [label, setup] of [['with automatic grants', AUTO_GRANTS], ['without 
       assert.deepEqual(await invariants(), [])
     }))
 
+    // ---- the data Member 3's receiver reconciles from (backend/app/services/collection_reconcile.py): what the fleet really holds
+    // after withdraw -> staff approve B -> B drives and collects. Their receiver reads request status + the LATEST assignment's status.
+    test('after a withdrawal and a new truck, the lifecycle the receiver reads is coherent: IN_PROGRESS then COLLECTED, newest assignment COMPLETED, no stale marker', () => tx(async () => {
+      const x = await approvedComplaint('W-18')
+      await withdraw(x.assignment)
+      // (the test's single transaction has ONE now(); in production the two bookings are separate transactions, so the first is older)
+      await db.query(`update public.fleet_assignments set assigned_at = assigned_at - interval '1 hour' where id = $1`, [x.assignment])
+      const t3Start = await reserved(T3)
+      const b = await call('fleet_approve_assignment', x.id, 'TR-003', null, 'USER', 'dispatcher', 120, 3)         // the dashboard re-approval
+      assert.equal(b.ok, true, JSON.stringify(b)); assert.equal(await reserved(T3), t3Start + 50)
+      assert.equal((await request(x.id)).status, 'ASSIGNED'); assert.equal((await request(x.id)).callback_pending, null)
+      await go(b.assignment.id, 'EN_ROUTE', drv2)
+      let r = await request(x.id)
+      assert.equal(r.status, 'IN_PROGRESS'); assert.equal(r.callback_pending, 'IN_PROGRESS', 'the report is for the NEW truck, from a clean counter'); assert.equal(r.callback_attempts, 0)
+      await go(b.assignment.id, 'ARRIVED', drv2)
+      const done = await call('fleet_complete_assignment', b.assignment.id, 50, 0, null, 'USER', drv2)
+      assert.equal(done.ok, true, JSON.stringify(done))
+      r = await request(x.id)
+      assert.equal(r.status, 'COLLECTED'); assert.equal(r.callback_pending, 'COLLECTED', 'the later report supersedes the earlier one')
+      const history = await assignments(x.id)
+      assert.deepEqual(history.map((a) => a.status).sort(), ['CANCELLED', 'COMPLETED'])
+      const newest = await one('select status from public.fleet_assignments where request_id = $1 order by assigned_at desc, created_at desc limit 1', [x.id])
+      assert.equal(newest.status, 'COMPLETED', 'the newest assignment is the collecting one, not the withdrawn one')
+      assert.equal(await reserved(T2), 100, 'the withdrawn truck stays released'); assert.equal(await reserved(T3), t3Start, 'the collecting truck released exactly the load it took')
+      assert.deepEqual(await invariants(), [])
+    }))
+
     test('the withdrawn truck\'s driver can no longer move the old assignment (it is no longer theirs to work)', () => tx(async () => {
       const x = await approvedComplaint('W-10')
       await go(x.assignment, 'EN_ROUTE', drv)

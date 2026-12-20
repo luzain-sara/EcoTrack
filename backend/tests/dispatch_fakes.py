@@ -97,6 +97,7 @@ class FakeFleet:
 
     def collect(self, request_id):        # a driver completes: capacity stays used (it is now load)
         self.requests[request_id]["status"] = "COLLECTED"
+        self.requests[request_id]["assignment_status"] = "COMPLETED"      # the contract: the most recent assignment is reported
 
     # ---------------------------------------------------------- the four calls
     def _enter(self, op: str, **args):
@@ -206,7 +207,7 @@ class FakeFleet:
 
     def _status(self, request_id):
         req = self._get(request_id)
-        out = {"request_id": request_id, "status": req["status"], "source_id": req["source_id"]}
+        out = {"request_id": request_id, "source": "CITIZEN_COMPLAINT", "status": req["status"], "source_id": req["source_id"]}
         if self.additive_fields:
             out |= {"truck_id": req["truck"], "assignment_status": req["assignment_status"], "cancelled_at": req["cancelled_at"]}
         return out

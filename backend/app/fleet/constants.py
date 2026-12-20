@@ -40,4 +40,5 @@ CATEGORY_DEFAULT_KG: dict[str, float] = {
     "OVERFLOWING_BIN": 120, "UNCOLLECTED_GARBAGE": 150, "MISSED_COLLECTION": 200,
     "ILLEGAL_DUMPING": 250, "ROAD_DUMPING": 200, "HAZARDOUS_WASTE": 100, "OTHER": 100,
 }
+MIN_ESTIMATE_KG = 0.01      # the smallest weight numeric(9,2) can store; anything below rounds to 0.00 and the table CHECK (> 0) would fire
 MAX_ESTIMATE_KG = 2000
