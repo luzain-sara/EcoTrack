@@ -213,6 +213,69 @@ recommendations older than `DISPATCH_RECOMMENDATION_MAX_AGE_SECONDS` (our own po
 7. C6: what is the business rule for cancelling a request whose truck is already en route / collection in progress?
 8. Should `GET /requests/{id}` expose cancel/assignment detail for our reconcile button?
 
+## Final integration corrections (2026-12-20, after Luzain's review of `aa57d35`)
+
+Luzain's review: 923 local tests and 34/34 hosted contract checks pass on the merged suites; migration 005 is compatible
+with her migrations. She asked for the three corrections below. **What is integrated and what is only mock-tested**
+(checked against `origin/feature/truck-dispatch` @ `8f4dc7d`, the newest commit pushed when this was written):
+
+| Behaviour | Our side | Her side today (pushed code) | Status |
+|---|---|---|---|
+| Pre-check `GET /requests/{id}` before a cancel; refuse while under way | done | `GET` returns the request `status`; her SQL sets it to `IN_PROGRESS` when the driver goes en route (and it stays so while ARRIVED) | **works today** against her real route (`test_the_cancel_precheck_reads_their_real_status_route…`) |
+| `409 REQUEST_IN_PROGRESS` on a source-key cancel while EN_ROUTE/ARRIVED | handled (claim released, complaint unchanged, audited `REFUSED`) | **not pushed**: `fleet_cancel_request` cancels EN_ROUTE/ARRIVED assignments without a guard | **mock-tested only**. Until her guard lands, our pre-check is the only protection and a driver who sets off between our read and our cancel is not stopped |
+| Additive status fields `truck_id`, `assignment_status`, `cancelled_at` | read when present; falls back to nested `assignment`, then to request `status` | **not pushed** (`request_view` has no assignment data) | **mock-tested only**; both shapes are tested |
+| Fleet admin cancels an assignment: request returns to `OPEN`, new approval needed | detected by reconcile, complaint returns to `VERIFIED` | in her contract §4/§11 and SQL (`fleet_cancel_assignment`) | **works today** against her real route (`test_a_request_their_dashboard_returned_to_open…`) |
+| `TRUCK_NOT_ELIGIBLE.extra.reasons` as `[{code, message}]` | parsed | her API tests already produce this shape (`test_fleet_dispatch_engine_api.py`) | integrated in-process |
+
+**Her eight answers.** The pushed `docs/member2/INTEGRATION_HANDOFF.md` still says "PROPOSAL" and asks four different
+questions; it does not contain answers to our eight (listed in the previous change log below). What we were told she
+decided, and what we did with it:
+
+| # | Our question | Answer we have | What the code does |
+|---|---|---|---|
+| 1 | `/cancel` also cancels EN_ROUTE/ARRIVED: intended? | **No.** A source-key cancel gets `409 REQUEST_IN_PROGRESS` in a transaction; fleet administrators keep their own cancel authority | pre-check + authoritative 409 handling; no way around it |
+| 2 | 404 `REQUEST_NOT_FOUND` on cancel is a failure; repeat = `released_kg: 0` | *no answer in the material available* | unchanged (failure; leftover `MOCK-` ids tolerated) |
+| 3 | 200 "ignored" for a late callback of a cancelled complaint, or 409? | *no answer available* | unchanged (200 ignored when the cancel was confirmed; 409 when it was not) |
+| 4 | fixed `reason`, no `cancelled_by` | *no answer available* | unchanged |
+| 5 | `recommendation_version: 0` on already-assigned replies = no version | *no answer available* | unchanged |
+| 6 | 15 s timeout, connect-only retry | *no answer available* | unchanged |
+| 7 | rule for cancelling an under-way collection (C6) | source key refused (`REQUEST_IN_PROGRESS`), fleet admin may cancel | complaints in `IN_PROGRESS` stay uncancellable from the portal; a withdrawn truck after `IN_PROGRESS` is reported, never reverted |
+| 8 | `GET` should expose cancel/assignment detail | additive `truck_id`, `assignment_status`, `cancelled_at` | read when present |
+
+Please paste her actual text for 2-6 (or point to the commit); until then those five keep the behaviour of `aa57d35`.
+
+**Behaviour changes (backward compatible)**
+- Reject/duplicate on a dispatched complaint now does one extra `GET` first. New 409 code `REQUEST_IN_PROGRESS`; new audit actions
+  `DISPATCH_CANCEL_PRECHECK` (read failed), `DISPATCH_CANCEL_REFUSED` (pre-check refusal), `DISPATCH_CANCEL_ATTEMPT` outcome `REFUSED`.
+- `extra.reasons` of an error is now a list of `{code, message}` objects with **our** wording (was: list of code strings).
+- **Reassignment (new internal transition `ASSIGNED → VERIFIED`)** when the fleet request is `OPEN`/`PENDING_APPROVAL`/`NO_TRUCK_AVAILABLE`.
+  Reasoning: the agreed contract says the request returns to `OPEN` and "a new approval is still required"; on our side
+  "needs a recommendation and an approval" is exactly `VERIFIED` (the only status from which `ASSIGNED` is reachable).
+  Not an agreed status of hers, so **please confirm it** (it is also why the `PATCH`/`verify` table still refuses the move). Not done for `IN_PROGRESS` (C6).
+- Callback for a complaint that is not `ASSIGNED`/`IN_PROGRESS` (never approved, or truck withdrawn): `409 COMPLAINT_NOT_ASSIGNED`
+  (was a bare 409 without a code). Your sender already retries 409. Her SQL clears a queued `IN_PROGRESS` callback when an assignment
+  is released (`fleet_release_assignment`), so an old report should not be sent after a withdrawal; callbacks carry no assignment id,
+  so we cannot tell an old one from a new one if one is already in flight.
+- Officer page: **Check fleet status** button for open complaints with a request, a quiet check when an `ASSIGNED` complaint is opened
+  (best-effort; nothing is shown unless it found something), **Request a new truck** after a withdrawal.
+
+**Needs action from Luzain**
+1. Push the `REQUEST_IN_PROGRESS` guard and the three additive fields, then we run the combined contract tests against them (see below).
+2. Confirm `ASSIGNED → VERIFIED` for a withdrawn truck (or name the status you prefer).
+3. Her three test stubs still define `approve(self, request_id)`; our adapter calls `approve(request_id, truck_id=…, recommendation_version=…)`
+   (unchanged since the previous change log). In the scratch merge this is the only source of failures (4 tests).
+4. `supabase/tests/package.json` conflicts on the merge (both branches changed the `test` script). Resolution used:
+   `node --liftoff-only --test migration.test.mjs dispatch_sync.test.mjs fleet.test.mjs fleet_ops.test.mjs fleet_engine.test.mjs`.
+
+**Migration 005: no change needed.** The reassignment marker lives in the existing `complaints.dispatch_meta` jsonb; the revert writes
+only existing columns (`status`, `assigned_truck_id`, `assigned_truck_info`, `assigned_at`, `dispatch_meta`), none of which has a
+constraint that forbids it (`supabase/tests/dispatch_sync.test.mjs` proves the update). Still **not applied** to the shared project.
+
+**Scratch merge** (throwaway worktree of our commit + `origin/feature/truck-dispatch` @ `8f4dc7d`, her files not edited; the three stub
+signatures above and the `package.json` conflict patched in the scratch copy only): backend 595 passed, database 258 passed,
+frontend 125 passed, lint clean, production build compiles with placeholder public values. Hosted contract checks were **not** re-run
+(no hosted deployment of the new code exists; nothing was applied to or run against the shared Supabase project).
+
 ## Joint checklist before the final demo
 - [ ] `git fetch --all`; compare table names in the Supabase schema with the migration (query in
       [SUPABASE_SETUP.md](SUPABASE_SETUP.md) step 2).
@@ -220,6 +283,7 @@ recommendations older than `DISPATCH_RECOMMENDATION_MAX_AGE_SECONDS` (our own po
 - [ ] Member 2: smoke test above returns `IN_PROGRESS`, then `COLLECTED` marks the complaint Resolved.
 - [ ] Member 1: a complaint with `bin_id` shows the real bin card without the MOCK DATA badge.
 - [ ] Run `python backend/scripts/e2e_real_supabase.py` after merging: it should still print 162 PASS (its dispatch steps need migration 005 applied).
-- [ ] Run `cd supabase/tests && npm test` after any new migration (48 tests incl. migration 005).
+- [ ] Run `cd supabase/tests && npm test` after any new migration (50 tests here incl. migration 005; 258 merged with Member 2's).
 - [ ] Apply migration 005 (agreed with Member 2), then a real two-service run: recommend, approve, reject -> `/cancel` -> callback ignored.
+- [ ] Real run of the final corrections once her guard and fields are pushed: driver EN_ROUTE -> reject answers 409 `REQUEST_IN_PROGRESS` and the truck keeps going; fleet admin cancels an assignment -> *Check fleet status* returns the complaint to Verified -> *Request a new truck* -> approve -> callbacks resume.
 - [ ] Merging into `main` happens only after all three members agree.

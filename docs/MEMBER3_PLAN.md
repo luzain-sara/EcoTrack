@@ -73,13 +73,23 @@ supabase/           migrations/ and tests/
 - [x] **M3-R3** cancellation sync: rejecting or marking duplicate a dispatched complaint cancels the fleet request
   first (fail-closed), retry/reconcile for uncertain outcomes, late callbacks cannot revive a cancelled complaint,
   audit trail of every attempt. Needs migration `005_member3_dispatch_sync.sql` (**written, not applied**)
+- [x] **Final integration corrections** (after Member 2's review of `aa57d35`, see INTEGRATION_GUIDE):
+  - *Cancellation safety:* a reject/duplicate first reads the fleet status; EN_ROUTE/ARRIVED (or request `IN_PROGRESS`) is refused
+    with 409 `REQUEST_IN_PROGRESS` without calling cancel or touching the complaint. Member 2's own `409 REQUEST_IN_PROGRESS` on the
+    cancel is authoritative and handled the same way; fleet administrators keep their separate authority.
+  - *Structured eligibility errors:* `TRUCK_NOT_ELIGIBLE.extra.reasons` as `[{code, message}]` (and bare codes) become readable
+    sentences in our own words; malformed input degrades to the general sentence; upstream text is never shown.
+  - *Reassignment:* an `ASSIGNED` complaint whose fleet request is back to `OPEN`/`PENDING_APPROVAL`/`NO_TRUCK_AVAILABLE` returns to
+    `VERIFIED` (conditional, audited, history kept); stale truck, version and recommendation are cleared; the request id is kept so a
+    fresh recommendation never makes a duplicate; an old callback gets 409 `COMPLAINT_NOT_ASSIGNED`. A started collection is never reverted.
 
 ### Tested locally (no real database)
 | What | How |
 |---|---|
-| API rules, permissions, lifecycle, uploads, incidents, notifications | `backend` → `pytest` (fake Supabase) — 144 tests (41 original + dispatch client, flow and cancellation scenarios) + 39 integration tests that run only once Member 2's `app.fleet` is merged (skipped here) |
-| Migration, sign-up trigger, Row Level Security, grants | `supabase/tests` → `npm test` (PGlite, stand-in for Supabase's auth/storage schemas) — 48 tests (22 for 001, 26 for migration 005) |
-| Every page renders; roles are blocked from other roles' pages | `frontend` → `npm test` — 51 tests (21 new: dispatch errors, single-flight, expired/no-truck/refused states, cancellation banners); `npm run lint` clean; production build OK |
+| API rules, permissions, lifecycle, uploads, incidents, notifications | `backend` → `pytest` (fake Supabase) — 262 tests (41 original + dispatch client, flow, cancellation, and 118 for the final corrections: pre-check, authoritative 409, eligibility reasons, reassignment, stale callbacks, run for both the pushed and the additive status shape) + 41 integration tests that run only once Member 2's `app.fleet` is merged (skipped here) |
+| Migration, sign-up trigger, Row Level Security, grants | `supabase/tests` → `npm test` (PGlite, stand-in for Supabase's auth/storage schemas) — 50 tests (22 for 001, 28 for migration 005 incl. the reassignment write) |
+| Every page renders; roles are blocked from other roles' pages | `frontend` → `npm test` — 61 tests (31 new: dispatch errors, single-flight, expired/no-truck/refused/reassigned states, cancellation banners, fleet checks); `npm run lint` clean; production build OK (with placeholder `VITE_SUPABASE_*`, otherwise Vite compiles an empty app) |
+| Scratch merge with `feature/truck-dispatch` @ `8f4dc7d` | throwaway worktree: backend 595, database 258, frontend 125 pass, lint and build clean (three stub signatures in her tests and the `package.json` merge conflict patched in the scratch copy only) |
 
 ### Tested on the real shared Supabase project (2026-12-19)
 Run with `backend` → `python -m scripts.e2e_real_supabase` against a running backend (162 checks):
@@ -134,7 +144,16 @@ browser inserts are denied, and a Realtime `INSERT` on `notifications` reached t
   stub signatures are updated, see INTEGRATION_GUIDE). Her SQL for approve/cancel is covered only by her own tests.
 - [ ] Migration 005 is **not applied** to the shared Supabase (needs team agreement); `backend/scripts/e2e_real_supabase.py`
   dispatch steps that write the new columns will fail until it is.
-- [ ] Cancelling an `IN_PROGRESS` collection: no agreed business rule, so it is refused (open item C6).
+- [ ] Cancelling an `IN_PROGRESS` collection: refused (open item C6). Member 2 agreed their guard (409 `REQUEST_IN_PROGRESS` in a transaction;
+  fleet admins may still cancel) but it is **not pushed** as of `8f4dc7d`: today only our pre-check stops a source-key cancel of an
+  EN_ROUTE/ARRIVED assignment, so a driver setting off between our read and our cancel is not caught. The additive status fields
+  `truck_id`, `assignment_status`, `cancelled_at` are not pushed either; both are mock-tested only.
+- [ ] A truck withdrawn **after** the collection started (`IN_PROGRESS`) is reported to the officer, never reverted (no agreed transition).
+- [ ] A withdrawn truck is noticed when an officer opens the complaint or presses *Check fleet status* (nothing is pushed to us, and a
+  citizen page never calls the fleet). Until then the citizen still sees the old truck. Her callback has no assignment id, so an
+  old report already in flight when a new truck is approved cannot be told apart from a new one.
+- [ ] `ASSIGNED → VERIFIED` for a withdrawn truck is **our** reading of her contract ("request returns to OPEN, new approval required"),
+  not a status she defined: awaiting her confirmation.
 - [ ] The 900 s recommendation lifetime is our own policy, not Member 2's.
 - [ ] The *Confirm email ON* sign-up path with a real inbox (the app shows "check your email"). Turn it
   back on and re-test before any use beyond the classroom demo.

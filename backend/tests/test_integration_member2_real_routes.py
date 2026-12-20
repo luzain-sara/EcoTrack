@@ -232,6 +232,35 @@ def test_their_status_endpoint_has_what_reconcile_reads(client, sdb, real):
     assert status["request_id"] == "DR-5001" and status["status"] == "OPEN" and status["source"] == "CITIZEN_COMPLAINT"
 
 
+def test_the_cancel_precheck_reads_their_real_status_route_and_stops_a_collection_that_is_under_way(client, sdb, real):
+    """Their PUSHED status answer has only the request status; their SQL sets IN_PROGRESS when the driver goes en route.
+    (Their transactional REQUEST_IN_PROGRESS guard on cancel is agreed but not pushed, so this pre-check is what
+    protects an under-way collection today.)"""
+    cid, req, row, state = seeded(client, sdb)
+    client.post(f"/api/complaints/{cid}/dispatch", headers=ADMIN)
+    approved_ok(sdb)
+    client.post(f"/api/complaints/{cid}/dispatch/approve", headers=ADMIN)
+    row["status"] = "IN_PROGRESS"                                                       # the driver is en route; the complaint has not heard yet
+    cancels = len([n for n, _ in sdb.calls if n == "fleet_cancel_request"])
+    response = client.post(f"/api/complaints/{cid}/verify", headers=ADMIN, json={"decision": "REJECTED", "note": "x"})
+    assert response.status_code == 409 and response.json()["code"] == "REQUEST_IN_PROGRESS"
+    assert len([n for n, _ in sdb.calls if n == "fleet_cancel_request"]) == cancels      # their cancel was never called
+    assert complaint_row(sdb, cid)["status"] == "ASSIGNED" and complaint_row(sdb, cid)["dispatch_cancel_status"] is None
+
+
+def test_a_request_their_dashboard_returned_to_open_is_detected_through_their_real_status_route(client, sdb, real):
+    cid, req, row, state = seeded(client, sdb)
+    client.post(f"/api/complaints/{cid}/dispatch", headers=ADMIN)
+    approved_ok(sdb)
+    client.post(f"/api/complaints/{cid}/dispatch/approve", headers=ADMIN)
+    assert complaint_row(sdb, cid)["status"] == "ASSIGNED"
+    row["status"] = "OPEN"                                                              # fleet_cancel_assignment: the request returns to OPEN
+    detail = client.post(f"/api/complaints/{cid}/dispatch/reconcile", headers=ADMIN).json()
+    assert detail["status"] == "VERIFIED" and detail["dispatch"]["reconciliation"]["reassigned"] is True
+    stored = complaint_row(sdb, cid)
+    assert stored["assigned_truck_id"] is None and stored["assigned_truck_info"] is None and stored["dispatch_request_id"] == "DR-5001"
+
+
 # ================================================================ THEIR callback sender -> OUR callback route
 def config():
     return type("Settings", (), {"callback_max_attempts": 8})()
