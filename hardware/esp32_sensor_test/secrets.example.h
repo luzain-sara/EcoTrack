@@ -6,10 +6,12 @@
 #define WIFI_SSID     "YOUR_WIFI_NAME"
 #define WIFI_PASSWORD "YOUR_WIFI_PASSWORD"
 
-// NOT APPROVED YET: the ingestion endpoint is Vaishnavi's decision. Leave REPLACE_ME until she confirms it.
-#define TELEMETRY_URL "REPLACE_ME"
+// The backend's telemetry endpoint. Replace REPLACE_ME with YOUR server's address; the path is fixed. https:// needs TELEMETRY_ROOT_CA below.
+// Example (after you replace the host):  "https://bins.example.org/api/telemetry/readings"
+#define TELEMETRY_URL "https://REPLACE_ME/api/telemetry/readings"
 
-// PROPOSED, unconfirmed: header name and per-device key. Replace the key with the one the backend issues for IND-001.
+// The per-device key: an official issues it ONCE with  POST /api/smart-bins/IND-001/devices  (admin login). It starts with bdk_,
+// belongs to that one bin, is stored on the server only as a hash, and can be revoked at any time. It is NOT a Supabase key.
 #define TELEMETRY_AUTH_HEADER "X-Device-Key"
 #define TELEMETRY_DEVICE_KEY  "REPLACE_ME"
 

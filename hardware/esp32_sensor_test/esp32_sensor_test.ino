@@ -49,6 +49,7 @@ struct Calibration {
   float ratedKg;       // load cell capacity, entered with `rated <kg>` (5 or 10 kg: decided when the part is bought)
   bool  ratedSet;
   float platformBinKg; // weight of platform + bin on a kitchen scale (`tarekg`); counts against the rating
+  uint32_t reportIntervalS; // seconds between payloads (`interval <s>`); the backend registry's report_interval_seconds should match
 };
 
 struct Reading {
@@ -85,6 +86,7 @@ static void resetCalibrationInMemory() {
   cal.ratedKg = LOAD_CELL_RATED_KG_DEFAULT;
   cal.ratedSet = false;
   cal.platformBinKg = 0.0f;
+  cal.reportIntervalS = REPORT_INTERVAL_MS / 1000;
 }
 
 static void loadCalibration() {
@@ -100,6 +102,8 @@ static void loadCalibration() {
   cal.ratedKg = prefs.getFloat("rated", LOAD_CELL_RATED_KG_DEFAULT);
   cal.ratedSet = prefs.getBool("ratedSet", false);
   cal.platformBinKg = prefs.getFloat("binKg", 0.0f);
+  cal.reportIntervalS = prefs.getUInt("interval", REPORT_INTERVAL_MS / 1000);
+  if (cal.reportIntervalS < MIN_REPORT_INTERVAL_S || cal.reportIntervalS > MAX_REPORT_INTERVAL_S) cal.reportIntervalS = REPORT_INTERVAL_MS / 1000;
   prefs.end();
 }
 
@@ -115,6 +119,7 @@ static bool saveCalibration() {
   prefs.putFloat("rated", cal.ratedKg);
   prefs.putBool("ratedSet", cal.ratedSet);
   prefs.putFloat("binKg", cal.platformBinKg);
+  prefs.putUInt("interval", cal.reportIntervalS);
   prefs.end();
   return true;
 }
@@ -263,6 +268,7 @@ static void printCalibration() {
   Serial.printf("platform+bin: %.2f kg (%s)\n", cal.platformBinKg, cal.platformBinKg > 0.0f ? "entered" : "NOT entered - the overload check ignores it; weigh them and run `tarekg <kg>`");
   Serial.printf("empty bin   : %.1f cm (%s)\n", cal.emptyCm, cal.emptySet ? "measured" : "placeholder");
   Serial.printf("full bin    : %.1f cm (%s)\n", cal.fullCm, cal.fullSet ? "measured" : "placeholder");
+  Serial.printf("report every: %lu s (the backend marks this bin offline after its offline_after_seconds without a report)\n", (unsigned long)cal.reportIntervalS);
   Serial.println("---------------------");
 }
 
@@ -276,6 +282,7 @@ static void printHelp() {
   Serial.println("  cal <kg>          known weight on the platform -> store counts-per-kg (e.g. cal 5.0)");
   Serial.println("  empty [cm]        empty bin -> store the empty distance (measures, or give cm by hand)");
   Serial.println("  full [cm]         bin at 100% -> store the full distance (measures, or give cm by hand)");
+  Serial.println("  interval <s>      seconds between reports to the backend (5 to 3600, default 30); keep the registry's report_interval_seconds equal");
   Serial.println("  save              keep the values across power cycles");
   Serial.println("  reset             forget everything saved");
   Serial.println("  raw               show/hide the raw HX711 counts");
@@ -297,8 +304,8 @@ static bool isoNowUtc(char* out, size_t cap) {
   return true;
 }
 
-// PROPOSED contract (docs/HARDWARE_INTEGRATION.md). timestamp is null while the device clock is not set; the server
-// should stamp the time of receipt in that case (open question for Vaishnavi).
+// The telemetry contract (docs/SMART_BIN_BACKEND.md section 3, docs/HARDWARE_INTEGRATION.md): POST /api/telemetry/readings.
+// timestamp is null while the device clock is not set; the backend then uses the time it received the reading.
 static void buildPayload(char* out, size_t cap, const Reading& r) {
   char w[16], f[16], d[16], ts[32];
   fmtOrNull(w, sizeof w, r.weightKg, 2);
@@ -365,6 +372,16 @@ static void cmdRated(const char* arg) {
   Serial.printf("Load cell capacity set to %.1f kg. Nothing was recalibrated: re-run `tare` and `cal` if the part changed. Type `save` to keep it.\n", kg);
 }
 
+static void cmdInterval(const char* arg) {
+  long s = arg ? strtol(arg, nullptr, 10) : 0;
+  if (s < (long)MIN_REPORT_INTERVAL_S || s > (long)MAX_REPORT_INTERVAL_S) {
+    Serial.printf("Usage: interval <seconds> with %lu <= seconds <= %lu. Example: interval 30\n", (unsigned long)MIN_REPORT_INTERVAL_S, (unsigned long)MAX_REPORT_INTERVAL_S);
+    return;
+  }
+  cal.reportIntervalS = (uint32_t)s;
+  Serial.printf("Reporting every %ld s. Type `save` to keep it. Set the same report_interval_seconds on the bin in the backend (PATCH /api/smart-bins/%s).\n", s, BIN_ID);
+}
+
 static void cmdTareKg(const char* arg) {
   float kg = arg ? strtof(arg, nullptr) : -1.0f;
   if (!(kg >= 0.0f) || kg >= cal.ratedKg) {
@@ -422,6 +439,7 @@ static void handleCommand(char* line) {
   else if (!strcmp(cmd, "show")) printCalibration();
   else if (!strcmp(cmd, "rated")) cmdRated(arg);
   else if (!strcmp(cmd, "tarekg")) cmdTareKg(arg);
+  else if (!strcmp(cmd, "interval")) cmdInterval(arg);
   else if (!strcmp(cmd, "tare")) cmdTare();
   else if (!strcmp(cmd, "cal")) cmdCal(arg);
   else if (!strcmp(cmd, "empty")) cmdDistance(arg, true);
@@ -484,11 +502,11 @@ void loop() {
     haveReading = true;
     printReading(lastReading);
   }
-  if (haveReading && (now - lastReportMs >= REPORT_INTERVAL_MS)) {
+  if (haveReading && (now - lastReportMs >= cal.reportIntervalS * 1000UL)) {
     lastReportMs = now;
     if (readingUsable(lastReading)) {
       buildPayload(payload, sizeof payload, lastReading);
-      Serial.print("PAYLOAD (proposed contract, "); Serial.print(ENABLE_TELEMETRY ? "queued for telemetry" : "printed only"); Serial.print("): ");
+      Serial.print("PAYLOAD (telemetry contract, "); Serial.print(ENABLE_TELEMETRY ? "queued for telemetry" : "printed only"); Serial.print("): ");
       Serial.println(payload);
       toSend = payload;
     } else {

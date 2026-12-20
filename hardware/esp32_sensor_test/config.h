@@ -1,5 +1,5 @@
 // config.h - every value you may need to change lives here (or is saved from the serial monitor).
-// STATUS: PROPOSED hardware-test configuration. Not yet run on real hardware.
+// STATUS: hardware-test configuration. NOT compiled and NOT yet run on real hardware.
 #pragma once
 #include <stdint.h>
 
@@ -8,7 +8,7 @@
 // ---------------------------------------------------------------- identity
 // Proposed physical bin id (matches Member 1's sample ids such as IND-001; fits Member 3's complaints.bin_id and
 // Member 2's source_id limits). Vaishnavi still has to confirm the registry.
-#define BIN_ID "IND-001"
+#define BIN_ID "IND-001"      // must equal the bin id registered in the backend (POST /api/smart-bins); a key is valid for ONE bin only
 
 // ---------------------------------------------------------------- pins (see docs/HARDWARE_SETUP.md)
 constexpr uint8_t PIN_TRIG    = 25;   // ESP32 output -> HC-SR04 TRIG (3.3 V is enough to trigger it)
@@ -50,9 +50,11 @@ constexpr float    MIN_CAL_COUNTS      = 2000.0f;   // a calibration weight must
 
 // ---------------------------------------------------------------- reporting
 constexpr uint32_t READ_INTERVAL_MS    = 1000;      // how often the serial monitor shows a reading
-constexpr uint32_t REPORT_INTERVAL_MS  = 30000;     // PROPOSED telemetry interval: one payload per 30 s
-constexpr float    LEVEL_WARNING_PCT   = 75.0f;     // PROPOSED, taken from Vaishnavi's sample data (68 normal, 76 warning, 91 critical)
-constexpr float    LEVEL_CRITICAL_PCT  = 90.0f;     // PROPOSED; she has to confirm both
+constexpr uint32_t REPORT_INTERVAL_MS  = 30000;     // DEFAULT telemetry interval: one payload per 30 s. Change it without reflashing: `interval <seconds>` + `save`
+constexpr uint32_t MIN_REPORT_INTERVAL_S = 5;       // the backend registry accepts 5..3600 s (report_interval_seconds); keep the registry value equal to this one,
+constexpr uint32_t MAX_REPORT_INTERVAL_S = 3600;    // the bin is marked OFFLINE after offline_after_seconds (default 3 x 30 s) without a report
+constexpr float    LEVEL_WARNING_PCT   = 75.0f;     // local display only: the BACKEND decides warning / critical / alerts (defaults 75 / 90, clear 70, per bin)
+constexpr float    LEVEL_CRITICAL_PCT  = 90.0f;
 
 // ---------------------------------------------------------------- network telemetry (OFF by default)
 // 0 = the sketch never touches Wi-Fi or HTTP (the default and the right setting for the first hardware tests).

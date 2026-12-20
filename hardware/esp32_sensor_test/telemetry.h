@@ -1,6 +1,7 @@
 // telemetry.h - OPTIONAL Wi-Fi + HTTP sender, compiled only when ENABLE_TELEMETRY is 1 in config.h.
-// STATUS: PROPOSED EXAMPLE. Not compiled, not run. It is NOT connected to anything:
-//   * the endpoint is Vaishnavi's decision and is not known yet (secrets.h must say so, see secrets.example.h);
+// STATUS: written against the Member 1 backend contract (POST /api/telemetry/readings, header X-Device-Key; docs/SMART_BIN_BACKEND.md).
+// NOT compiled and NOT run on a real board. It is NOT connected to anything until you do these on purpose:
+//   * put YOUR backend's URL and a device key issued for THIS bin in secrets.h (see secrets.example.h); no host is configured here;
 //   * with TELEMETRY_DRY_RUN = 1 (default) it prints what it WOULD send and never calls the HTTP client;
 //   * it refuses to send to a placeholder URL, with a placeholder key, with something that looks like a Supabase/JWT key,
 //     over plain http:// or https:// without a certificate (unless a lab-only switch is set in secrets.h).
@@ -32,8 +33,10 @@ static bool contains(const char* s, const char* needle) { return s && strstr(s, 
 static const char* refusalReason() {
   const char* url = TELEMETRY_URL;
   const char* key = TELEMETRY_DEVICE_KEY;
-  if (!url || !url[0] || contains(url, "REPLACE_ME")) return "endpoint not approved yet (TELEMETRY_URL is a placeholder)";
+  if (!url || !url[0] || contains(url, "REPLACE_ME")) return "TELEMETRY_URL is still the placeholder: put your backend's address in secrets.h";
   if (!key || !key[0] || contains(key, "REPLACE_ME")) return "no device key configured";
+  if (!contains(url, "/api/telemetry/readings")) return "TELEMETRY_URL must end with /api/telemetry/readings (the only endpoint a device key works on)";
+  if (strncmp(key, "bdk_", 4) != 0) return "the device key must be the one issued by the backend (it starts with bdk_)";
   if (strncmp(key, "eyJ", 3) == 0) return "the device key looks like a JWT / Supabase key: never put those on a device";
   bool https = strncmp(url, "https://", 8) == 0;
   bool http = strncmp(url, "http://", 7) == 0;
@@ -132,7 +135,10 @@ static void tick(const char* newPayload) {
   if (code >= 200 && code < 300) {
     popHead();
   } else if (code >= 400 && code < 500 && code != 408 && code != 429) {
-    Serial.printf("Telemetry: server rejected the reading (HTTP %d); dropped. Check the contract and the device key.\n", code);
+    // 401 = key missing/wrong/REVOKED, 403 = key belongs to another bin or the bin is deactivated, 413 = too large, 422 = the reading is invalid.
+    if (code == 401) Serial.println("Telemetry: HTTP 401 - the device key is invalid or was revoked. Ask an official to issue a new key for this bin; reading dropped.");
+    else if (code == 403) Serial.println("Telemetry: HTTP 403 - this key belongs to another bin, or the bin is deactivated. Check BIN_ID in config.h; reading dropped.");
+    else Serial.printf("Telemetry: server rejected the reading (HTTP %d); dropped. Check the contract and the device key.\n", code);
     popHead();                                    // retrying the same bad request can never succeed
   } else {
     Serial.printf("Telemetry: send failed (%d); kept for retry (%d queued).\n", code, count_);
