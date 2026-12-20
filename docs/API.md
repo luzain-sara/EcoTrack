@@ -122,7 +122,7 @@ administrators keep their own cancel authority on the fleet dashboard; nothing h
 refusal return the same body:
 
 ```json
-{ "detail": "The truck is already on its way to this collection (or at the site), so it cannot be cancelled from the complaint portal. The complaint has not been changed. If the collection really must stop, ask the fleet team to cancel the assignment.",
+{ "detail": "The truck is already on its way to this collection (or at the site), so it cannot be cancelled from the complaint portal. The complaint has not been changed. If the collection really must stop, ask a fleet officer to cancel the assignment.",
   "code": "REQUEST_IN_PROGRESS", "kind": "BUSINESS", "retryable": false, "outcome_uncertain": false, "extra": { "status": "EN_ROUTE" } }
 ```
 The status is read from the additive fields `assignment_status`, `truck_id`, `cancelled_at` when present, else from the
@@ -137,6 +137,7 @@ once, quietly, when an `ASSIGNED` complaint is opened:
 | Complaint | Fleet request | Result |
 |---|---|---|
 | `ASSIGNED` | `OPEN`, `PENDING_APPROVAL` or `NO_TRUCK_AVAILABLE` | → **`VERIFIED`**. `assigned_truck_id`, `assigned_truck_info`, `assigned_at` cleared; `dispatch_meta` = `{outcome: REASSIGNED, recommendation_version: null, previous_truck_id, reassigned_at, message}` (no `recommended_at`, so nothing looks fresh or approvable). `dispatch_request_id` is **kept**. History row `ASSIGNED → VERIFIED` (citizen-visible, neutral wording), internal note, audit `DISPATCH_ASSIGNMENT_WITHDRAWN`, one citizen notification |
+| `ASSIGNED` | `ASSIGNED` to a **different** truck (the officer cancelled and re-approved another one between two checks; her `truck_id` differs from our `assigned_truck_id`) | → **`VERIFIED`**, same conditional update and citizen note; the officer's next recommendation returns the truck the fleet chose and *Approve* confirms it (replay, no second reservation). Nothing is changed when the same truck was re-approved, when the truck has already set off, when a cancellation marker is unconfirmed, or with the built-in sample client |
 | `IN_PROGRESS` | waiting for a truck | **reported, never reverted** (`consistent: false`): the agreed contract has no way back from a started collection (C6) |
 | `VERIFIED` | `ASSIGNED` / `IN_PROGRESS` (their dashboard re-approved) | reported; the officer requests a recommendation, which returns the truck the fleet assigned, and approves to confirm (replay) |
 | any | built-in sample client | never touched (the sample is stateless and always says `PENDING_APPROVAL`) |

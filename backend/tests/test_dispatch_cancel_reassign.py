@@ -61,6 +61,7 @@ def test_the_precheck_refuses_while_the_truck_is_en_route_or_arrived_and_calls_n
     data = response.json()
     assert data["code"] == "REQUEST_IN_PROGRESS" and data["kind"] == "BUSINESS"
     assert IN_PROGRESS_SENTENCE in data["detail"] and "has not been changed" in data["detail"]
+    assert "fleet officer" in data["detail"]        # Member 2's real-flow test (test_fleet_phase6a_member3_flow.py) reads this phrase
     assert data["retryable"] is False and data["outcome_uncertain"] is False
     assert fleet.count("status") >= 1 and fleet.count("cancel") == 0       # read, but never asked to cancel
     assert_untouched_by_refused_cancel(db, fleet, cid)
@@ -586,3 +587,72 @@ def test_collected_without_a_prior_in_progress_and_repeated_reports_end_in_one_r
     for status in ("COLLECTED", "COLLECTED", "IN_PROGRESS", "COLLECTED"):
         assert callback(client, db, cid, status).status_code == 200
     assert status_of(db, cid) == "RESOLVED" and len(history(db, cid, "RESOLVED")) == 1 and len(history(db, cid, "IN_PROGRESS")) == 1
+
+
+# ================================================================ 8b: the officer SWAPPED the truck between two checks
+# (Member 2's handoff: "a reassignment shows as a different truck_id"; the request never looks "waiting" to us)
+def swapped(client, db, fleet, new_truck="TR-003"):
+    cid = assigned(client)
+    fleet.admin_cancel_assignment(request_id_of(db, cid))
+    fleet.admin_approve(request_id_of(db, cid), new_truck)
+    return cid
+
+
+def test_a_truck_swapped_by_the_fleet_is_detected_and_the_complaint_goes_back_to_verified(client, db, fleet):
+    if not fleet.additive_fields:
+        pytest.skip("the swap is only visible through Member 2's additive truck_id (their pushed shape cannot show it)")
+    cid = swapped(client, db, fleet)
+    response = reconcile(client, cid)
+    detail = response.json()
+    assert response.status_code == 200 and detail["status"] == "VERIFIED"
+    recon = detail["dispatch"]["reconciliation"]
+    assert recon["reassigned"] is True and "replaced the truck" in recon["message"]
+    stored = row(db, cid)
+    assert (stored["assigned_truck_id"], stored["assigned_truck_info"], stored["assigned_at"]) == (None, None, None)
+    assert stored["dispatch_request_id"] == "DR-5001" and stored["dispatch_meta"]["previous_truck_id"] == "TR-002"
+    assert fleet.requests["DR-5001"]["truck"] == "TR-003" and fleet.count("cancel") == 0     # their assignment was never touched
+    mine = client.get(f"/api/complaints/{cid}", headers=auth("asha"))
+    assert mine.json()["status"] == "VERIFIED" and all(secret not in mine.text for secret in ("TR-002", "TR-003", "KA-01", "DR-5001"))
+    [entry] = audit(db, "DISPATCH_ASSIGNMENT_WITHDRAWN")
+    assert entry["details"]["fleet_truck_id"] == "TR-003" and entry["details"]["previous_truck_id"] == "TR-002"
+
+
+def test_after_a_swap_the_officer_adopts_the_truck_the_fleet_chose_without_a_second_reservation(client, db, fleet):
+    if not fleet.additive_fields:
+        pytest.skip("needs the additive truck_id")
+    cid = swapped(client, db, fleet)
+    reconcile(client, cid)
+    reserved_before = fleet.reserved()
+    assert recommend(client, cid).json()["dispatch"]["truck"]["truck_id"] == "TR-003"        # the assigned truck is quoted back
+    assert approve(client, cid).status_code == 200
+    assert status_of(db, cid) == "ASSIGNED" and row(db, cid)["assigned_truck_id"] == "TR-003"
+    assert fleet.reserved() == reserved_before == 180 and len([r for r in fleet.requests.values()]) == 1
+
+
+def test_cancelled_and_re_approved_with_the_same_truck_is_not_a_change(client, db, fleet):
+    cid = assigned(client)
+    fleet.admin_cancel_assignment(request_id_of(db, cid))
+    fleet.admin_approve(request_id_of(db, cid), "TR-002")
+    detail = reconcile(client, cid).json()
+    assert detail["status"] == "ASSIGNED" and detail["dispatch"]["reconciliation"]["reassigned"] is False
+    assert row(db, cid)["assigned_truck_id"] == "TR-002" and not audit(db, "DISPATCH_ASSIGNMENT_WITHDRAWN")
+
+
+def test_a_swap_after_the_truck_set_off_is_reported_never_reverted(client, db, fleet):
+    cid = swapped(client, db, fleet)
+    fleet.start(request_id_of(db, cid))
+    detail = reconcile(client, cid).json()
+    assert detail["status"] == "ASSIGNED" and row(db, cid)["assigned_truck_id"] == "TR-002"
+    assert detail["dispatch"]["reconciliation"]["reassigned"] is False and not audit(db, "DISPATCH_ASSIGNMENT_WITHDRAWN")
+
+
+def test_a_swap_during_an_unconfirmed_cancellation_settles_the_marker_first_then_reverts(client, db, fleet):
+    if not fleet.additive_fields:
+        pytest.skip("needs the additive truck_id")
+    cid = assigned(client)
+    fleet.fail("cancel", timeout(), applied=False)
+    assert reject(client, cid).status_code == 504 and row(db, cid)["dispatch_cancel_status"] == "PENDING"
+    fleet.admin_cancel_assignment(request_id_of(db, cid))
+    fleet.admin_approve(request_id_of(db, cid), "TR-003")
+    report = reconcile(client, cid).json()["dispatch"]["reconciliation"]
+    assert row(db, cid)["dispatch_cancel_status"] is None and report["reassigned"] is True and status_of(db, cid) == "VERIFIED"

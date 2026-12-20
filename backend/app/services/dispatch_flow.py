@@ -269,19 +269,24 @@ def cancel_upstream(db, dispatcher, complaint: dict, actor_id: str, decision: st
 
 # ------------------------------------------------------------------ reconcile
 REASSIGNED_CITIZEN_NOTE = "The truck first arranged for this collection has been replaced. A new truck is being arranged."
+REPLACED_OFFICER_MESSAGE = ("The fleet team replaced the truck that was assigned to this request with another one. "
+                            "The complaint is back to Verified and the old truck was cleared. "
+                            "Request a recommendation (it shows the truck the fleet assigned), then approve it; repeating it is safe.")
 REASSIGNED_OFFICER_MESSAGE = ("The fleet team withdrew the truck that was assigned to this request, so it is waiting for a new truck. "
                               "The complaint is back to Verified and the old truck and recommendation were cleared. "
                               "Request a new truck recommendation, then approve it.")
 
 
-def withdraw_assignment(db, complaint: dict, actor_id: str, info: dict) -> bool:
+def withdraw_assignment(db, complaint: dict, actor_id: str, info: dict, replaced: bool = False) -> bool:
     """ASSIGNED -> VERIFIED after the fleet took the truck back. All-or-nothing conditional update: if the complaint
     changed meanwhile (a callback moved it on, someone started a cancellation) nothing is touched and False is
     returned. The request id is KEPT, so asking again reuses the same fleet request (no duplicate).
+    `replaced`: the request is still ASSIGNED upstream but to another truck (the officer swapped it between our checks).
     Not reachable through the public status table on purpose: officers cannot move an assigned complaint back."""
     request_id, previous_truck = complaint["dispatch_request_id"], complaint.get("assigned_truck_id")
     values = {"status": "VERIFIED", "assigned_truck_id": None, "assigned_truck_info": None, "assigned_at": None,
-              "dispatch_meta": dispatch_state.reassigned_meta(complaint.get("dispatch_meta"), REASSIGNED_OFFICER_MESSAGE, previous_truck)}
+              "dispatch_meta": dispatch_state.reassigned_meta(complaint.get("dispatch_meta"),
+                                                              REPLACED_OFFICER_MESSAGE if replaced else REASSIGNED_OFFICER_MESSAGE, previous_truck)}
     changed = (db.table("complaints").update(values).eq("id", complaint["id"]).eq("status", "ASSIGNED")
                .eq("dispatch_request_id", request_id).is_("dispatch_cancel_status", "null").execute().data)
     if not changed:
@@ -291,8 +296,9 @@ def withdraw_assignment(db, complaint: dict, actor_id: str, info: dict) -> bool:
                                              note=REASSIGNED_CITIZEN_NOTE, changed_by=actor_id),
         lambda: events.notify(db, complaint["citizen_id"], "Truck being reassigned",
                               f"Complaint {complaint['tracking_id']}: {REASSIGNED_CITIZEN_NOTE}", f"/complaints/{complaint['id']}"),
-        lambda: _note(db, complaint, actor_id, f"The fleet service returned request {request_id} to {info['request_status']}; "
-                                               f"truck {previous_truck or 'unknown'} is no longer assigned."),
+        lambda: _note(db, complaint, actor_id,
+                      (f"The fleet service now has truck {info['truck_id']} on request {request_id}; truck {previous_truck or 'unknown'} is no longer assigned." if replaced else
+                       f"The fleet service returned request {request_id} to {info['request_status']}; truck {previous_truck or 'unknown'} is no longer assigned.")),
     ):
         try:
             step()
@@ -339,6 +345,14 @@ def reconcile(db, dispatcher, complaint: dict, actor_id: str) -> dict:
             # (the built-in sample client is stateless: it must never be read as "the fleet took the truck back")
             if withdraw_assignment(db, complaint, actor_id, info):
                 report |= {"consistent": True, "reassigned": True, "message": REASSIGNED_OFFICER_MESSAGE}
+            else:
+                report |= {"consistent": False, "message": "The complaint was changed by someone else while it was being checked. Reload and check again."}
+        elif (upstream == "ASSIGNED" and status == "ASSIGNED" and marker is None and not dispatcher.is_mock
+              and info["truck_id"] and complaint.get("assigned_truck_id")
+              and str(info["truck_id"]).upper() != str(complaint["assigned_truck_id"]).upper()):
+            # the officer swapped the truck between two checks: the request never looked "waiting" to us
+            if withdraw_assignment(db, complaint, actor_id, info, replaced=True):
+                report |= {"consistent": True, "reassigned": True, "message": REPLACED_OFFICER_MESSAGE}
             else:
                 report |= {"consistent": False, "message": "The complaint was changed by someone else while it was being checked. Reload and check again."}
         elif info["awaiting"] and status == "IN_PROGRESS" and not dispatcher.is_mock:

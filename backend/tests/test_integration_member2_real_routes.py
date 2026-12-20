@@ -6,7 +6,7 @@ scoping, their request validation (extra fields are forbidden), their error seri
 recommendation engine, called through our HttpDispatchClient exactly as in production.
 
 What is still SCRIPTED (same as their own API tests): the Postgres functions behind their routes
-(fleet_approve_quoted, fleet_cancel_request, ...). Their SQL is covered by supabase/tests/fleet_ops.test.mjs.
+(fleet_approve_quoted, fleet_cancel_request_guarded (migration 006), ...). Their SQL is covered by supabase/tests/fleet_ops.test.mjs.
 NOT covered anywhere yet: two real services over HTTP against the shared Supabase project.
 """
 import pytest
@@ -60,7 +60,7 @@ def approved_ok(sdb, truck="TR-002"):
 
 
 def cancelled_ok(sdb, released=180):
-    sdb.script("fleet_cancel_request", {"ok": True, "released_kg": released, "request": {"status": "CANCELLED"}})
+    sdb.script("fleet_cancel_request_guarded", {"ok": True, "released_kg": released, "request": {"status": "CANCELLED"}})
 
 
 def refuse(sdb, function, code, message="refused", extra=None):
@@ -89,7 +89,7 @@ def test_recommend_approve_and_reject_through_their_real_routes(client, sdb, rea
     cancelled_ok(sdb)
     rejected = client.post(f"/api/complaints/{cid}/verify", headers=ADMIN, json={"decision": "REJECTED", "note": "Duplicate pile, already removed"})
     assert rejected.status_code == 200 and rejected.json()["status"] == "REJECTED"
-    cancel = sdb.last("fleet_cancel_request")
+    cancel = sdb.last("fleet_cancel_request_guarded")
     assert cancel["p_request"] == req["id"] and cancel["p_reason"] == REJECT_REASON
     assert (cancel["p_actor"], cancel["p_actor_kind"]) == (None, "INTEGRATION")                                          # an integration, not an officer
     assert complaint_row(sdb, cid)["dispatch_cancel_status"] == "CONFIRMED"
@@ -193,7 +193,7 @@ def test_their_key_scoping_keeps_us_inside_our_own_requests(client, sdb, real):
     with pytest.raises(DispatchError) as caught:
         real.cancel("DR-5002", REJECT_REASON)                                # a smart-bin request is not ours to cancel
     assert caught.value.code == "REQUEST_NOT_FOUND" and caught.value.kind == BUSINESS
-    assert not [n for n, p in sdb.calls if n == "fleet_cancel_request"]
+    assert not [n for n, p in sdb.calls if n == "fleet_cancel_request_guarded"]
 
 
 def test_without_a_configured_key_on_their_side_we_report_a_setup_problem(client, sdb, real, monkeypatch):
@@ -212,7 +212,7 @@ def test_cancel_body_is_accepted_by_their_strict_model_and_replays_are_ok(client
     cancelled_ok(sdb, released=0)
     again = real.cancel("DR-5001", REJECT_REASON)
     assert (first["released_kg"], first["status"], again["released_kg"], again["status"]) == (180, "CANCELLED", 0, "CANCELLED")
-    assert sdb.last("fleet_cancel_request")["p_reason"] == REJECT_REASON
+    assert sdb.last("fleet_cancel_request_guarded")["p_reason"] == REJECT_REASON
 
 
 def test_cancelling_a_collected_request_is_a_business_refusal_and_the_complaint_stays_put(client, sdb, real):
@@ -220,7 +220,7 @@ def test_cancelling_a_collected_request_is_a_business_refusal_and_the_complaint_
     client.post(f"/api/complaints/{cid}/dispatch", headers=ADMIN)
     approved_ok(sdb)
     client.post(f"/api/complaints/{cid}/dispatch/approve", headers=ADMIN)
-    refuse(sdb, "fleet_cancel_request", "REQUEST_ALREADY_COLLECTED")
+    refuse(sdb, "fleet_cancel_request_guarded", "REQUEST_ALREADY_COLLECTED")
     response = client.post(f"/api/complaints/{cid}/verify", headers=ADMIN, json={"decision": "REJECTED", "note": "x"})
     assert response.status_code == 409 and response.json()["code"] == "REQUEST_ALREADY_COLLECTED"
     assert complaint_row(sdb, cid)["status"] == "ASSIGNED" and complaint_row(sdb, cid)["dispatch_cancel_status"] is None
@@ -233,9 +233,9 @@ def test_their_status_endpoint_has_what_reconcile_reads(client, sdb, real):
 
 
 def test_the_cancel_precheck_reads_their_real_status_route_and_stops_a_collection_that_is_under_way(client, sdb, real):
-    """Their PUSHED status answer has only the request status; their SQL sets IN_PROGRESS when the driver goes en route.
-    (Their transactional REQUEST_IN_PROGRESS guard on cancel is agreed but not pushed, so this pre-check is what
-    protects an under-way collection today.)"""
+    """Their SQL sets the request to IN_PROGRESS when the driver goes en route. Their transactional REQUEST_IN_PROGRESS guard
+    (migration 006) is the authoritative check; this read-before-write pre-check is the friendly early refusal and the
+    protection that still works while 006 is not applied."""
     cid, req, row, state = seeded(client, sdb)
     client.post(f"/api/complaints/{cid}/dispatch", headers=ADMIN)
     approved_ok(sdb)
@@ -261,6 +261,61 @@ def test_a_request_their_dashboard_returned_to_open_is_detected_through_their_re
     assert stored["assigned_truck_id"] is None and stored["assigned_truck_info"] is None and stored["dispatch_request_id"] == "DR-5001"
 
 
+def with_assignment(sdb, row, truck_code, status):
+    """Their `fleet_assignments` row, as their real GET /requests/{id} reads it (Phase 6A additive fields)."""
+    truck = next(t for t in sdb.rows("fleet_trucks") if t["truck_code"] == truck_code)
+    sdb.rows("fleet_assignments").append({"id": str(uuid.uuid4()), "request_id": row["id"], "truck_id": truck["id"],
+                                          "status": status, "reserved_kg": 180, "assigned_at": "2026-12-20T09:00:00+00:00"})
+
+
+def assigned_through_real_routes(client, sdb):
+    cid, req, row, state = seeded(client, sdb)
+    client.post(f"/api/complaints/{cid}/dispatch", headers=ADMIN)
+    approved_ok(sdb)
+    client.post(f"/api/complaints/{cid}/dispatch/approve", headers=ADMIN)
+    row["status"] = "ASSIGNED"
+    with_assignment(sdb, row, "TR-002", "ASSIGNED")
+    return cid, row
+
+
+def test_their_real_status_route_now_carries_the_assignment_fields_we_read(client, sdb, real):
+    cid, row = assigned_through_real_routes(client, sdb)
+    status = real.get_status("DR-5001")
+    assert (status["status"], status["truck_id"], status["assignment_status"], status["cancelled_at"]) == ("ASSIGNED", "TR-002", "ASSIGNED", None)
+
+
+def test_the_precheck_names_the_assignment_status_their_real_route_reports(client, sdb, real):
+    cid, row = assigned_through_real_routes(client, sdb)
+    row["status"] = "IN_PROGRESS"
+    sdb.rows("fleet_assignments")[-1]["status"] = "ARRIVED"
+    cancels = len([n for n, _ in sdb.calls if n.startswith("fleet_cancel_request")])
+    response = client.post(f"/api/complaints/{cid}/verify", headers=ADMIN, json={"decision": "REJECTED", "note": "x"})
+    body = response.json()
+    assert response.status_code == 409 and body["code"] == "REQUEST_IN_PROGRESS" and "fleet officer" in body["detail"]
+    assert len([n for n, _ in sdb.calls if n.startswith("fleet_cancel_request")]) == cancels
+    assert complaint_row(sdb, cid)["status"] == "ASSIGNED"
+
+
+def test_a_truck_swapped_on_their_dashboard_is_detected_through_their_real_status_route(client, sdb, real):
+    cid, row = assigned_through_real_routes(client, sdb)
+    sdb.rows("fleet_assignments")[-1]["status"] = "CANCELLED"                           # the officer cancelled the first assignment ...
+    with_assignment(sdb, row, "TR-003", "ASSIGNED")                                     # ... and approved another truck
+    detail = client.post(f"/api/complaints/{cid}/dispatch/reconcile", headers=ADMIN).json()
+    assert detail["status"] == "VERIFIED" and detail["dispatch"]["reconciliation"]["reassigned"] is True
+    stored = complaint_row(sdb, cid)
+    assert stored["assigned_truck_id"] is None and stored["dispatch_request_id"] == "DR-5001"
+
+
+def test_a_cancelled_assignment_still_names_its_truck_but_is_read_as_withdrawn_not_as_a_live_truck(client, sdb, real):
+    cid, row = assigned_through_real_routes(client, sdb)
+    sdb.rows("fleet_assignments")[-1]["status"] = "CANCELLED"
+    row["status"] = "OPEN"                                                              # their `truck_id` is the most recent truck even now
+    status = real.get_status("DR-5001")
+    assert status["truck_id"] == "TR-002" and status["assignment_status"] == "CANCELLED" and status["status"] == "OPEN"
+    detail = client.post(f"/api/complaints/{cid}/dispatch/reconcile", headers=ADMIN).json()
+    assert detail["status"] == "VERIFIED" and detail["dispatch"]["reconciliation"]["reassigned"] is True
+
+
 # ================================================================ THEIR callback sender -> OUR callback route
 def config():
     return type("Settings", (), {"callback_max_attempts": 8})()
@@ -284,7 +339,7 @@ def test_their_sender_is_told_to_retry_while_a_cancellation_is_unfinished(client
     client.post(f"/api/complaints/{cid}/dispatch", headers=ADMIN)
     approved_ok(sdb)
     client.post(f"/api/complaints/{cid}/dispatch/approve", headers=ADMIN)
-    refuse(sdb, "fleet_cancel_request", "TRY_AGAIN")                                  # not uncertain: nothing was marked pending
+    refuse(sdb, "fleet_cancel_request_guarded", "TRY_AGAIN")                                  # not uncertain: nothing was marked pending
     complaint_row(sdb, cid).update(dispatch_cancel_status="PENDING", dispatch_cancel_attempts=1)    # an uncertain attempt
     queue_callback(sdb, row, cid, "IN_PROGRESS")
     outcome = deliver_pending(sdb, sender(client), config(), ignore_backoff=True)

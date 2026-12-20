@@ -86,10 +86,11 @@ supabase/           migrations/ and tests/
 ### Tested locally (no real database)
 | What | How |
 |---|---|
-| API rules, permissions, lifecycle, uploads, incidents, notifications | `backend` → `pytest` (fake Supabase) — 266 tests (41 original + dispatch client, flow, cancellation, and 122 for the final corrections: pre-check, authoritative 409, eligibility reasons, reassignment, stale callbacks, run for both the pushed and the additive status shape) + 41 integration tests that run only once Member 2's `app.fleet` is merged (skipped here) |
+| API rules, permissions, lifecycle, uploads, incidents, notifications | `backend` → `pytest` (fake Supabase) — 273 passed, 4 skipped (the real-routes module, which runs only after Member 2's `app.fleet` is merged, and 3 swap variants that need her additive fields). Covers: the 41 original tests, dispatch client, flow, cancellation, and the final corrections (pre-check, authoritative 409, eligibility reasons, reassignment including a truck swapped by the fleet, stale callbacks), run for both the pushed and the additive status shape. With her code merged 46 real-route tests run as well |
 | Migration, sign-up trigger, Row Level Security, grants | `supabase/tests` → `npm test` (PGlite, stand-in for Supabase's auth/storage schemas) — 50 tests (22 for 001, 28 for migration 005 incl. the reassignment write) |
 | Every page renders; roles are blocked from other roles' pages | `frontend` → `npm test` — 61 tests (31 new: dispatch errors, single-flight, expired/no-truck/refused/reassigned states, cancellation banners, fleet checks); `npm run lint` clean; production build OK (with placeholder `VITE_SUPABASE_*`, otherwise Vite compiles an empty app) |
 | Scratch merge with `feature/truck-dispatch` @ `8f4dc7d` | throwaway worktree: backend 599, database 258, frontend 125 pass (three-way trial incl. Vaishnavi's dashboard: see INTEGRATION_GUIDE), lint and build clean (three stub signatures in her tests and the `package.json` merge conflict patched in the scratch copy only) |
+| Re-trial: ours + `feature/truck-dispatch` @ `c413107` + Vaishnavi `7d78353` (throwaway worktree) | backend 666 passed (3 skipped), database 296, frontend 158, lint and build clean; migrations 001-006 apply in five different orders on PGlite. **All local; no hosted test run** |
 
 ### Tested on the real shared Supabase project (2026-12-19)
 Run with `backend` → `python -m scripts.e2e_real_supabase` against a running backend (162 checks):
@@ -144,16 +145,15 @@ browser inserts are denied, and a Realtime `INSERT` on `notifications` reached t
   stub signatures are updated, see INTEGRATION_GUIDE). Her SQL for approve/cancel is covered only by her own tests.
 - [ ] Migration 005 is **not applied** to the shared Supabase (needs team agreement); `backend/scripts/e2e_real_supabase.py`
   dispatch steps that write the new columns will fail until it is.
-- [ ] Cancelling an `IN_PROGRESS` collection: refused (open item C6). Member 2 agreed their guard (409 `REQUEST_IN_PROGRESS` in a transaction;
-  fleet admins may still cancel) but it is **not pushed** as of `8f4dc7d`: today only our pre-check stops a source-key cancel of an
-  EN_ROUTE/ARRIVED assignment, so a driver setting off between our read and our cancel is not caught. The additive status fields
-  `truck_id`, `assignment_status`, `cancelled_at` are not pushed either; both are mock-tested only.
+- [ ] Cancelling an `IN_PROGRESS` collection: refused (open item C6). Member 2's guard (409 `REQUEST_IN_PROGRESS` in a transaction; fleet admins may still cancel) and
+  the additive fields are **pushed** (`c413107`) and exercised in-process against her real routers with scripted SQL; the guard itself needs migration 006 on the shared
+  project, **not applied yet**, so its live behaviour (incl. the cancel-vs-en-route race) is unverified. Until 006 is applied every source-key cancel fails closed with 503 (uncertain, retryable).
 - [ ] A truck withdrawn **after** the collection started (`IN_PROGRESS`) is reported to the officer, never reverted (no agreed transition).
 - [ ] A withdrawn truck is noticed when an officer opens the complaint or presses *Check fleet status* (nothing is pushed to us, and a
   citizen page never calls the fleet). Until then the citizen still sees the old truck. Her callback has no assignment id, so an
   old report already in flight when a new truck is approved cannot be told apart from a new one.
 - [ ] `ASSIGNED → VERIFIED` for a withdrawn truck is **our** reading of her contract ("request returns to OPEN, new approval required"),
-  not a status she defined: awaiting her confirmation.
+  not a status she defined: her handoff @ `c413107` still does not confirm it (she says the reconcile branch is "Member 3 work"): awaiting her confirmation.
 - [ ] The 900 s recommendation lifetime is our own policy, not Member 2's.
 - [ ] The *Confirm email ON* sign-up path with a real inbox (the app shows "check your email"). Turn it
   back on and re-test before any use beyond the classroom demo.
@@ -167,8 +167,11 @@ browser inserts are denied, and a Realtime `INSERT` on `notifications` reached t
 - [ ] Phone browsers (only a 390 px viewport was checked)
 - [ ] Supabase "Leaked password protection" is off (Pro plan only)
 
-### Three-way integration status (2026-12-20)
-- Luzain's Phase 6A (transactional guard, additive fields, scheduler, migration 006) is **not on `origin/feature/truck-dispatch`** (still `8f4dc7d`).
+### Three-way integration status (2026-12-20, re-trial after `c413107`)
+- Luzain's Phase 5/6A (transactional guard `fleet_cancel_request_guarded`, additive fields, retry scheduler, migration 006, driver portal, GPS simulator) **is on `origin/feature/truck-dispatch`** (`c413107`); her handoff now answers all eight questions. Migrations 005/006 are **not applied** to the shared project (hers to apply; we did not touch it).
+- This round fixed two Member 3 bugs (officer wording for `REQUEST_IN_PROGRESS`; a truck swapped by the fleet between two checks) and mirrored her seven RPC renames on this branch. Combined local results: backend 666, database 296, frontend 158, lint and build clean. Hosted tests: none run.
+- First trial (kept for the record):
+- Luzain's Phase 6A (transactional guard, additive fields, scheduler, migration 006) was **not on `origin/feature/truck-dispatch`** then (`8f4dc7d`).
 - Vaishnavi's `feature/municipal-dashboard` (`7d78353`) is a frontend-only dashboard on sample data: no bin API, no login, no calls to our API.
 - Merged trial: no duplicate routes, migrations 001-005 apply in order, all local suites pass once her dashboard is lazy-loaded. No hosted test could be run (no connector permission, migrations unconfirmed).
 - Out-of-order `IN_PROGRESS` after `COLLECTED` is now acknowledged instead of retried.

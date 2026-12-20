@@ -65,7 +65,7 @@ BUSINESS_MESSAGES = {
     "ALREADY_ASSIGNED": "The dispatch service has already assigned this request to a different truck. Ask the fleet team before doing anything else; do not request another truck.",
     "REQUEST_ALREADY_COLLECTED": "The fleet team has already collected this waste, so it cannot be cancelled. The complaint will be resolved when the collection is reported.",
     "REQUEST_IN_PROGRESS": "The truck is already on its way to this collection (or at the site), so it cannot be cancelled from the complaint portal. "
-                           "The complaint has not been changed. If the collection really must stop, ask the fleet team to cancel the assignment.",
+                           "The complaint has not been changed. If the collection really must stop, ask a fleet officer to cancel the assignment.",
     "REQUEST_NOT_FOUND": "The dispatch service does not know this request.",
     "TRY_AGAIN": "The dispatch service was busy. Please try again.",
     "CONFLICT": "The dispatch service was busy. Please try again.",

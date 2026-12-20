@@ -278,6 +278,8 @@ frontend 125 passed, lint clean, production build compiles with placeholder publ
 
 ## Three-way integration trial (2026-12-20, after both teammates reported "pushed")
 
+> **Superseded in part** by "Re-trial after Luzain's Phase 5 / 6A push" below: her Phase 6A *is* on the remote now (`c413107`). Kept as the record of the first trial.
+
 **What is actually on the remote** (`git fetch --all`, nothing assumed):
 
 | Member | Branch | Commit | Contents |
@@ -329,6 +331,67 @@ It is now acknowledged (200 `ignored`, audited `superseded`). Repeated reports a
 (+4 scratch-only route/role checks), lint exit 0, production build compiles (placeholder public values). **These are local, in-process and mock-database tests; none of them is a hosted integration test.**
 Phase 6 (the 16-step workflow on the shared project) was **not run**: it needs migrations 005/006 confirmed on the shared project, Luzain's guard on the remote, and Member 1's API.
 
+## Re-trial after Luzain's Phase 5 / 6A push (2026-12-20, `origin/feature/truck-dispatch` @ `c413107`)
+
+This **supersedes** the previous two trial sections where they say her Phase 6A is not pushed: it is now on the remote.
+Her merge `c413107` is built on our `aa57d35`; it does **not** contain our later commits (`629d0c2`, `60cebd8`, `4d3d886` and this round's),
+so she should merge `rach-m3` again (see "Merge" below: conflict-free).
+
+| Member | Branch | Commit | Status |
+|---|---|---|---|
+| 3 (Rachana) | `rach-m3` | this branch | complete; this round adds a wording fix, a truck-swap branch and real-route tests |
+| 2 (Luzain) | `feature/truck-dispatch` | `c413107` | Phase 5 + 6A pushed: migration 006, `fleet_cancel_request_guarded`, additive status fields, retry scheduler, driver portal, GPS simulator |
+| 1 (Vaishnavi) | `feature/municipal-dashboard` | `7d78353` (unchanged) | frontend-only; backend and Supabase integration still under development; **agreed**: `GET /api/bins/{bin_id}`, `GET /api/admin/complaints` with admin auth, admin-only `/municipal` |
+
+**Her answers to our eight questions** (`docs/member2/INTEGRATION_HANDOFF.md` @ `c413107`, which replaces "still PROPOSAL / no answers"):
+
+| # | Her answer | What our code does |
+|---|---|---|
+| 1 | source-key cancel of `EN_ROUTE`/`ARRIVED` is refused: `409 REQUEST_IN_PROGRESS` `extra:{status, assignment_status}` in the DB transaction; officers keep their own cancel authority | pre-check + authoritative 409 handled; complaint stays `ASSIGNED`, no marker left |
+| 2 | 404 `REQUEST_NOT_FOUND` is a failure; repeat cancel = 200 `released_kg: 0`; a `MOCK-` id is always 404 | unchanged; our `MOCK-` special case is right |
+| 3 | a `200 {"ignored": true}` reply is fine; her sender treats 2xx as delivered, retries 409/401/5xx (backoff, 8 attempts, then parks), parks 400/403/404/422 at once | unchanged; **verified** our route never answers 400/403/422 to a valid callback (see below) |
+| 4 | fixed `reason` (1-500 characters), strict model, no `cancelled_by` | unchanged |
+| 5 | `recommendation_version: 0` on an already-assigned request = "no version" | unchanged |
+| 6 | 15 s with connect-only retry is acceptable; a repeated create **bumps the version** | unchanged; we keep the newest version we received |
+| 7 | option A decided and implemented on her side, pending our agreement and migration 006 | **implemented on our side for it**; the team still has to say "agreed" |
+| 8 | additive `truck_id`, `assignment_status`, `cancelled_at` on `GET /requests/{id}` | read at the top level (falls back to nested / request status); tested against her real route |
+
+Her open issues: (1) `reasons` objects `[{code,message}]` - we accept them (turn 1). (2) Reassignment branch in reconcile - done, **now including a swapped truck** (below).
+(3) Callback retries now run on a timer (>= 60 s, backoff, 8 attempts) - compatible. (4) Q7 - above. Until 006 is applied her cancel answers `503 MIGRATION_REQUIRED`, which our client
+treats as an uncertain upstream failure: the complaint stays `ASSIGNED` with the marker `PENDING` and the same reject succeeds after 006 (her `test_fleet_phase6a_member3_flow.py` drives this through our real routes; it passes).
+
+**Genuine Member 3 integration bugs found and fixed this round**
+1. **Officer wording regression.** Her real-flow test `test_request_in_progress_keeps_the_complaint_assigned_and_a_later_reject_succeeds` expects the officer to read "fleet officer" for `REQUEST_IN_PROGRESS`. Our message said "the fleet team", so that one test failed in the first combined run (the only failure). Now: "...ask a fleet officer to cancel the assignment." (a permanent assertion was added to our own suite).
+2. **Truck swapped between two checks.** Her handoff says a reassignment can appear as a different `truck_id` while the request is `ASSIGNED` again (an officer cancelled and re-approved another truck). Our reconcile only reverted when the request was waiting, so the citizen would have kept seeing the old truck. Now an `ASSIGNED` complaint whose request is `ASSIGNED` upstream to a **different** truck goes back to `VERIFIED` through the same conditional update; the next recommendation returns the truck the fleet chose (replay, no second reservation). A truck that has already set off (`IN_PROGRESS`), an unconfirmed cancellation marker, the built-in sample client, and the same truck re-approved are all left alone. Note her `truck_id` keeps naming the most recent truck even after the assignment was `CANCELLED`; we use `assignment_status` and the request status first, so that is not mistaken for a live truck (tested against her real route).
+3. **Her renames mirrored on `rach-m3`.** The seven `fleet_cancel_request` -> `fleet_cancel_request_guarded` lines in `backend/tests/test_integration_member2_real_routes.py` are applied identically, so merging her branch is conflict-free and her renames are retained. Our own tests in that file now also count either RPC name.
+
+**Verified against her real code (in-process, scripted SQL functions)**
+- Her real `GET /requests/{id}` returns `truck_id`, `assignment_status`, `cancelled_at`; our parser reads them (4 new real-route tests: fields present; pre-check names `ARRIVED`; swapped truck detected; cancelled assignment still naming its truck read as withdrawn).
+- Cancellation protection: pre-check refuses an under-way truck without calling cancel; her guarded RPC's `REQUEST_IN_PROGRESS` and a missing-006 `503` are both handled (her own flow test + ours).
+- Callbacks: her sender -> our route: 2xx delivered; `409 COMPLAINT_NOT_ASSIGNED` / `COMPLAINT_CANCELLED` retried by her sender; our only 404 is "complaint not found" (a genuine contract bug, parking is right); a late `IN_PROGRESS` after `COLLECTED` is acknowledged (200 ignored). Her scheduler starts and stops cleanly in the app lifespan and does nothing while `COLLECTION_STATUS_URL` is empty.
+- Driver portal and GPS simulator: they live in her routers (`/api/driver`, `/api/fleet/simulator/*`) and `frontend/src/pages/driver`, `components/fleet`; no overlap with our routes or pages. In the merged app: driver is blocked from `/fleet`, `/admin/*`; citizen and admin are blocked from `/driver`. `scripts.simulate_gps` runs (dry by default). The simulator endpoints are her demo-mode feature; nothing of ours calls them.
+
+**Merge** (scratch only; no branch of anyone was changed or pushed): `rach-m3` + `c413107` merges **without conflicts** (the test-file renames are identical on both sides); Vaishnavi's `7d78353` still conflicts exactly as before
+(7 frontend files, add/add) and is resolved the same way: shared shell kept, her dashboard at `frontend/src/pages/municipal/MunicipalDashboard.jsx` + `municipal.css`, lazy-loaded, admin-only `/municipal`, nav link "Municipal dashboard", dependencies `lucide-react ^1.92.0` and `recharts ^3.11.3`.
+Luzain's `supabase/tests/package.json` conflict and the three `approve(self, request_id)` stubs are **gone** (her merge of `aa57d35` fixed both).
+
+**Migrations** (throwaway PGlite, never the shared project): `001 -> 002 -> 003 -> 004 -> 005 -> 006` works, and so do `001,005,002,003,004,006`, `001,002,003,006,004,005`, `001,002,003,006,005,004` and the numeric order with 005 and 006 re-run twice. 006 only adds the function `fleet_cancel_request_guarded` (needs 003); 005 only adds `complaints` columns. **Hosted status is unknown**: nothing was applied, re-run or inspected on `urhrlenxavrdiwkkrecv`. Per Luzain, 006 is **not yet applied**.
+
+**`/api/bins/{bin_id}` collision to avoid.** Our admin route `GET /api/bins/{bin_id}` (it calls our bin adapter) has the same path Vaishnavi agreed to expose. Her bin API must be a **separate service** at `BIN_API_URL` (our adapter calls it with `X-Integration-Key`). If it were ever mounted inside this app the two routes would collide and our adapter would call itself. The mock bin adapter is retained until her API exists.
+
+**Combined local results** (scratch merge of the three branches; **all local, in-process, mock-database tests, no hosted integration test**):
+
+| Suite | Result |
+|---|---|
+| Backend | **666 passed**, 3 skipped (the pushed-shape variants of the swap tests, which cannot show a swap) |
+| Database (PGlite, 001-006) | **296 passed** |
+| Frontend | **158 passed** (+2 scratch-only `/municipal`, driver and fleet role checks) |
+| Lint | exit 0 (warnings only: unused imports in her dashboard) |
+| Production build | compiles (placeholder public values); main chunk 822 kB, dashboard chunk 508 kB |
+| Our branch alone | backend 273 passed, 4 skipped (3 above + the real-routes module that runs after merging); frontend 61; database 50 |
+
+**Not run:** Luzain's `m3_contract_check.py` (hosted DB), any call to the shared Supabase project, the 16-step hosted workflow. **Ready for hosted Member 2 integration once she applies 005 and 006** (see the checklist); not ready for the full three-member system, because Member 1 has no backend yet.
+
 ## Joint checklist before the final demo
 - [ ] `git fetch --all`; compare table names in the Supabase schema with the migration (query in
       [SUPABASE_SETUP.md](SUPABASE_SETUP.md) step 2).
@@ -339,6 +402,9 @@ Phase 6 (the 16-step workflow on the shared project) was **not run**: it needs m
 - [ ] Run `cd supabase/tests && npm test` after any new migration (50 tests here incl. migration 005; 258 merged with Member 2's).
 - [ ] Apply migration 005 (agreed with Member 2), then a real two-service run: recommend, approve, reject -> `/cancel` -> callback ignored.
 - [ ] Vaishnavi: bin API (or confirm the mock stays) and her dashboard mounted as `/municipal` inside the shared app (lazy-loaded); scope her global `table` CSS.
-- [ ] Luzain: push Phase 6A (guard, additive fields, scheduler, migration 006); keep her six `fleet_cancel_request_guarded` renames in `test_integration_member2_real_routes.py`.
+- [x] Luzain: Phase 6A pushed (`c413107`); her `fleet_cancel_request_guarded` renames are mirrored on `rach-m3`. She still needs to merge our newer commits.
+- [ ] Luzain: apply migrations 005 and 006 to the shared project (either order after 001; 006 needs 003), tell us, then run `python -m scripts.m3_contract_check` (expect `APPLIED`, `skipped 0`, `failed 0`).
+- [ ] Only then: set `DISPATCH_API_URL` / `DISPATCH_API_KEY` / `INTEGRATION_API_KEY` / `COLLECTION_STATUS_URL` on the integration deployment and run the hosted workflow with clearly labelled fictional data.
+- [ ] Vaishnavi: her bin API must be a separate service at `BIN_API_URL` (path clash with our admin `GET /api/bins/{bin_id}` otherwise).
 - [ ] Real run of the final corrections once her guard and fields are pushed: driver EN_ROUTE -> reject answers 409 `REQUEST_IN_PROGRESS` and the truck keeps going; fleet admin cancels an assignment -> *Check fleet status* returns the complaint to Verified -> *Request a new truck* -> approve -> callbacks resume.
 - [ ] Merging into `main` happens only after all three members agree.
