@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import MapView from '../../components/MapView'
 import Timeline from '../../components/Timeline'
@@ -6,7 +6,8 @@ import { Alert, Fact, Loaded, MockBadge, PageTitle, StatusBadge } from '../../co
 import { useLoad } from '../../hooks/useLoad'
 import { api } from '../../lib/api'
 import { CATEGORIES, formatDate, label } from '../../lib/constants'
-import { REJECT_WARNING, canReject, cancellationNotice, dispatchPanel, dispatchProblem, singleFlight } from '../../lib/dispatch'
+import { REJECT_WARNING, autoCheckFoundSomething, canCheckFleet, canReject, cancellationNotice, dispatchPanel, dispatchProblem,
+  shouldAutoCheck, singleFlight } from '../../lib/dispatch'
 
 /** Buttons shown depend on the status. The backend enforces the same rules. */
 function Actions({ complaint, busy, run }) {
@@ -73,6 +74,11 @@ function Actions({ complaint, busy, run }) {
               onClick={() => run(() => api.post(`${url}/dispatch/reconcile`))}>Check fleet status</button>
           )}
         </div>
+      )}
+
+      {canCheckFleet(complaint) && (
+        <button type="button" className="btn-secondary" disabled={busy}
+          onClick={() => run(() => api.post(`${url}/dispatch/reconcile`))}>Check fleet status</button>
       )}
 
       {panel && (
@@ -149,6 +155,18 @@ export default function ComplaintReviewDetail() {
   const [busy, setBusy] = useState(false)
   const [problem, setProblem] = useState(null)
   const once = useRef(singleFlight()) // a double click, or a click during a slow request, must not send twice
+  const checked = useRef(null)
+  const { data, setData } = state
+
+  // The fleet team can take a truck back and nothing is pushed to us: compare an assigned complaint with the
+  // fleet's own record once per visit. Silent when nothing is found or the fleet cannot be reached.
+  useEffect(() => {
+    if (!shouldAutoCheck(data) || checked.current === data.id) return
+    checked.current = data.id
+    api.post(`/complaints/${data.id}/dispatch/reconcile`)
+      .then((response) => autoCheckFoundSomething(data, response.data) && setData(response.data))
+      .catch(() => {})
+  }, [data, setData])
 
   function run(request, done) {
     return once.current(async () => {

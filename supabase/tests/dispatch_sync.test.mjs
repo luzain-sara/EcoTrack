@@ -77,6 +77,24 @@ for (const [label, setup] of [['with automatic grants', AUTO_GRANTS], ['without 
       assert.deepEqual(row, { outcome: 'NO_TRUCK_AVAILABLE', truck: 'TR-1' })
     })
 
+    test('a withdrawn truck can be written back (ASSIGNED -> VERIFIED, truck cleared, request kept) with no new column', async () => {
+      // exactly the conditional update the backend makes when the fleet team takes a truck back (docs/MEMBER3_PLAN.md)
+      await db.query(`update public.complaints set status = 'ASSIGNED', assigned_truck_id = 'TR-002', assigned_at = now(),
+        assigned_truck_info = '{"registration": "KA-01-TR-002"}'::jsonb where id = $1`, [withRequest])
+      const changed = await db.query(`update public.complaints set status = 'VERIFIED', assigned_truck_id = null, assigned_truck_info = null,
+        assigned_at = null, dispatch_meta = $2::jsonb where id = $1 and status = 'ASSIGNED' and dispatch_request_id = 'DR-1'
+        and dispatch_cancel_status is null returning id`,
+      [withRequest, JSON.stringify({ outcome: 'REASSIGNED', recommendation_version: null, previous_truck_id: 'TR-002', reassigned_at: '2026-12-20T10:00:00Z' })])
+      assert.equal(changed.rows.length, 1)
+      const row = (await db.query(`select status, assigned_truck_id, assigned_truck_info, assigned_at, dispatch_request_id,
+        dispatch_meta->>'outcome' as outcome from public.complaints where id = $1`, [withRequest])).rows[0]
+      assert.deepEqual(row, { status: 'VERIFIED', assigned_truck_id: null, assigned_truck_info: null, assigned_at: null,
+        dispatch_request_id: 'DR-1', outcome: 'REASSIGNED' })
+      // the guard really is conditional: a second run (or a complaint that moved on) matches nothing
+      const again = await db.query(`update public.complaints set status = 'VERIFIED' where id = $1 and status = 'ASSIGNED' returning id`, [withRequest])
+      assert.equal(again.rows.length, 0)
+    })
+
     test('an unknown cancellation status is refused', async () => {
       await rejects(`update public.complaints set dispatch_cancel_status = 'DONE' where id = $1`, [withRequest], /check constraint/)
     })

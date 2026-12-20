@@ -232,6 +232,90 @@ def test_their_status_endpoint_has_what_reconcile_reads(client, sdb, real):
     assert status["request_id"] == "DR-5001" and status["status"] == "OPEN" and status["source"] == "CITIZEN_COMPLAINT"
 
 
+def test_the_cancel_precheck_reads_their_real_status_route_and_stops_a_collection_that_is_under_way(client, sdb, real):
+    """Their SQL sets the request to IN_PROGRESS when the driver goes en route. Their transactional REQUEST_IN_PROGRESS guard
+    (migration 006) is the authoritative check; this read-before-write pre-check is the friendly early refusal and the
+    protection that still works while 006 is not applied."""
+    cid, req, row, state = seeded(client, sdb)
+    client.post(f"/api/complaints/{cid}/dispatch", headers=ADMIN)
+    approved_ok(sdb)
+    client.post(f"/api/complaints/{cid}/dispatch/approve", headers=ADMIN)
+    row["status"] = "IN_PROGRESS"                                                       # the driver is en route; the complaint has not heard yet
+    cancels = len([n for n, _ in sdb.calls if n.startswith("fleet_cancel_request")])    # either RPC name
+    response = client.post(f"/api/complaints/{cid}/verify", headers=ADMIN, json={"decision": "REJECTED", "note": "x"})
+    assert response.status_code == 409 and response.json()["code"] == "REQUEST_IN_PROGRESS"
+    assert len([n for n, _ in sdb.calls if n.startswith("fleet_cancel_request")]) == cancels      # their cancel was never called
+    assert complaint_row(sdb, cid)["status"] == "ASSIGNED" and complaint_row(sdb, cid)["dispatch_cancel_status"] is None
+
+
+def test_a_request_their_dashboard_returned_to_open_is_detected_through_their_real_status_route(client, sdb, real):
+    cid, req, row, state = seeded(client, sdb)
+    client.post(f"/api/complaints/{cid}/dispatch", headers=ADMIN)
+    approved_ok(sdb)
+    client.post(f"/api/complaints/{cid}/dispatch/approve", headers=ADMIN)
+    assert complaint_row(sdb, cid)["status"] == "ASSIGNED"
+    row["status"] = "OPEN"                                                              # fleet_cancel_assignment: the request returns to OPEN
+    detail = client.post(f"/api/complaints/{cid}/dispatch/reconcile", headers=ADMIN).json()
+    assert detail["status"] == "VERIFIED" and detail["dispatch"]["reconciliation"]["reassigned"] is True
+    stored = complaint_row(sdb, cid)
+    assert stored["assigned_truck_id"] is None and stored["assigned_truck_info"] is None and stored["dispatch_request_id"] == "DR-5001"
+
+
+def with_assignment(sdb, row, truck_code, status):
+    """Their `fleet_assignments` row, as their real GET /requests/{id} reads it (Phase 6A additive fields)."""
+    truck = next(t for t in sdb.rows("fleet_trucks") if t["truck_code"] == truck_code)
+    sdb.rows("fleet_assignments").append({"id": str(uuid.uuid4()), "request_id": row["id"], "truck_id": truck["id"],
+                                          "status": status, "reserved_kg": 180, "assigned_at": "2026-12-20T09:00:00+00:00"})
+
+
+def assigned_through_real_routes(client, sdb):
+    cid, req, row, state = seeded(client, sdb)
+    client.post(f"/api/complaints/{cid}/dispatch", headers=ADMIN)
+    approved_ok(sdb)
+    client.post(f"/api/complaints/{cid}/dispatch/approve", headers=ADMIN)
+    row["status"] = "ASSIGNED"
+    with_assignment(sdb, row, "TR-002", "ASSIGNED")
+    return cid, row
+
+
+def test_their_real_status_route_now_carries_the_assignment_fields_we_read(client, sdb, real):
+    cid, row = assigned_through_real_routes(client, sdb)
+    status = real.get_status("DR-5001")
+    assert (status["status"], status["truck_id"], status["assignment_status"], status["cancelled_at"]) == ("ASSIGNED", "TR-002", "ASSIGNED", None)
+
+
+def test_the_precheck_names_the_assignment_status_their_real_route_reports(client, sdb, real):
+    cid, row = assigned_through_real_routes(client, sdb)
+    row["status"] = "IN_PROGRESS"
+    sdb.rows("fleet_assignments")[-1]["status"] = "ARRIVED"
+    cancels = len([n for n, _ in sdb.calls if n.startswith("fleet_cancel_request")])
+    response = client.post(f"/api/complaints/{cid}/verify", headers=ADMIN, json={"decision": "REJECTED", "note": "x"})
+    body = response.json()
+    assert response.status_code == 409 and body["code"] == "REQUEST_IN_PROGRESS" and "fleet officer" in body["detail"]
+    assert len([n for n, _ in sdb.calls if n.startswith("fleet_cancel_request")]) == cancels
+    assert complaint_row(sdb, cid)["status"] == "ASSIGNED"
+
+
+def test_a_truck_swapped_on_their_dashboard_is_detected_through_their_real_status_route(client, sdb, real):
+    cid, row = assigned_through_real_routes(client, sdb)
+    sdb.rows("fleet_assignments")[-1]["status"] = "CANCELLED"                           # the officer cancelled the first assignment ...
+    with_assignment(sdb, row, "TR-003", "ASSIGNED")                                     # ... and approved another truck
+    detail = client.post(f"/api/complaints/{cid}/dispatch/reconcile", headers=ADMIN).json()
+    assert detail["status"] == "VERIFIED" and detail["dispatch"]["reconciliation"]["reassigned"] is True
+    stored = complaint_row(sdb, cid)
+    assert stored["assigned_truck_id"] is None and stored["dispatch_request_id"] == "DR-5001"
+
+
+def test_a_cancelled_assignment_still_names_its_truck_but_is_read_as_withdrawn_not_as_a_live_truck(client, sdb, real):
+    cid, row = assigned_through_real_routes(client, sdb)
+    sdb.rows("fleet_assignments")[-1]["status"] = "CANCELLED"
+    row["status"] = "OPEN"                                                              # their `truck_id` is the most recent truck even now
+    status = real.get_status("DR-5001")
+    assert status["truck_id"] == "TR-002" and status["assignment_status"] == "CANCELLED" and status["status"] == "OPEN"
+    detail = client.post(f"/api/complaints/{cid}/dispatch/reconcile", headers=ADMIN).json()
+    assert detail["status"] == "VERIFIED" and detail["dispatch"]["reconciliation"]["reassigned"] is True
+
+
 # ================================================================ THEIR callback sender -> OUR callback route
 def config():
     return type("Settings", (), {"callback_max_attempts": 8})()

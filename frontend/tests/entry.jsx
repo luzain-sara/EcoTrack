@@ -22,4 +22,5 @@ export function renderPage(path, profile) {
 }
 
 // test-only re-exports; this file is not part of the app bundle
-export { REJECT_WARNING, canReject, cancellationNotice, dispatchPanel, dispatchProblem, singleFlight } from '../src/lib/dispatch'
+export { REJECT_WARNING, autoCheckFoundSomething, canCheckFleet, canReject, cancellationNotice, dispatchPanel, dispatchProblem,
+  shouldAutoCheck, singleFlight } from '../src/lib/dispatch'

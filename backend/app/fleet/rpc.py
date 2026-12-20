@@ -35,6 +35,8 @@ PARAMS: dict[str, tuple[str, ...]] = {
     "fleet_callback_giveup": ("p_request", "p_sent", "p_code"),
     "fleet_approve_quoted": ("p_request", "p_truck_code", "p_expected_version", "p_actor", "p_actor_kind", "p_asserted_by",
                              "p_stale_s", "p_max_active"),
+    # migration 007 (fleet_approve_quoted above is REPLACED by 007 with the same signature): staff recovery of a parked callback
+    "fleet_callback_requeue": ("p_request", "p_expected", "p_max_attempts", "p_reason", "p_actor"),
 }
 
 # business code (from the SQL functions) -> HTTP status. Anything unlisted is a 500 (and a test fails).
@@ -46,6 +48,7 @@ CODE_STATUS: dict[str, int] = {
     "INSUFFICIENT_CAPACITY": 409, "NO_RECOMMENDATION": 409, "STALE_RECOMMENDATION": 409, "INVALID_TRANSITION": 409, "LOAD_EXCEEDS_CAPACITY": 409,
     "CAPACITY_BELOW_COMMITMENTS": 409, "DRIVER_ALREADY_ASSIGNED": 409, "TRUCK_HAS_ACTIVE_ASSIGNMENTS": 409,
     "REQUEST_ALREADY_COLLECTED": 409, "REQUEST_IN_PROGRESS": 409, "TRY_AGAIN": 409, "CONFLICT": 409,
+    "CALLBACK_NOT_PENDING": 409, "CALLBACK_CHANGED": 409, "CALLBACK_NOT_PARKED": 409, "CALLBACK_NOT_REQUEUEABLE": 409,   # migration 007
 }
 
 _RETRYABLE = {"40P01", "40001"}      # deadlock detected, serialization failure

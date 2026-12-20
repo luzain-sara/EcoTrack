@@ -22,7 +22,7 @@ from app.fleet.constants import SERIOUS_INCIDENT_CATEGORIES
 from app.fleet.deps import Caller, admin_or_integration, require_admin
 from app.fleet.domain import default_estimate_kg
 from app.fleet.errors import FleetError
-from app.fleet.schemas import ApproveBody, CancelBody, DispatchRequestCreate, DispatchRequestResponse
+from app.fleet.schemas import ApproveBody, CancelBody, DispatchRequestCreate, DispatchRequestResponse, RequeueBody
 from app.fleet.services import callbacks as outbox
 from app.fleet.services import recommendation as engine
 from app.fleet.services.routing import RoutingService
@@ -181,6 +181,9 @@ def approve_request(request_id: str, body: ApproveBody | None = Body(None), call
     asserted = body.approved_by or ('dispatcher' if caller.user else caller.integration.scope)   # no personal names
     # Which truck (the quote when none is named) and the recommendation-version check are decided INSIDE the
     # database transaction, under the request's row lock: no read-then-approve race on the quote.
+    # fleet_approve_quoted (migration 007): when a SOURCE KEY names a truck, it must be the one currently quoted to it, so an
+    # answer shown before a withdrawal can never re-reserve that truck. Staff (USER) are exempt: an administrator may
+    # still pick any eligible truck.
     result = rpc.call(
         db, "fleet_approve_quoted", request=row["id"], truck_code=body.truck_id,
         expected_version=body.recommendation_version, actor=actor, actor_kind=actor_kind, asserted_by=asserted,
@@ -219,6 +222,20 @@ def list_callbacks(admin=Depends(require_admin), db=Depends(get_db)):
     return {"configured": bool(cfg.collection_status_url), "max_attempts": cfg.callback_max_attempts,
             "items": [{"request_id": r["public_id"], "status": r["callback_pending"], "attempts": r["callback_attempts"],
                        "parked": r["callback_attempts"] >= cfg.callback_max_attempts} for r in rows]}
+
+
+@router.post("/callbacks/{request_id}/requeue")
+def requeue_callback(request_id: str, body: RequeueBody, admin=Depends(require_admin), db=Depends(get_db)):
+    """Staff recovery of a PARKED callback (migration 007). Resets only the attempt counter, under the request lock and
+    only if the parked status is the one the operator saw and still matches the request's state. It never changes the
+    request, its assignment or capacity and sends nothing itself: the normal outbox pass delivers it with the usual
+    backoff, attempt limit and parking. Not available to integration keys."""
+    row = repo.get_request_by_public_id(db, request_id)
+    cfg = get_fleet_settings()
+    result = rpc.call(db, "fleet_callback_requeue", request=row["id"], expected=body.status,
+                      max_attempts=cfg.callback_max_attempts, reason=body.reason, actor=admin.id)
+    return {"request_id": row["public_id"], "status": result["status"], "requeued": True,
+            "previous_attempts": result["previous_attempts"], "configured": bool(cfg.collection_status_url)}
 
 
 @router.post("/callbacks/retry")

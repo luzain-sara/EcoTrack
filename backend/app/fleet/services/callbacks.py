@@ -95,12 +95,15 @@ def deliver_pending(db, sender: Sender | None, settings: FleetSettings, *, now: 
             rpc.call(db, "fleet_callback_giveup", request=row["id"], sent=sent, code="REJECTED")
             summary["parked"] += 1
         else:
-            rpc.call(db, "fleet_ack_callback", request=row["id"], sent=sent, delivered=False)
             summary["retry"] += 1
             if row["callback_attempts"] + 1 >= settings.callback_max_attempts:
+                # the LAST attempt failed: park in ONE call (compare-and-set on the status sent). Counting it first and parking
+                # second left a window in which a staff requeue was silently undone (Opus review of 007, M-1).
                 log.error("callback for %s ran out of attempts (%s); parked", row["public_id"], code)
                 rpc.call(db, "fleet_callback_giveup", request=row["id"], sent=sent, code="MAX_ATTEMPTS")
                 summary["parked"] += 1
+            else:
+                rpc.call(db, "fleet_ack_callback", request=row["id"], sent=sent, delivered=False)
     return summary
 
 

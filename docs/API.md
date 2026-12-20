@@ -38,9 +38,15 @@ SUBMITTED / UNDER_REVIEW / VERIFIED / ASSIGNED → REJECTED or DUPLICATE     (SU
 ```
 
 `ASSIGNED → REJECTED / DUPLICATE` is new (M3-R3): it is only possible through `POST …/verify`, which
-first cancels the truck request at Member 2 and refuses to change the complaint if that cancel is not
-confirmed. `IN_PROGRESS` and `RESOLVED` complaints **cannot** be rejected or cancelled (no agreed business
-rule); a cancelled (`REJECTED`/`DUPLICATE`) complaint never returns to an active state.
+first reads the fleet status (refusing while the truck is under way), then cancels the truck request at
+Member 2, and refuses to change the complaint if that cancel is not confirmed. `IN_PROGRESS` and `RESOLVED`
+complaints **cannot** be rejected or cancelled (no agreed business rule, open item C6); a cancelled
+(`REJECTED`/`DUPLICATE`) complaint never returns to an active state.
+
+**One internal move is not in the public table:** when the fleet team withdraws a truck, an `ASSIGNED` complaint
+goes back to `VERIFIED` (see "Reassignment" below). It happens only inside `POST …/dispatch/reconcile`, as a
+conditional update that touches nothing if the complaint changed meanwhile. `PATCH` and `verify` still answer 409
+to `ASSIGNED → VERIFIED`, so officers cannot do it by hand.
 
 | Method & path | Role | Notes |
 |---|---|---|
@@ -54,7 +60,7 @@ rule); a cancelled (`REJECTED`/`DUPLICATE`) complaint never returns to an active
 | `POST /complaints/{id}/dispatch` | admin | VERIFIED only. Gets a truck recommendation from Member 2 (or the mock). If one is already held it is returned as is; nothing new is requested |
 | `POST /complaints/{id}/dispatch/refresh` | admin | VERIFIED only. Asks Member 2 for a **fresh** recommendation (use after an expired, refused or "no truck" result) |
 | `POST /complaints/{id}/dispatch/approve` | admin | approves the recommendation we hold → `ASSIGNED`. Refused if it is expired or was invalidated |
-| `POST /complaints/{id}/dispatch/reconcile` | admin | reads the request's state at Member 2 and finishes or reports an unconfirmed cancellation. Read-only for Member 2. Adds `dispatch.reconciliation` to the returned detail |
+| `POST /complaints/{id}/dispatch/reconcile` | admin | reads the request's state at Member 2 (never writes there). Settles an unconfirmed cancellation, **and** returns an `ASSIGNED` complaint to `VERIFIED` when the fleet took the truck back. Adds `dispatch.reconciliation` `{upstream_status, assignment_status, consistent, reassigned, message}` to the returned detail |
 
 ### Dispatch errors and cancellation (M3-R1 / M3-R3)
 Dispatch failures no longer collapse into one generic 502. Any dispatch endpoint, and `verify` for a
@@ -80,11 +86,70 @@ A recommendation older than `DISPATCH_RECOMMENDATION_MAX_AGE_SECONDS` (default 9
 Member 2 defines none) is shown as expired and approve is refused with `RECOMMENDATION_EXPIRED`.
 
 Admin `GET /complaints/{id}` → `dispatch` gained: `outcome` (`RECOMMENDED`, `NO_TRUCK_AVAILABLE`,
-`UNAVAILABLE`, `INVALIDATED`, `EXPIRED`), `message`, `rejected` (per-truck reasons), `recommended_at`, `expires_at`,
-`expired`, and `cancellation` `{status: PENDING|CONFIRMED, attempts, error, cancelled_at}` (needs migration 005).
-Citizens never receive any of it.
+`UNAVAILABLE`, `INVALIDATED`, `EXPIRED`, `REASSIGNED`), `message`, `rejected` (per-truck reasons), `recommended_at`,
+`expires_at`, `expired`, `reassigned_at`, and `cancellation` `{status: PENDING|CONFIRMED, attempts, error, cancelled_at}`
+(needs migration 005). Citizens never receive any of it.
 
-Cancellation on reject/duplicate is **fail-closed**: we claim the cancel (`PENDING`), call
+#### Truck eligibility errors (`TRUCK_NOT_ELIGIBLE`)
+Member 2 sends `extra.reasons` as a list of `{code, message}` objects (a list of bare code strings is still
+accepted). We answer with **our own** wording, per code, and never copy their `message` text:
+
+```json
+{ "detail": "The recommended truck can no longer take this job: the truck has no recent GPS position; the truck has no driver linked. Request a new recommendation.",
+  "code": "TRUCK_NOT_ELIGIBLE", "kind": "BUSINESS", "retryable": false, "outcome_uncertain": false,
+  "extra": { "reasons": [ { "code": "GPS_NOT_FRESH", "message": "The truck has no recent GPS position." },
+                          { "code": "NO_DRIVER", "message": "The truck has no driver linked." } ] } }
+```
+Known codes: `TRUCK_NOT_ACTIVE, GPS_NOT_FRESH, NO_DRIVER, WASTE_TYPE_MISMATCH, TOO_MANY_ASSIGNMENTS,
+INSUFFICIENT_CAPACITY, EXCEEDS_MAX_CAPACITY, ALREADY_ASSIGNED_TO_REQUEST`. An unknown but code-shaped code becomes
+`Not eligible (CODE).`. Anything else (not a list, non-objects, missing/odd codes, more than 10, duplicates) is
+skipped; with nothing usable the general TRUCK_NOT_ELIGIBLE sentence is shown. The recommendation is discarded as before.
+
+#### Cancellation safety: a collection that is already under way
+The complaint's status can lag behind the fleet (the `IN_PROGRESS` callback may be late), so before cancelling we
+**read** `GET {DISPATCH_API_URL}/api/dispatch/requests/{id}` (pre-check):
+
+| Fleet says | We do |
+|---|---|
+| `assignment_status` `EN_ROUTE`/`ARRIVED`, or request `status` `IN_PROGRESS` | refuse **409 `REQUEST_IN_PROGRESS`**; `cancel` is **not** called; the complaint, its marker, history and citizen notifications are untouched; audit `DISPATCH_CANCEL_REFUSED` (`source: precheck`). A leftover `PENDING` marker from an unconfirmed attempt is cleared (a truck under way proves that cancel never applied) |
+| anything else (incl. `CANCELLED`, `COLLECTED`) | go on and cancel; the cancel answer decides |
+| the read fails (timeout, 5xx, unreachable, unknown request) | fail closed with the usual error; nothing marked, `cancel` not called, audit `DISPATCH_CANCEL_PRECHECK` |
+
+The pre-check is advice only: the truck can set off between the read and the cancel. **Member 2's answer to the cancel is
+authoritative**: `409 REQUEST_IN_PROGRESS` (their transaction) is handled exactly like the pre-check refusal, the claim is
+released (not uncertain), audit `DISPATCH_CANCEL_ATTEMPT` `outcome: REFUSED`, and the complaint keeps its status. Fleet
+administrators keep their own cancel authority on the fleet dashboard; nothing here bypasses it. The two sources of the
+refusal return the same body:
+
+```json
+{ "detail": "The truck is already on its way to this collection (or at the site), so it cannot be cancelled from the complaint portal. The complaint has not been changed. If the collection really must stop, ask a fleet officer to cancel the assignment.",
+  "code": "REQUEST_IN_PROGRESS", "kind": "BUSINESS", "retryable": false, "outcome_uncertain": false, "extra": { "status": "EN_ROUTE" } }
+```
+The status is read from the additive fields `assignment_status`, `truck_id`, `cancelled_at` when present, else from the
+nested `assignment` object, else from the request `status` alone (what Member 2's pushed code returns today). Values
+outside the documented sets are dropped.
+
+#### Reassignment: the fleet takes a truck back
+Nothing is pushed to us when the fleet team cancels an assignment (their request returns to `OPEN`, a new approval is
+required: their `API_CONTRACT` §4/§11). We notice it in `POST …/dispatch/reconcile`, which the officer page also runs
+once, quietly, when an `ASSIGNED` complaint is opened:
+
+| Complaint | Fleet request | Result |
+|---|---|---|
+| `ASSIGNED` | `OPEN`, `PENDING_APPROVAL` or `NO_TRUCK_AVAILABLE` | → **`VERIFIED`**. `assigned_truck_id`, `assigned_truck_info`, `assigned_at` cleared; `dispatch_meta` = `{outcome: REASSIGNED, recommendation_version: null, previous_truck_id, reassigned_at, message}` (no `recommended_at`, so nothing looks fresh or approvable). `dispatch_request_id` is **kept**. History row `ASSIGNED → VERIFIED` (citizen-visible, neutral wording), internal note, audit `DISPATCH_ASSIGNMENT_WITHDRAWN`, one citizen notification |
+| `ASSIGNED` | `ASSIGNED` to a **different** truck (the officer cancelled and re-approved another one between two checks; her `truck_id` differs from our `assigned_truck_id`) | → **`VERIFIED`**, same conditional update and citizen note; the officer's next recommendation returns the truck the fleet chose and *Approve* confirms it (replay, no second reservation). Nothing is changed when the same truck was re-approved, when the truck has already set off, when a cancellation marker is unconfirmed, or with the built-in sample client |
+| `IN_PROGRESS` | waiting for a truck | **reported, never reverted** (`consistent: false`): the agreed contract has no way back from a started collection (C6) |
+| `VERIFIED` | `ASSIGNED` / `IN_PROGRESS` (their dashboard re-approved) | reported; the officer requests a recommendation, which returns the truck the fleet assigned, and approves to confirm (replay) |
+| any | built-in sample client | never touched (the sample is stateless and always says `PENDING_APPROVAL`) |
+
+The revert is one conditional update (`status = ASSIGNED`, same `dispatch_request_id`, no cancellation marker); if a
+callback or another officer moved the complaint meanwhile it matches nothing and the report says so. The officer then uses
+the normal buttons: `POST …/dispatch` (**Request a new truck**) asks Member 2 again: idempotent on `source_id`, so the same
+request id comes back and **no second collection request is ever made**. A stale tab's *Approve* gets 409 (no truck held,
+no call made); the new recommendation carries its own version and its own 900 s lifetime.
+
+#### The cancel itself (fail-closed)
+Cancellation on reject/duplicate is **fail-closed**: after the pre-check we claim the cancel (`PENDING`), call
 `POST {DISPATCH_API_URL}/api/dispatch/requests/{id}/cancel`, mark `CONFIRMED`, and only then change the
 complaint. If the cancel fails, the complaint keeps its status and the official gets an error. An
 uncertain outcome (timeout, 5xx) keeps `PENDING`, blocks other status changes and callbacks (409
@@ -169,6 +234,8 @@ Repeating a call is harmless. Callback replies once a complaint is being or has 
 | complaint `REJECTED`/`DUPLICATE` and the fleet confirmed the cancel | 200 `{"status":"CANCELLED","ignored":true}`, nothing changes |
 | complaint `REJECTED`/`DUPLICATE`, cancel never confirmed | 409 `COMPLAINT_CANCELLED` (Member 2 should keep retrying only until its cancel is applied) |
 | a cancellation is `PENDING` or unfinished | 409 `CANCELLATION_IN_PROGRESS` (retried by Member 2's sender) |
+| `IN_PROGRESS` report arrives after the complaint is already `RESOLVED` (out of order / crossed a retry) | 200 `{"status":"RESOLVED","ignored":true}`, audit `COLLECTION_STATUS_IGNORED` (`reason: superseded`). A 409 would be retried by Member 2's sender and finally parked as a failure |
+| complaint `SUBMITTED`/`UNDER_REVIEW`/`VERIFIED` (never approved, **or the truck was withdrawn**) | 409 `COMPLAINT_NOT_ASSIGNED`, audit `COLLECTION_STATUS_REFUSED`; never applied. Retried by their sender; accepted once a new truck is approved |
 
 A cancelled complaint never returns to `ASSIGNED`/`IN_PROGRESS`/`RESOLVED` through a callback.
 

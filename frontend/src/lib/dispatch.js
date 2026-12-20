@@ -46,7 +46,23 @@ export const canReject = (status) => ['SUBMITTED', 'UNDER_REVIEW', 'VERIFIED', '
 
 export const REJECT_WARNING =
   'This complaint was sent for collection. Rejecting it first cancels the truck request and frees the truck\'s reserved space. ' +
-  'If the dispatch service cannot confirm that, nothing changes and you can try again.'
+  'If the truck is already on its way, or the dispatch service cannot confirm the cancellation, nothing changes and the fleet team has to be asked.'
+
+/**
+ * Should the page quietly compare an ASSIGNED complaint with the fleet's own record when it opens?
+ * The fleet team can withdraw a truck and nothing is pushed to us, so this is how a reassignment is noticed.
+ */
+export const shouldAutoCheck = (complaint) =>
+  complaint?.status === 'ASSIGNED' && Boolean(complaint?.dispatch?.request_id) && !complaint?.dispatch?.cancellation
+
+/** Show the result of that quiet check only if it found something: the complaint moved, or the two sides disagree. */
+export const autoCheckFoundSomething = (before, after) =>
+  Boolean(after) && (after.status !== before?.status || after.dispatch?.reconciliation?.consistent === false)
+
+/** The manual "Check fleet status" button: a complaint that holds, or held, a truck request and is still open.
+ *  While a cancellation is unfinished the notice above carries its own check button, so this one stays away. */
+export const canCheckFleet = (complaint) =>
+  Boolean(complaint?.dispatch?.request_id) && !complaint.dispatch.cancellation && ['VERIFIED', 'ASSIGNED', 'IN_PROGRESS'].includes(complaint.status)
 
 /** Banner for a cancellation that was started but not finished (null when there is none or the complaint is closed). */
 export function cancellationNotice(complaint) {
@@ -69,7 +85,7 @@ export function cancellationNotice(complaint) {
 
 /**
  * What the "Garbage collection" box shows for a VERIFIED complaint.
- *   state: NONE | RECOMMENDED | EXPIRED | NO_TRUCK | UNAVAILABLE | DISCARDED | CANCELLING
+ *   state: NONE | RECOMMENDED | EXPIRED | NO_TRUCK | UNAVAILABLE | DISCARDED | REASSIGNED | CANCELLING
  */
 export function dispatchPanel(complaint) {
   if (complaint?.status !== 'VERIFIED') return null
@@ -82,8 +98,9 @@ export function dispatchPanel(complaint) {
   else if (truck) state = 'RECOMMENDED'
   else if (outcome === 'NO_TRUCK_AVAILABLE') state = 'NO_TRUCK'
   else if (outcome === 'UNAVAILABLE') state = 'UNAVAILABLE'
+  else if (outcome === 'REASSIGNED') state = 'REASSIGNED'
   else if (outcome === 'INVALIDATED' || outcome === 'EXPIRED') state = 'DISCARDED'
-  const asking = ['NONE', 'NO_TRUCK', 'UNAVAILABLE', 'DISCARDED'].includes(state)
+  const asking = ['NONE', 'NO_TRUCK', 'UNAVAILABLE', 'DISCARDED', 'REASSIGNED'].includes(state)
   return {
     state,
     message: state === 'EXPIRED'
@@ -93,7 +110,7 @@ export function dispatchPanel(complaint) {
     // Approve exists ONLY for a fresh recommendation: an expired or refused one can never be approved by accident.
     canApprove: state === 'RECOMMENDED',
     canRequest: asking,
-    requestLabel: state === 'NONE' ? 'Request truck recommendation' : 'Ask again',
+    requestLabel: state === 'NONE' ? 'Request truck recommendation' : state === 'REASSIGNED' ? 'Request a new truck' : 'Ask again',
     canRefresh: state === 'RECOMMENDED' || state === 'EXPIRED',
     refreshLabel: 'Request a new recommendation',
   }
