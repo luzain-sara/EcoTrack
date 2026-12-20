@@ -119,6 +119,11 @@ Each default below is **implemented but unconfirmed**. If she changes one, the c
 
 ## 6. Remaining dependencies
 
+Design proposals, **not implemented and not decided** (waiting for Luzain and the team): [SMART_BIN_DISPATCH_PROPOSAL.md](SMART_BIN_DISPATCH_PROPOSAL.md)
+(critical bin to fleet request, retries, duplicates, completion sync, draft migration 009) and
+[DUAL_BIN_FIRMWARE_DESIGN.md](DUAL_BIN_FIRMWARE_DESIGN.md) (two bins on one ESP32; the single-bin firmware is unchanged).
+
+
 1. Luzain: confirm and apply 005-008 (section 3); decide the SMART_BIN dispatch trigger.
 2. Vaishnavi: approve or change section 5; supply the hardware and bench-test it.
 3. Deploy the separate bin service; then set `BIN_API_URL` and `BIN_API_KEY` on Member 3's side (both are empty today, so Member 3's mock bins stay in use).
