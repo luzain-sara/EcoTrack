@@ -144,6 +144,7 @@ After the database commit, for `CITIZEN_COMPLAINT` requests only, I call Member 
 |---|---|
 | `GET /fleet/overview` | One poll for the dashboard: `{ generated_at, summary:{trucks, by_status, total_capacity_kg, total_load_kg, total_reserved_kg, utilization_pct, stale_gps_count}, trucks:[Truck], open_requests:[RequestSummary], active_assignments:[AssignmentSummary], open_assistance:[Assistance], callbacks_failing:n }` |
 | `GET /fleet/trucks` · `POST /fleet/trucks` | list · create (`truck_code, registration, max_capacity_kg, waste_types?, home_area?, driver_id?`) → `409 DUPLICATE_TRUCK` |
+| `GET /fleet/drivers` | **(added Phase 4, additive)** admin only. Driver accounts a dispatcher can link to a truck: `[{ id, full_name, truck_id }]` (`truck_id` = the truck they already drive, else `null`). Exposes **no** e-mail, phone or role. Linking itself is `PATCH /fleet/trucks/{id}` `{driver_id}` (`null` unlinks). |
 | `GET /fleet/trucks/{truck_id}` | one truck + active assignments |
 | `PATCH /fleet/trucks/{truck_id}` | `status`, `driver_id`, `waste_types`, `max_capacity_kg` (cannot drop below load+reserved → `409`). Leaving `ACTIVE` with active assignments → `409 TRUCK_HAS_ACTIVE_ASSIGNMENTS` unless `"cancel_assignments": true` |
 | `POST /fleet/trucks/{truck_id}/load-adjustment` | `{ "new_load_kg": 0, "reason": "Unloaded at depot" }` (or `delta_kg`); `409 LOAD_EXCEEDS_CAPACITY` |
@@ -245,3 +246,15 @@ C1 Member 3 sends `estimated_quantity_kg`? · C2 Member 3 accepts `ASSIGNED` in 
 - **Routing:** OSRM `/table` only when `OSRM_BASE_URL` is set; one 2 s budget shared with its single retry; any failure/partial answer -> straight-line for **all** candidates with `routing_fallback_reason`.
 - **Reassignment:** `POST /api/fleet/assignments/{id}/cancel` now also returns `reassignment_suggestion` (a fresh, non-quoted recommendation, or `null`). It reserves nothing; a new approval is required (BR-11). No atomic reassign endpoint exists by design (PRD FR-06).
 - **Callbacks (staff):** `GET /api/dispatch/callbacks` (queued / parked, no secrets) and `POST /api/dispatch/callbacks/retry` (one delivery pass, ignores backoff). Delivery also runs in the background after a driver's en-route / complete **only when `COLLECTION_STATUS_URL` is set**. 2xx = delivered; **409, 401, 408, 429, 5xx, timeouts = not delivered, retried with backoff** up to `CALLBACK_MAX_ATTEMPTS`, then parked; 400/403/404/422 are parked at once and logged as a contract bug. Only the latest state is sent; acknowledgement is compare-and-clear.
+
+## 12. Phase 4 implementation notes (2026-12-20)
+
+The dashboard (`/fleet`, admin only) uses **only** these existing endpoints, all with the logged-in admin's JWT (no integration key ever reaches the browser):
+- **Polled every 5 s, read-only, paused while the tab is hidden:** `GET /fleet/trucks`, `GET /dispatch/requests?limit=100`, `GET /fleet/assignments?limit=100`, `GET /fleet/assistance-requests?limit=50`. One failing list keeps its last data and shows its own error.
+- **Loaded once per truck panel:** `GET /fleet/drivers` (new, see section 4).
+- **Only on an officer's click:** `POST /dispatch/requests/{id}/recommendation` (a server-side *write*: it saves the snapshot, so it is never called by a poll or on selection), `POST .../approve`, `POST .../cancel`, `POST /fleet/assignments/{id}/cancel`, `PATCH /fleet/trucks/{id}`, `POST /fleet/trucks`, `POST /fleet/trucks/{id}/load-adjustment`.
+- **Approve from the dashboard always names the truck** (`{ "truck_id", "recommendation_version" }`): an admin refresh never sets a quote, so a body-less approve would correctly return `409 NO_RECOMMENDATION`. `recommendation_version` is the one the officer is looking at, so a change by anyone else yields `409 STALE_RECOMMENDATION`.
+- Any `409` makes the page drop the on-screen ranking and reload server state. The server message stays visible.
+- The UI **does not** recompute eligibility, ranking, freshness or capacity; it prints `rank, score, eta_minutes, distance_km, available_capacity_kg, available_after_kg, reasons, rejected[].reasons, routing_method` as returned. (Component terms of the score are not exposed by the API; adding them would be an additive change to `ranking.py`.)
+- Complaint-sourced requests: the approve button is **not** hard-disabled (BR-15 allows staff re-approval after a cancelled assignment, which is the reassignment workflow). The UI shows the rule; the server decides and its `403 APPROVAL_VIA_SOURCE_REQUIRED` is explained.
+- **Not available yet (UI is read-only / absent by design):** driver help requests have no action endpoint (`ACTIONED`/`DISMISSED` cannot be set from the dashboard); the simulator/demo-reset panel needs the `DEMO_MODE` endpoints that do not exist.

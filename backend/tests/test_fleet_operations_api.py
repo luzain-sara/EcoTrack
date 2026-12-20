@@ -72,7 +72,7 @@ FLEET_ROUTES = [
     ("patch", "/api/fleet/trucks/TR-001"), ("post", "/api/fleet/trucks/TR-001/load-adjustment"),
     ("get", "/api/fleet/trucks/TR-001/locations"), ("get", "/api/fleet/assignments"),
     ("get", f"/api/fleet/assignments/{A_UUID}"), ("post", f"/api/fleet/assignments/{A_UUID}/cancel"),
-    ("get", "/api/fleet/assistance-requests"), ("get", "/api/fleet/invariants"),
+    ("get", "/api/fleet/assistance-requests"), ("get", "/api/fleet/invariants"), ("get", "/api/fleet/drivers"),
 ]
 
 
@@ -626,3 +626,16 @@ def test_member3_dispatch_request_with_a_null_recommendation_is_safe(client, sdb
     assert sdb.last("fleet_create_request")["p_source_id"] == cid
     approve = client.post(f"/api/complaints/{cid}/dispatch/approve", headers=auth("admin"))
     assert approve.status_code == 409          # their own guard: "has not recommended a truck"
+
+
+# ===================================================================== driver picker (Phase 4)
+def test_driver_list_is_admin_only_and_exposes_only_id_name_and_truck(client, sdb):
+    link_driver(sdb)                                   # driver -> TR-001
+    body = client.get("/api/fleet/drivers", headers=auth("admin")).json()
+    by_name = {d["full_name"]: d for d in body}
+    assert set(by_name) == {"Driver One", "Driver Two"}                 # citizens and admins are not drivers
+    assert by_name["Driver One"]["truck_id"] == "TR-001" and by_name["Driver Two"]["truck_id"] is None
+    assert all(set(d) == {"id", "full_name", "truck_id"} for d in body)  # no e-mail / phone / role leakage
+    for who in ("asha", "driver"):
+        assert client.get("/api/fleet/drivers", headers=auth(who)).status_code == 403
+    assert client.get("/api/fleet/drivers").status_code == 401

@@ -84,3 +84,9 @@ Compatibility approach: our endpoints accept their current payload unchanged; no
 - `POST /api/dispatch/requests` now returns a **real** recommendation: `recommended_truck` has exactly the six fields they read; **201** for a new request, 200 for an existing one. `NO_TRUCK_AVAILABLE` is a normal 200 with `recommended_truck: null`: their `approve` already refuses that case on their side.
 - Their body-less approve reserves **only the truck we quoted to them** (BR-16) and answers `409` (`INSUFFICIENT_CAPACITY`, `TRUCK_NOT_ELIGIBLE`, `STALE_RECOMMENDATION`...) if it changed: **M3-R1 is therefore now required** (their client turns every non-2xx into a 502 and never re-asks), and **M3-R3** (call `/cancel` on reject/duplicate) still releases reservations. Both remain Phase 6 integration items.
 - The callback sender is built and tested against **their real route**: `409` (complaint still VERIFIED) is retried, never treated as delivered. It stays **disabled** (`COLLECTION_STATUS_URL` empty) until both teams coordinate.
+
+**Phase 4 (2026-12-20) — what the dashboard means for the other members:**
+- *Member 3:* nothing changes in your code or contracts. The officer dashboard never approves a complaint-sourced request for the first time (the server returns `403 APPROVAL_VIA_SOURCE_REQUIRED`); it can only re-approve after an assignment was cancelled, and shows your rule in plain words. Your `DISPATCH_API_URL` can stay empty until you are ready (the callback sender is still disabled on our side).
+- *Member 1:* no change. Smart-bin requests appear in the dispatch queue; staff may cancel them from the dashboard (`SMART_BIN` and `DRIVER_ASSISTANCE` only).
+- *New endpoint (admin only):* `GET /api/fleet/drivers` -> `[{id, full_name, truck_id}]` for the driver picker.
+- *Note:* a recommendation refresh from the dashboard never changes the truck quoted to Member 3 (BR-16); it only saves the latest ranking snapshot.

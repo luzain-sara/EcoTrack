@@ -49,6 +49,18 @@ def update_truck(truck_id: str, body: TruckPatch, admin=Depends(require_admin), 
     return _truck_response(db, truck_id)
 
 
+@router.get("/drivers")
+def list_drivers(admin=Depends(require_admin), db=Depends(get_db)):
+    """Driver accounts a dispatcher may link to a truck (id + name only, no contact details), with the truck
+    each one currently drives. Read-only; the link itself is made with PATCH /fleet/trucks/{code}."""
+    drivers = (db.table("profiles").select("id, full_name").eq("role", "driver").order("full_name")
+               .limit(200).execute().data or [])
+    linked = {t["driver_id"]: t["truck_code"] for t in db.table("fleet_trucks").select("truck_code, driver_id")
+              .execute().data or [] if t.get("driver_id")}
+    return [{"id": d["id"], "full_name": d.get("full_name") or "Unnamed driver", "truck_id": linked.get(d["id"])}
+            for d in drivers]
+
+
 @router.post("/trucks/{truck_id}/load-adjustment", response_model=TruckOut)
 def adjust_load(truck_id: str, body: LoadAdjustment, admin=Depends(require_admin), db=Depends(get_db)):
     rpc.call(db, "fleet_adjust_load", truck_code=truck_id, new_load_kg=body.new_load_kg, reason=body.reason,

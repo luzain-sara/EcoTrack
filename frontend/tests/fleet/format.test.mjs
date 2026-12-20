@@ -46,7 +46,7 @@ const literal = (name) => {
 for (const [pyName, jsMap] of [
   ['TruckStatus', C.TRUCK_STATUSES], ['RequestStatus', C.REQUEST_STATUSES],
   ['AssignmentStatus', C.ASSIGNMENT_STATUSES], ['RequestSource', C.REQUEST_SOURCES],
-  ['Freshness', C.GPS_FRESHNESS], ['RoutingMethod', C.ROUTING_METHODS], ['AssistanceKind', C.ASSISTANCE_KINDS],
+  ['Freshness', C.GPS_FRESHNESS], ['Priority', C.PRIORITIES], ['RoutingMethod', C.ROUTING_METHODS], ['AssistanceKind', C.ASSISTANCE_KINDS],
 ]) {
   test(`${pyName} matches the backend constants`, () => {
     assert.deepEqual(Object.keys(jsMap).sort(), literal(pyName))
