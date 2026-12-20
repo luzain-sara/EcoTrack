@@ -99,10 +99,10 @@ def estimate_problem(weight) -> str:
     return f"The reported weight is above the fleet service's limit of {MAX_ESTIMATE_KG:g} kg."
 
 
-def priority_for(crossing_: Crossing) -> str:
-    """MEDIUM at the collection threshold, HIGH once a signal reads at or over 100 %. Only a hint: Member 2 decides everything else."""
-    over = (crossing_.weight_percent or 0) >= 100 or (crossing_.fill_percent or 0) >= 100
-    return "HIGH" if over else "MEDIUM"
+def priority_for(crossing_: Crossing | None = None) -> str:
+    """HIGH, always (D11, approved by Luzain): a request exists only because a bin reached its collection threshold, so there is no lower
+    class to choose. Only a hint: Member 2 decides everything else. The argument is kept so callers need not change."""
+    return "HIGH"
 
 
 def build_payload(bin_row: dict, cycle_key: str, kg: float, priority: str) -> dict:
@@ -138,16 +138,22 @@ def cycle_key(bin_id: str, number: int) -> str:
     return f"{bin_id}-C{number}"
 
 
-def rearmed(bin_row: dict, now: datetime) -> bool:
-    """Fresh valid readings confirm the bin dropped below its re-arm thresholds. Every signal that can be judged must be below; at
-    least one must be judgeable (a silent or broken sensor can never re-arm a bin)."""
+def rearmed(bin_row: dict, now: datetime, trigger_source: str | None = None) -> bool:
+    """Fresh valid readings confirm the bin dropped below its re-arm thresholds.
+
+    * Every signal that CAN be judged (fresh, valid, with a capacity for the weight) must be below its re-arm level.
+    * The signal(s) that triggered the cycle (`trigger_source` WEIGHT, FILL or WEIGHT_AND_FILL) MUST be judgeable: the sensor that said
+      "full" is the one that has to say "empty". A dead, stale or unconfigured triggering sensor can never re-arm a bin, even when the
+      other sensor reads low (a fill sensor looking at an empty-looking surface says nothing about a load cell that went silent).
+    * For a MANUAL cycle (or an unknown trigger) at least one signal must be judgeable."""
     sig = signals(bin_row, now)
-    judged = []
-    if sig.weight_percent is not None:
-        judged.append(sig.weight_percent < bin_row["rearm_weight_percent"])
-    if sig.fill_percent is not None:
-        judged.append(sig.fill_percent < bin_row["rearm_fill_percent"])
-    return bool(judged) and all(judged)
+    weight_ok = None if sig.weight_percent is None else sig.weight_percent < bin_row["rearm_weight_percent"]
+    fill_ok = None if sig.fill_percent is None else sig.fill_percent < bin_row["rearm_fill_percent"]
+    judged = [ok for ok in (weight_ok, fill_ok) if ok is not None]
+    if not judged or not all(judged):
+        return False
+    needed = {"WEIGHT": (weight_ok,), "FILL": (fill_ok,), "WEIGHT_AND_FILL": (weight_ok, fill_ok)}.get(trigger_source or "", ())
+    return all(ok is not None for ok in needed)
 
 
 def still_full(bin_row: dict, now: datetime, collected_at: datetime, grace_seconds: int) -> bool:
@@ -229,12 +235,13 @@ def stage(cycle: dict, enabled: bool) -> str:
     return "RECOMMENDING"
 
 
-def message(cycle: dict, stage_: str, bin_row: dict | None = None) -> str:
+def message(cycle: dict, stage_: str, bin_row: dict | None = None, rearm_held: bool = False) -> str:
     """One plain sentence that tells an official what is happening and, when it needs them, what to do."""
     error = cycle.get("last_error_message")
     if stage_ == "AWAITING_WEIGHT":
         return (error or "The bin reached its collection threshold on the fill level, but no valid weight is available, so no request has been "
-                         "sent. It will be sent as soon as a valid weight arrives. If this bin has no load cell, enter the quantity yourself.")
+                         "sent. It will be sent as soon as a valid weight arrives. The quantity is always the bin's measured net waste weight; "
+                         "if this bin has no working load cell, cancel this request and ask the fleet team to record the collection themselves.")
     if stage_ == "WAITING_TO_SEND":
         return "The request is saved and will be sent to the fleet service in a moment."
     if stage_ == "INTEGRATION_OFF":
@@ -256,7 +263,12 @@ def message(cycle: dict, stage_: str, bin_row: dict | None = None) -> str:
     if stage_ == "COLLECTED":
         if cycle.get("still_full_at"):
             return ("The fleet reports the waste collected, but the bin still reports full. Check whether the truck left waste behind "
-                    "or the sensor needs attention; no new request is created automatically until the bin has been seen below its re-arm level.")
+                    "or the sensor needs attention; no new request is created automatically until an official confirms that no related work "
+                    "remains and the bin has been seen below its re-arm level.")
+        if rearm_held:
+            return ("The fleet reports this collection as done. If the truck left waste behind, the fleet may have opened a driver-assistance "
+                    "request that this system cannot see. The bin will not raise another automatic request until an official confirms that no "
+                    "related work remains.")
         return "The fleet reports this collection as done."
     if stage_ == "CANCELLED":
         return "This request was cancelled. No new request is created automatically until the bin has been seen below its re-arm level."

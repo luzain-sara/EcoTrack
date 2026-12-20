@@ -221,14 +221,16 @@ where that file disagrees with this section, **this section is what was built**.
 ### 11.2 When a cycle opens
 
 `ingest` stores the reading first (a reading is never lost or failed because of dispatch), then evaluates the bin. If no cycle is open, the bin is armed and a fresh signal is at or over its collection threshold,
-one cycle `<BIN_ID>-C<n>` is created with the trigger (`WEIGHT`, `FILL`, `WEIGHT_AND_FILL` or `MANUAL`), the readings that caused it and a priority (`MEDIUM` at the threshold, `HIGH` once a signal reads 100 % or more; a hint only).
+one cycle `<BIN_ID>-C<n>` is created with the trigger (`WEIGHT`, `FILL`, `WEIGHT_AND_FILL` or `MANUAL`), the readings that caused it and the priority `HIGH` (approved by Luzain: a request exists only because a bin reached its threshold; a hint only, Member 2 decides everything else).
 Telemetry **never calls the fleet**: sending is done by the dispatcher (11.5). A late (older than the newest stored) or contended reading is not evaluated.
 
 ### 11.3 Quantity (`estimated_quantity_kg`)
 
 The quantity is the **latest valid net weight, rounded to 2 decimals**, never fabricated: not a capacity, not a default, not a fill-percentage guess. Verified against Member 2's code (`89995ea`): `estimated_quantity_kg` must be `> 0` and `<= 2000`
 (stored `numeric(9,2)`), so the smallest value that can be sent is **0.01 kg** (the fleet docs say "1 to 2000"; see 11.12). A cycle whose bin has no usable weight waits in **`AWAITING_WEIGHT`** and sends nothing; it is sent as soon as
-a valid weight arrives, or when an official enters a quantity (recorded as `OFFICIAL`, never as a measurement). A load cell reading about 0 kg while the fill level says full is reported as a probable sensor fault, not sent.
+a valid weight arrives. **No official can type a quantity**: Luzain approved the *measured net waste weight*, not an estimate, so the manual request, the API (`estimated_quantity_kg` in the body is refused with 422 `QUANTITY_NOT_ACCEPTED`) and the dashboard
+carry the bin's latest fresh valid net weight or nothing (`estimate_source` is always `SENSOR_NET_WEIGHT`; the database check still lists `OFFICIAL`, which no code path writes). A bin with no working load cell therefore cannot be requested from here: cancel the waiting
+request and ask the fleet team to record the collection themselves. A load cell reading about 0 kg while the fill level says full is reported as a probable sensor fault, not sent.
 
 ### 11.4 The request sent to the fleet
 
@@ -245,9 +247,14 @@ States (`smart_bin_collection_cycles.state`): `AWAITING_WEIGHT` > `PENDING_SEND`
 * **Durable**: everything is in the database. A background pass every `BIN_DISPATCH_PASS_SECONDS` (60) sends due cycles and polls active ones; a restart loses nothing. It is a no-op while the integration is off.
 * **Retries**: timeout 10 s; up to 8 attempts; delay 30 s doubling to 15 minutes (`BIN_DISPATCH_*`); then `FAILED` (`FLEET_RETRIES_EXHAUSTED`) and an official presses **Retry**. A non-retryable answer (a 4xx the fleet will not change its mind about)
   goes straight to `FAILED` with the fleet's code only (its free text is never shown). A missing key waits without burning attempts.
-* **Claims**: a sender takes a short compare-and-set lease (`claim_token`, `claim_until`, 60 s) before calling the fleet, so two workers (or a worker and an official pressing Retry) cannot send the same cycle at once.
-* **Lost response**: if a send may have reached the fleet (`send_uncertain`), the next attempt first looks the request up by `(source, source_id)` and adopts it instead of posting again.
-  Known edge case for Luzain (11.12 question 1): if that lookup runs after the fleet already marked the request `COLLECTED`, the key is free again and a repeat POST would create a new request; the lookup-before-retry avoids it in every order the tests cover.
+* **Claims**: a sender takes a compare-and-set lease (`claim_token`, `claim_until`) before calling the fleet, so two workers (or a worker and an official pressing Retry) cannot send the same cycle at once. The claim is conditional on the row **as it was read**
+  (state, lease holder and attempt count), so a worker with a stale batch row cannot send again right after another worker's failed attempt, and every later write is conditional on the lease token. The lease covers the lookup **and** the POST, so it is
+  `BIN_DISPATCH_CLAIM_SECONDS` (default 120) or twice the worst-case HTTP call plus 15 s, whichever is longer (85 s with the 10 s timeout); a send whose pre-send lookup used up the lease does not POST (`FLEET_SLOW`, retried). Each cycle in a pass is stamped
+  with the real time, not the time the pass began. If a lease still expired during a POST (a stalled process) and the cycle was then cancelled locally, the request that POST created is an **orphan in the fleet**: the log names it and a fleet officer cancels it; it is never cancelled automatically from here.
+* **Lost response**: if a send may have reached the fleet (`send_uncertain`), the next attempt first lists the bin's requests and adopts the one whose **`reference` is this cycle's key** (unique per cycle), whatever its status; a `COLLECTED` one is adopted and the cycle
+  closes as collected, never replaced by a new request. A request of another cycle is never adopted (even when it is still open), and the answer to a POST is refused too when its `reference` is another cycle's (the fleet's idempotency can return one):
+  the send stays pending (`FLEET_OTHER_OPEN_REQUEST`) and is retried. If the lookup fails, or a request created after the cycle was frozen carries no reference and cannot be attributed (`FLEET_LOOKUP_UNDECIDABLE`), **nothing is posted**: it is retried and, if it persists, parked as `FAILED` for an official.
+  This is a safe behaviour, not a confirmed contract: it still depends on Luzain's answers to questions 1 and 8 in 11.12.
 * **Concurrency guarantees** (SQL level, tested in PGlite on a single connection): one open cycle per bin (partial unique index), unique `(bin_id, cycle_no)`, unique `cycle_key`, one cycle per fleet request id, the frozen-payload trigger and an
   edge-checked state trigger. A true multi-connection race is **not** proven by PGlite and is on the hosted checklist.
 
@@ -255,9 +262,13 @@ States (`smart_bin_collection_cycles.state`): `AWAITING_WEIGHT` > `PENDING_SEND`
 
 * **Polling** (`GET /api/dispatch/requests/{id}` every 60 s with back-off to 15 minutes on failures): the cycle follows the fleet's status (`PENDING_APPROVAL`, `NO_TRUCK_AVAILABLE`, `ASSIGNED` + truck, `IN_PROGRESS`/`EN_ROUTE`, reassignments counted). A failed poll is shown, never treated as an answer, and never closes a cycle.
 * **Collected** closes the cycle (`COLLECTED`). **Cancelled in the fleet** closes it (`CANCELLED`).
-* **Repeat cycles**: after a close, `rearmed_at` is set the first time fresh valid readings show the bin below its re-arm thresholds; only then may the next automatic cycle open. A silent or broken sensor can never re-arm a bin.
+* **Repeat cycles**: after a close, `rearmed_at` is set the first time fresh valid readings show the bin below its re-arm thresholds; only then may the next automatic cycle open. A silent or broken sensor can never re-arm a bin: every signal that can be judged must be below, **and the sensor(s) that triggered the cycle must themselves be fresh and below**
+  (a load cell that went silent cannot be replaced by the fill sensor, nor the reverse). The two sensors still trigger independently: a dead weight sensor never stops a fill-level trigger, and the stale weight is never used as a quantity.
+* **After `COLLECTED`, an official confirms the re-arm** (`BIN_AUTO_REARM_AFTER_COLLECTED`, **off** by default). A driver's leftover creates a child `DRIVER_ASSISTANCE` request the Member 1 key cannot see, so a bin that reads empty is not proof that all related work is finished. The collected cycle stays on the dashboard
+  ("Awaiting re-arm") until an official ticks that no leftover or assistance work remains and presses **Re-arm bin** (`POST /api/smart-bins/{bin_id}/collection/rearm`); the sensors must also show the bin below its re-arm level at that moment (the confirmation never overrides them).
+  A cancelled request has no leftover, so it still re-arms by itself; a manual request is possible at any time. Switch the setting on only after Luzain confirms that `COLLECTED` is never reported while child work is open, or that the key can see it (11.12 question 2).
 * **"Collected but still reports full"**: if, `BIN_STILL_FULL_GRACE_SECONDS` (600) after a collection, a fresh reading is again at or over the threshold, the closed cycle is flagged (`still_full_at`) and the dashboard asks an official to check the bin.
-  Partial collection by a driver creates a child `DRIVER_ASSISTANCE` request in the fleet that the Member 1 key **cannot see** (11.12 question 2); the conservative mitigation is the re-arm rule plus this flag.
+  Partial collection by a driver creates a child `DRIVER_ASSISTANCE` request in the fleet that the Member 1 key **cannot see** (11.12 question 2); the mitigation is the confirmation above, the re-arm rule and this flag. Nothing here creates, reads or closes assistance requests.
 * The quantity stays frozen while a bin keeps filling; officials see the current weight next to the estimate.
 
 ### 11.7 Cancellation
@@ -272,7 +283,8 @@ reconciled by the next poll. Sensors never cancel anything.
 |---|---|
 | `GET /api/smart-bins/collections` | open cycles (and recently collected ones still flagged), newest attention first, with the integration status |
 | `GET /api/smart-bins/{bin_id}/collection?history=` | the bin's current cycle and its history |
-| `POST /api/smart-bins/{bin_id}/collection` `{estimated_quantity_kg?}` | manual request (quantity 0.01 to 2000, recorded as `OFFICIAL`); attempts the first send at once |
+| `POST /api/smart-bins/{bin_id}/collection` (no body; a quantity is refused with 422) | manual request with the bin's fresh net weight (409 `NO_VALID_WEIGHT` without one); attempts the first send at once |
+| `POST /api/smart-bins/{bin_id}/collection/rearm` `{confirm_no_related_work: true}` | an official confirms no leftover or assistance work remains after a `COLLECTED` request; 409 `BIN_NOT_BELOW_REARM_LEVEL` while the sensors do not show the bin below its re-arm level |
 | `POST /api/smart-bins/{bin_id}/collection/retry` | retry a `FAILED` or waiting cycle now |
 | `POST /api/smart-bins/{bin_id}/collection/cancel` `{reason}` | cancel (11.7) |
 | `POST /api/smart-bins/collections/run` | one sender-and-poller pass now (the same code the scheduler runs) |
@@ -294,7 +306,8 @@ The weight-near-rating alert uses the same gross figure.
 | `FLEET_MEMBER1_KEY` | empty | the Member 1 integration key issued by Member 2 (scope `bins`: create, read and cancel `SMART_BIN` requests only). Backend only |
 | `BIN_DISPATCH_TIMEOUT_SECONDS` / `_MAX_ATTEMPTS` | 10 / 8 | per call timeout, attempts before `FAILED` |
 | `BIN_DISPATCH_BACKOFF_BASE_SECONDS` / `_MAX_SECONDS` | 30 / 900 | retry delay: base times 2 per attempt, capped |
-| `BIN_DISPATCH_CLAIM_SECONDS` | 60 | lease on a cycle being sent |
+| `BIN_DISPATCH_CLAIM_SECONDS` | 120 | lease on a cycle being sent (lookup and POST); raised automatically to twice the worst-case call plus 15 s |
+| `BIN_AUTO_REARM_AFTER_COLLECTED` | `false` | `true` lets a collected bin re-arm by itself; leave off until the fleet confirms what `COLLECTED` means for leftover work |
 | `BIN_DISPATCH_PASS_SECONDS` / `_POLL_SECONDS` / `_POLL_MAX_BACKOFF_SECONDS` | 60 / 60 / 900 | scheduler pass, status poll, poll back-off cap |
 | `BIN_DISPATCH_BATCH` | 25 | cycles handled per pass |
 | `BIN_STILL_FULL_GRACE_SECONDS` | 600 | wait before "collected but still full" can be flagged |
@@ -304,17 +317,21 @@ The weight-near-rating alert uses the same gross figure.
 ### 11.11 Dashboard
 
 `/municipal` > Smart Bins (admin only, all nine sections kept): the bins table gains a **Collection** column and, under the weight, "x % of capacity, collects at y %"; a **Collection requests** panel lists each open request with its quantity,
-stage, fleet request id, truck and assignment state, reassignment count, "waiting for a truck", partial or still-full flag, error code, attempt counter, **Retry**, **Cancel** (with a reason) and a small manual request form. It polls separately from the bins every 15 s, shows a note when the integration is off,
+stage, fleet request id, truck and assignment state, reassignment count, "waiting for a truck", partial or still-full flag, error code, attempt counter, **Retry**, **Cancel** (with a reason) and a manual request form (a bin only, **no quantity field**), and for a collected bin waiting for an official a **Confirm and re-arm** step with a checkbox. It polls separately from the bins every 15 s, shows a note when the integration is off,
 and **never appears for the labelled demo bins**. There is no approve control.
 
 ### 11.12 Open contract questions for Luzain (nothing below blocks local use)
 
-1. **Lost response then `COLLECTED`**: for `SMART_BIN` the key `(source, source_id)` is free once a request is `COLLECTED`. Please confirm lookup-before-retry is acceptable, or add a client reference that makes a repeat POST return the same request.
-2. **Leftover visibility**: when a driver reports `leftover_kg > 0` the fleet creates a child `DRIVER_ASSISTANCE` request that the `bins`-scoped key cannot read, and the status view has no parent, leftover or actual-kg fields. Could the `GET` response gain optional fields (`leftover_request_id`, `actual_kg`) for the key's own requests?
-3. **Quantity lower bound**: her docs say 1 to 2000, her code accepts `> 0` (database `numeric(9,2)`, so 0.01). We send 0.01 or more and never less.
-4. **`reference`** carries our cycle key (`<BIN_ID>-C<n>`, at most 64 characters): please confirm it is free-form.
-5. **Priority**: we send `MEDIUM` at the threshold and `HIGH` at 100 % or more; is that acceptable?
+Status after the verification of `711c653` against her `b0c2ec1`: a fix that is safe whatever she answers is in place for each, and the automation that depends on an answer stays off or fails safe.
+
+1. **Lost response then `COLLECTED`** *(open; safe behaviour in place)*: for `SMART_BIN` the key `(source, source_id)` is free once a request is `COLLECTED`. We list the bin's requests before any repeat POST and adopt only the request whose `reference` is our cycle key; if the list fails or a request cannot be attributed we post nothing (11.5). Please confirm that `reference` is stored and returned unchanged on both the POST answer and the list, or add a client reference that makes a repeat POST return the same request.
+2. **Leftover visibility** *(open; automatic re-arm after `COLLECTED` is OFF)*: when a driver reports `leftover_kg > 0` the fleet creates a child `DRIVER_ASSISTANCE` request that the `bins`-scoped key cannot read, and the status view has no parent, leftover or actual-kg fields. Could the `GET` response gain optional fields (`leftover_request_id`, `actual_kg`) for the key's own requests, or can you confirm `COLLECTED` is only reported once child work is finished? Until then an official confirms every re-arm.
+3. **Quantity lower bound** *(resolved by `b0c2ec1`)*: `estimated_quantity_kg` is `0.01` to `2000` and rounded to 2 decimals on her side; we send the net weight rounded the same way, never less than 0.01.
+4. **`reference`** carries our cycle key (`<BIN_ID>-C<n>`, at most 64 characters): please confirm it is free-form (it is now also how we recognise our own request).
+5. **Priority** *(resolved)*: always `HIGH` at the collection threshold, as approved. Open detail: manual requests also send `HIGH`; tell us if they should differ.
 6. Where the sender should run when the fleet service is a separate deployment (its base URL goes in `BIN_FLEET_URL`).
+7. **Quantity** *(resolved)*: the measured net waste weight only; no estimate typed by a person (the earlier `OFFICIAL` entry was removed).
+8. **Idempotent POST with another cycle's reference** *(open)*: a POST for a bin that still has an open `SMART_BIN` request returns that request (and, while `OPEN`, `PENDING_APPROVAL` or `NO_TRUCK_AVAILABLE`, **updates** its estimate and clears its quote). We refuse to track a request whose reference is not ours, but we cannot undo that update on her side. Please confirm that this is intended, or that a different `reference` should be a conflict.
 
 ### 11.13 What is not verified
 

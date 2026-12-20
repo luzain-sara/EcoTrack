@@ -477,7 +477,7 @@ const collectionPage = (snapshot) => { withBins(); withCollections(snapshot); re
 test('Smart Bins shows the open collection requests: quantity, request id, progress, waiting for a truck', async () => {
   const html = await collectionPage(COLLECTIONS([cycle('IND-102')]))
   assert.ok(html.includes('Collection requests') && html.includes('DR-101') && html.includes('IND-102-C1'))
-  assert.ok(html.includes('36 kg') && html.includes('latest net weight'))
+  assert.ok(html.includes('36 kg') && html.includes('measured net weight') && !html.includes('entered by an official'))
   assert.ok(html.includes('Waiting for a fleet officer to approve a truck') && html.includes('waiting for a truck'))
   assert.ok(html.includes('A fleet officer approves every truck'), 'the page says who approves')
   assert.ok(!/approve(d)? (the )?truck<\/button>/i.test(html) && !/>Approve</.test(html), 'there is no approve button')
@@ -541,9 +541,21 @@ test('an empty list and a failed load are honest', async () => {
   assert.ok(failed.includes('IND-101'), 'the bins are still listed')
 })
 
-test('the manual request form offers the registered bins and an optional quantity', async () => {
+test('the manual request form offers the registered bins and no quantity field', async () => {
   const html = await collectionPage(COLLECTIONS([]))
-  assert.ok(html.includes('Request a collection') && html.includes('<option value="IND-101">IND-101</option>') && html.includes('Quantity (kg, optional)'))
+  assert.ok(html.includes('Request a collection') && html.includes('<option value="IND-101">IND-101</option>'))
+  assert.ok(!/Quantity \(kg/i.test(html) && !html.includes('inputMode="decimal"') && !/placeholder="bin weight"/.test(html), 'no quantity can be typed')
+  assert.ok(html.includes('no quantity can be typed') && html.includes('measured net waste weight'))
+})
+
+test('a collected bin that waits for an official shows the leftover warning and a confirm button, and never an automatic re-arm', async () => {
+  const held = cycle('ULS-201', { state: 'COLLECTED', stage: 'COLLECTED', stage_label: 'Collected', waiting_for_truck: false, can_cancel: false, needs_attention: true,
+    message: 'The fleet reports this collection as done. If the truck left waste behind, the fleet may have opened a driver-assistance request that this system cannot see.',
+    rearm: { held: true, automatic: false, rearmed_at: null, can_confirm: false } })
+  const html = await collectionPage(COLLECTIONS([held]))
+  assert.ok(html.includes('Confirm and re-arm') && html.includes('driver-assistance request') && html.includes('leftover work that is not visible here'))
+  assert.ok(html.includes('<span>Awaiting re-arm</span><strong>1</strong>') && html.includes('<span>Needs attention</span><strong>1</strong>'))
+  assert.ok(!html.includes('Re-arm bin<'), 'the confirmation step is not shown until the official opens it')
 })
 
 test('demonstration bins never show a collection panel or column', async () => {

@@ -118,10 +118,11 @@ def test_payload_is_built_from_the_bin_and_carries_the_bin_and_cycle_identity():
     assert "address" not in rules.build_payload(bin_row(address=None), "X-C1", 1.0, "MEDIUM")
 
 
-def test_priority_is_high_only_when_a_signal_is_at_or_over_full():
-    assert rules.priority_for(rules.crossing(fresh(weight=9.0), NOW)) == "MEDIUM"
-    assert rules.priority_for(rules.crossing(fresh(weight=10.0), NOW)) == "HIGH"
-    assert rules.priority_for(rules.crossing(fresh(fill=100), NOW)) == "HIGH"
+def test_priority_is_high_at_the_collection_threshold_and_above_it():
+    """D11, approved by Luzain: a request exists only because the bin reached its threshold, so it is always HIGH (never MEDIUM below 100 %)."""
+    for kwargs in ({"weight": 9.0}, {"weight": 9.9}, {"weight": 10.0}, {"fill": 90}, {"fill": 99}, {"fill": 100}, {"weight": 9.0, "fill": 90}):
+        assert rules.priority_for(rules.crossing(fresh(**kwargs), NOW)) == "HIGH", kwargs
+    assert rules.priority_for() == "HIGH"
 
 
 # ---------------------------------------------------------------- re-arm

@@ -10,7 +10,7 @@ import pytest
 
 from app.fleet.schemas import DispatchRequestCreate
 from app.smartbins import clock, dispatcher
-from tests.bins_fakes import ADMIN, CITIZEN, DRIVER, api, bdb, bin_row, tick  # noqa: F401  (fixtures)
+from tests.bins_fakes import ADMIN, CITIZEN, DRIVER, api, auto_rearm, bdb, bin_row, tick  # noqa: F401  (fixtures)
 from tests.bins_fleet_fake import FLEET_KEY, cycle, enabled, fleet, push, refusal, rows, run, timeout, unit, unreachable, upstream_failure  # noqa: F401
 
 API = "/api/smart-bins"
@@ -36,7 +36,7 @@ def test_the_frozen_payload_is_posted_once_and_the_fleet_identity_is_stored(unit
 def test_the_payload_is_exactly_what_member_2s_real_schema_accepts(unit, enabled):
     payload = triggered(unit)["payload"]
     parsed = DispatchRequestCreate.model_validate(payload)
-    assert (parsed.source, parsed.source_id, parsed.category, parsed.priority, parsed.estimated_quantity_kg) == ("SMART_BIN", "IND-001", "OVERFLOWING_BIN", "MEDIUM", 9.5)
+    assert (parsed.source, parsed.source_id, parsed.category, parsed.priority, parsed.estimated_quantity_kg) == ("SMART_BIN", "IND-001", "OVERFLOWING_BIN", "HIGH", 9.5)
     assert set(payload) == {"source", "source_id", "reference", "latitude", "longitude", "category", "priority", "estimated_quantity_kg", "area"}
     assert not any(k in payload for k in ("truck_id", "approved", "capacity", "recommendation_version"))
 
@@ -269,7 +269,7 @@ def test_a_lost_response_then_cancelled_in_the_fleet_closes_the_cycle_as_cancell
     assert cycle(unit)["state"] == "CANCELLED" and len(enabled.requests) == 1 and len(enabled.calls_of("POST")) == 1
 
 
-def test_an_older_requests_of_the_same_bin_is_never_mistaken_for_this_cycle(unit, enabled):
+def test_an_older_requests_of_the_same_bin_is_never_mistaken_for_this_cycle(unit, enabled, auto_rearm):
     triggered(unit)
     run(unit, enabled)
     enabled.collect("DR-5001")
@@ -455,18 +455,19 @@ def test_after_a_cancellation_the_bin_must_be_seen_empty_before_another_automati
 
 
 # ================================================================ manual requests by an official
-def test_an_official_can_request_a_collection_for_a_bin_that_waits_for_its_weight(unit, enabled):
-    push(unit, fill=95)
-    response = unit.api.post(f"{API}/IND-001/collection", headers=ADMIN, json={"estimated_quantity_kg": 7.5})
-    assert response.status_code == 201 and response.json()["estimated_quantity_kg"] == 7.5 and response.json()["estimate_source"] == "OFFICIAL"
-    assert response.json()["fleet"]["request_id"] == "DR-5001"                                      # sent straight away
-    assert enabled.calls_of("POST")[0]["estimated_quantity_kg"] == 7.5
+def test_an_official_can_complete_a_waiting_request_once_a_valid_weight_exists(unit, enabled):
+    push(unit, fill=95)                                                                             # a fill-only trigger: waiting for a weight
+    assert cycle(unit)["state"] == "AWAITING_WEIGHT"
+    refused = unit.api.post(f"{API}/IND-001/collection", headers=ADMIN)
+    assert refused.status_code == 409 and refused.json()["code"] == "COLLECTION_ALREADY_OPEN" and enabled.calls == []
+    push(unit, weight=7.5, fill=95)                                                                 # the weight arrives: the waiting cycle is frozen by telemetry itself
+    assert cycle(unit)["state"] == "PENDING_SEND" and cycle(unit)["estimated_kg"] == 7.5 and cycle(unit)["estimate_source"] == "SENSOR_NET_WEIGHT"
 
 
 def test_a_manual_request_without_any_valid_weight_is_refused_not_invented(unit, enabled):
     push(unit, fill=50)
     response = unit.api.post(f"{API}/IND-001/collection", headers=ADMIN)
-    assert response.status_code == 409 and response.json()["code"] == "NO_VALID_WEIGHT" and "Enter the quantity" in response.json()["detail"]
+    assert response.status_code == 409 and response.json()["code"] == "NO_VALID_WEIGHT" and "Enter the quantity" not in response.json()["detail"]
     assert rows(unit) == [] and enabled.calls == []
 
 
@@ -479,14 +480,17 @@ def test_a_manual_request_uses_the_sensor_weight_when_it_is_valid(unit, enabled)
 
 def test_a_manual_request_while_one_is_open_is_refused(unit, enabled):
     sent(unit, enabled)
-    response = unit.api.post(f"{API}/IND-001/collection", headers=ADMIN, json={"estimated_quantity_kg": 3})
+    response = unit.api.post(f"{API}/IND-001/collection", headers=ADMIN)
     assert response.status_code == 409 and response.json()["code"] == "COLLECTION_ALREADY_OPEN" and len(rows(unit)) == 1
 
 
-@pytest.mark.parametrize("kg", [0, -1, 2000.01, 5000])
-def test_a_manual_quantity_must_be_one_the_fleet_accepts(unit, enabled, kg):
-    push(unit, fill=95)
-    assert unit.api.post(f"{API}/IND-001/collection", headers=ADMIN, json={"estimated_quantity_kg": kg}).status_code == 422
+@pytest.mark.parametrize("kg", [0, -1, 0.01, 3, 7.5, 2000, 2000.01, 5000, "7", "x"])
+def test_no_quantity_can_be_entered_by_an_official_only_the_measured_net_weight_is_sent(unit, enabled, kg):
+    """Luzain approved the MEASURED net waste weight as the quantity, not an estimate a person types: any quantity is refused, valid or not."""
+    push(unit, weight=4.4)
+    response = unit.api.post(f"{API}/IND-001/collection", headers=ADMIN, json={"estimated_quantity_kg": kg})
+    assert response.status_code == 422 and response.json()["code"] == "QUANTITY_NOT_ACCEPTED"
+    assert rows(unit) == [] and enabled.calls == []
 
 
 def test_an_official_can_ask_again_after_a_cancellation_even_though_the_bin_was_not_seen_empty(unit, enabled):

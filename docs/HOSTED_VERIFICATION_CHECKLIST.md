@@ -60,8 +60,10 @@ and the key in its own environment only. Use the test bin `ZZ-TEST-001` (`capaci
 | D10 | Fleet answers `NO_TRUCK_AVAILABLE` | an outcome, not an error: the cycle stays open and says "No truck available"; no retry storm | |
 | D11 | A wrong `FLEET_MEMBER1_KEY` | 401/403 from the fleet; the cycle goes to `SEND_FAILED` with the fleet's code only; **Retry** works after the key is fixed | |
 | D12 | Two bin-backend workers (or two `collections/run` calls at once) with one due cycle | exactly **one** fleet request (the lease and the unique indexes); the multi-connection race that PGlite cannot prove | |
-| D13 | Kill the connection after the fleet accepted a request but before the reply is stored | the retry **looks the request up first** and adopts it; still one request. Also check the lost-response-then-`COLLECTED` case with the fleet | |
-| D14 | Quantity limits at the fleet: a cycle of 0.01 kg and of 2000 kg are accepted; the code never sends 0, a negative value or more than 2000 | as stated | |
+| D13 | Kill the connection after the fleet accepted a request but before the reply is stored; then collect it before the retry | the retry **lists the bin's requests first** and adopts the one whose `reference` is the cycle key (also when it is `COLLECTED`): still one request, the cycle closes `COLLECTED`; check the fleet returns `reference` on the list and on the POST answer | |
+| D14 | Quantity limits at the fleet: a cycle of 0.01 kg and of 2000 kg are accepted; the code never sends 0, a negative value or more than 2000; the quantity is always the bin's net weight (no field to type one) | as stated | |
+| D17 | After `COLLECTED` (with a driver leftover): readings below 70 % for the bin | no new cycle, the dashboard shows "Awaiting re-arm"; tick the confirmation and press **Re-arm bin**: the bin re-arms only if its sensors are below 70 % at that moment | |
+| D18 | Two bin-backend processes sharing one database, a pass of many due cycles with a slow fleet | one fleet request per cycle, no cycle sent twice after a failed attempt (backoff respected), leases never shorter than the pass of one cycle | |
 | D15 | Citizen and driver tokens on every `/api/smart-bins/collection*` route; a device key on them | 403/401; the dashboard panel is admin only | |
 | D16 | `/municipal` Smart Bins in a browser: panel, Retry, Cancel with a reason, manual request, integration-off note; Overview and City Map unchanged | as described in SMART_BIN_BACKEND.md 11.11; no demo data presented as live | |
 
@@ -92,5 +94,5 @@ The whole firmware is **uncompiled**. See [HARDWARE_SETUP.md](HARDWARE_SETUP.md)
 | H10 | Real send of both bins to **test** bins with **test** keys | both appear with independent values and alerts |
 | H11 | Send bin B's reading with bin A's key (test setup only) | 403 `BIN_MISMATCH` |
 | H12 | Unplug the ultrasonic of one bin | that bin keeps sending its weight (`fill_level_percent` null); a weight-threshold cycle can still open; the other bin is unaffected |
-| H13 | Unplug the load cell of one bin | that bin keeps sending its fill level; a cycle waits in `AWAITING_WEIGHT` until an official enters a quantity or a weight returns |
+| H13 | Unplug the load cell of one bin | that bin keeps sending its fill level; a cycle waits in `AWAITING_WEIGHT` until a valid weight returns (no quantity can be typed; cancel it if the load cell stays broken) |
 | H14 | Revoke one bin's key | that bin gets 401 and stops; the other keeps reporting |

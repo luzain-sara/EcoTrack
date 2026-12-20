@@ -19,7 +19,9 @@ export const binsApi = {
   analytics: (days = 7) => api.get('/smart-bins/analytics', { params: { days } }).then(data),
   resolve: (id, note) => api.post(`/smart-bins/alerts/${encodeURIComponent(id)}/resolve`, note ? { note } : {}).then(data),
   collections: () => api.get('/smart-bins/collections').then(data),
-  requestCollection: (binId, kg) => api.post(`/smart-bins/${encodeURIComponent(binId)}/collection`, kg == null ? {} : { estimated_quantity_kg: kg }).then(data),
+  // No quantity is ever sent: the request carries the bin's measured net waste weight, which only the server knows.
+  requestCollection: (binId) => api.post(`/smart-bins/${encodeURIComponent(binId)}/collection`, {}).then(data),
+  rearmCollection: (binId) => api.post(`/smart-bins/${encodeURIComponent(binId)}/collection/rearm`, { confirm_no_related_work: true }).then(data),
   retryCollection: (binId) => api.post(`/smart-bins/${encodeURIComponent(binId)}/collection/retry`).then(data),
   cancelCollection: (binId, reason) => api.post(`/smart-bins/${encodeURIComponent(binId)}/collection/cancel`, { reason }).then(data),
 }
@@ -45,7 +47,8 @@ export async function loadCollections(calls = binsApi) {
   try { return { collections: await calls.collections(), errors: {} } }
   catch (error) { return { errors: { collections: errorMessage(error) } } }
 }
-export const requestCollection = (binId, kg, calls = binsApi) => calls.requestCollection(binId, kg)
+export const requestCollection = (binId, calls = binsApi) => calls.requestCollection(binId)
+export const rearmCollection = (binId, calls = binsApi) => calls.rearmCollection(binId)
 export const retryCollection = (binId, calls = binsApi) => calls.retryCollection(binId)
 export const cancelCollection = (binId, reason, calls = binsApi) => calls.cancelCollection(binId, reason)
 
@@ -98,6 +101,7 @@ export function collectionRows(items = []) {
     fleetId: c.fleet?.request_id || null, truck: c.fleet?.truck_id || null, assignment: c.fleet?.assignment_status || null, reassignments: c.fleet?.reassignments || 0,
     attempts: c.send?.attempts ?? 0, maxAttempts: c.send?.max_attempts ?? null, uncertain: c.send?.outcome_uncertain === true, nextAttempt: c.send?.next_attempt_at || null,
     error: c.error?.message || null, errorCode: c.error?.code || null, cancelState: c.cancel?.state || 'NONE', stillFull: c.still_full === true,
+    rearmHeld: c.rearm?.held === true, canConfirmRearm: c.rearm?.can_confirm === true,
     canRetry: c.can_retry === true, canCancel: c.can_cancel === true, weightNow: trim(c.current?.weight_kg), disagree: c.current?.signals_disagree === true,
   }))
 }
@@ -105,7 +109,7 @@ export const collectionByBin = (rows = []) => Object.fromEntries(rows.map((r) =>
 export function collectionStats(rows = []) {
   const count = (test) => rows.filter(test).length
   return { open: count((r) => r.state !== 'COLLECTED'), needsAttention: count((r) => r.needsAttention), waitingForTruck: count((r) => r.waiting),
-    enRoute: count((r) => r.stage === 'EN_ROUTE'), failed: count((r) => r.stage === 'SEND_FAILED') }
+    enRoute: count((r) => r.stage === 'EN_ROUTE'), failed: count((r) => r.stage === 'SEND_FAILED'), awaitingRearm: count((r) => r.rearmHeld) }
 }
 
 export function binStats(rows = []) {

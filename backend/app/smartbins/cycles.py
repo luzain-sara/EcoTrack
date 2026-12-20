@@ -8,7 +8,11 @@ Rules this module guarantees (each has a test):
   * one open cycle per bin: concurrent threshold crossings race on a database unique index, the loser adopts the winner's cycle;
   * a cycle is created only from a FRESH valid reading, and only when the bin is armed (no previous cycle, or the previous one closed
     and the bin was seen below its re-arm thresholds since);
-  * the quantity is the latest valid NET waste weight; a fill-only trigger waits (AWAITING_WEIGHT) instead of inventing a number;
+  * the quantity is the latest valid NET waste weight; a fill-only trigger waits (AWAITING_WEIGHT) instead of inventing a number, and
+    no official can type a different quantity (the fleet approved measured net weight only);
+  * after a COLLECTED request the bin is NOT re-armed automatically (BIN_AUTO_REARM_AFTER_COLLECTED, off): a leftover creates a child
+    request this system cannot see, so an official confirms that no related work remains (`confirm_rearm`);
+  * a bin is re-armed only when the sensor(s) that triggered the cycle can themselves be read and are below their re-arm level;
   * the payload is built once and frozen (the database refuses to change it);
   * nothing here cancels, approves or reserves anything.
 """
@@ -140,7 +144,7 @@ def on_reading(db, bin_uuid: str, now: datetime) -> dict | None:
 def _close_out(db, bin_row: dict, closed: dict, now: datetime) -> dict:
     """Bookkeeping on the newest closed cycle: re-arm it once the bin is seen empty, flag a collection after which the bin reads full."""
     cfg = get_bin_settings()
-    if closed["rearmed_at"] is None and rules.rearmed(bin_row, now):
+    if closed["rearmed_at"] is None and not rearm_held(closed) and rules.rearmed(bin_row, now, closed["trigger_source"]):
         done = update(db, closed["id"], {"rearmed_at": clock.iso(now)}, {"rearmed_at": None})
         return done or get(db, closed["id"]) or closed
     if closed["state"] == "COLLECTED" and closed["still_full_at"] is None and closed["rearmed_at"] is None:
@@ -149,6 +153,31 @@ def _close_out(db, bin_row: dict, closed: dict, now: datetime) -> dict:
             done = update(db, closed["id"], {"still_full_at": clock.iso(now)}, {"still_full_at": None})
             return done or get(db, closed["id"]) or closed
     return closed
+
+
+def rearm_held(cycle: dict) -> bool:
+    """A COLLECTED cycle whose bin is waiting for an official to confirm that no related (leftover) work remains."""
+    return cycle["state"] == "COLLECTED" and cycle.get("rearmed_at") is None and not get_bin_settings().bin_auto_rearm_after_collected
+
+
+def confirm_rearm(db, bin_row: dict, now: datetime) -> dict:
+    """An official confirms that the fleet's collection (and any leftover work it created) is finished, so the bin may raise its next
+    automatic request. The sensors must also show the bin below its re-arm level: the confirmation never overrides what the bin reports."""
+    latest = latest_cycle(db, bin_row["id"])
+    if latest is None or latest["closed_at"] is None:
+        raise BinError(409, "COLLECTION_OPEN" if latest else "NOTHING_TO_REARM",
+                       "This bin has an open collection request; it is re-armed after that request closes." if latest else "This bin has no collection to confirm")
+    if latest["rearmed_at"] is not None:
+        raise BinError(409, "ALREADY_REARMED", "This bin is already re-armed")
+    if latest["state"] != "COLLECTED":
+        raise BinError(409, "NOT_WAITING_FOR_CONFIRMATION", "Only a bin whose collection was completed waits for this confirmation")
+    if not rules.rearmed(bin_row, now, latest["trigger_source"]):
+        raise BinError(409, "BIN_NOT_BELOW_REARM_LEVEL", "The bin's sensors do not yet show it below its re-arm level (or the sensor that reported it full has no "
+                       "fresh reading). Wait for fresh readings and try again.", {"cycle_id": latest["id"]})
+    done = update(db, latest["id"], {"rearmed_at": clock.iso(now), "updated_at": clock.iso(now)}, {"rearmed_at": None})
+    if done is None:
+        raise BinError(409, "ALREADY_REARMED", "This bin is already re-armed")
+    return done
 
 
 def evaluate_closed(db, cycle: dict, now: datetime) -> dict:
@@ -167,13 +196,13 @@ def _try_freeze(db, bin_row: dict, cycle: dict, now: datetime) -> dict | None:
         if cycle.get("last_error_message") != problem:
             return update(db, cycle["id"], {"last_error_message": problem, "updated_at": clock.iso(now)}, {"state": "AWAITING_WEIGHT"})
         return None
-    if rules.rearmed(bin_row, now):
+    if rules.rearmed(bin_row, now, cycle["trigger_source"]):
         text = ("A valid weight arrived, but the bin now reads below its re-arm level, so it looks emptied. No request was sent. "
                 "Cancel this collection if it is no longer needed.")
         if cycle.get("last_error_message") != text:
             return update(db, cycle["id"], {"last_error_message": text, "updated_at": clock.iso(now)}, {"state": "AWAITING_WEIGHT"})
         return None
-    return _freeze(db, bin_row, cycle, kg, "SENSOR_NET_WEIGHT", rules.priority_for(rules.crossing(bin_row, now)) if rules.crossing(bin_row, now) else "MEDIUM", now)
+    return _freeze(db, bin_row, cycle, kg, "SENSOR_NET_WEIGHT", rules.priority_for(), now)
 
 
 def _freeze(db, bin_row: dict, cycle: dict, kg: float, estimate_source: str, priority: str, now: datetime) -> dict | None:
@@ -185,29 +214,23 @@ def _freeze(db, bin_row: dict, cycle: dict, kg: float, estimate_source: str, pri
 
 
 # ---------------------------------------------------------------- official actions
-def manual_request(db, bin_row: dict, now: datetime, official_kg: float | None) -> tuple[dict, str]:
-    """An official asks for a collection now. Returns (cycle, outcome). The quantity is the sensor's fresh net weight, or the quantity
-    the official typed (recorded as OFFICIAL); with neither, nothing is sent."""
+def manual_request(db, bin_row: dict, now: datetime) -> tuple[dict, str]:
+    """An official asks for a collection now. Returns (cycle, outcome). The quantity is ALWAYS the bin's latest fresh, valid NET waste
+    weight (what the fleet approved); an official cannot type one. Without such a weight nothing is created or sent."""
     sig = rules.signals(bin_row, now)
-    sensor_kg = rules.estimate_kg(sig.weight_kg)
-    if official_kg is not None:
-        kg, source = rules.estimate_kg(official_kg), "OFFICIAL"
-        if kg is None:
-            raise BinError(422, "INVALID_QUANTITY", f"The quantity must be between {rules.MIN_ESTIMATE_KG:g} and {rules.MAX_ESTIMATE_KG:g} kg")
-    else:
-        kg, source = sensor_kg, "SENSOR_NET_WEIGHT"
+    kg, source = rules.estimate_kg(sig.weight_kg), "SENSOR_NET_WEIGHT"
     existing = open_cycle(db, bin_row["id"])
     if existing:
         if existing["state"] == "AWAITING_WEIGHT" and kg is not None:
-            done = _freeze(db, bin_row, existing, kg, source, "MEDIUM", now)
+            done = _freeze(db, bin_row, existing, kg, source, rules.priority_for(), now)
             if done:
                 return done, "payload_set"
             existing = get(db, existing["id"]) or existing
         raise BinError(409, "COLLECTION_ALREADY_OPEN", "This bin already has an open collection request", {"cycle_id": existing["id"], "state": existing["state"]})
     if kg is None:
-        raise BinError(409, "NO_VALID_WEIGHT", rules.estimate_problem(sig.weight_kg) + " Enter the quantity (kg) if you know it.")
+        raise BinError(409, "NO_VALID_WEIGHT", rules.estimate_problem(sig.weight_kg))
     hit = rules.crossing(bin_row, now)
-    cycle, created = _create(db, bin_row, now, source="MANUAL", hit=hit, kg=kg, estimate_source=source, priority="MEDIUM", problem=None)
+    cycle, created = _create(db, bin_row, now, source="MANUAL", hit=hit, kg=kg, estimate_source=source, priority=rules.priority_for(), problem=None)
     if not created:
         raise BinError(409, "COLLECTION_ALREADY_OPEN", "This bin already has an open collection request", {"cycle_id": cycle["id"], "state": cycle["state"]})
     return cycle, "created"
@@ -248,13 +271,17 @@ def cancel_locally(db, cycle: dict, admin_id: str, reason: str, now: datetime) -
 
 # ---------------------------------------------------------------- reading
 def open_cycles_by_bin(db) -> dict[str, dict]:
-    """bin uuid -> the cycle the dashboard shows: the open one, else a collected cycle that is still not re-armed (the bin may still be full)."""
+    """bin uuid -> the cycle the dashboard shows: the open one, else the bin's newest collected cycle that is still not re-armed (the bin
+    may still be full, or an official has yet to confirm that no related work remains)."""
     out: dict[str, dict] = {}
     for row in db.table(TABLE).select("*").is_("closed_at", "null").execute().data or []:
         out[row["bin_id"]] = row
+    newest: dict[str, dict] = {}
     for row in db.table(TABLE).select("*").eq("state", "COLLECTED").is_("rearmed_at", "null").order("cycle_no", desc=True).execute().data or []:
-        if row["bin_id"] not in out and row.get("still_full_at"):
-            out[row["bin_id"]] = row
+        newest.setdefault(row["bin_id"], row)
+    for bin_uuid, row in newest.items():
+        if bin_uuid not in out and (row.get("still_full_at") or rearm_held(row)):
+            out[bin_uuid] = row
     return out
 
 
@@ -270,11 +297,13 @@ def view(cycle: dict, bin_row: dict | None, now: datetime) -> dict:
     status = integration_status()
     enabled = status["enabled"] and status["key_configured"]
     stage = rules.stage(cycle, enabled)
-    needs_attention = stage in ("SEND_FAILED", "AWAITING_WEIGHT") or bool(cycle.get("still_full_at")) or cycle.get("cancel_state") in ("REFUSED", "UNCERTAIN")
+    held = rearm_held(cycle)
+    needs_attention = (stage in ("SEND_FAILED", "AWAITING_WEIGHT") or bool(cycle.get("still_full_at")) or held
+                       or cycle.get("cancel_state") in ("REFUSED", "UNCERTAIN"))
     out = {
         "cycle_id": cycle["id"], "cycle_key": cycle["cycle_key"], "cycle_no": cycle["cycle_no"],
         "bin_id": bin_row["bin_id"] if bin_row else None, "state": cycle["state"], "stage": stage, "stage_label": rules.STAGE_LABELS[stage],
-        "message": rules.message(cycle, stage, bin_row), "needs_attention": needs_attention,
+        "message": rules.message(cycle, stage, bin_row, held), "needs_attention": needs_attention,
         "trigger": {"source": cycle["trigger_source"], "at": cycle["triggered_at"], "weight_kg": _num(cycle.get("trigger_weight_kg")),
                     "weight_percent": _num(cycle.get("trigger_weight_percent")), "fill_percent": cycle.get("trigger_fill_percent")},
         "estimated_quantity_kg": _num(cycle.get("estimated_kg")), "estimate_source": cycle.get("estimate_source"),
@@ -289,6 +318,8 @@ def view(cycle: dict, bin_row: dict | None, now: datetime) -> dict:
         "rearmed_at": cycle.get("rearmed_at"), "still_full": bool(cycle.get("still_full_at")), "still_full_at": cycle.get("still_full_at"),
         "waiting_for_truck": stage in ("RECOMMENDING", "NO_TRUCK", "PENDING_APPROVAL"),
         "leftover_status": "NOT_VISIBLE_TO_THIS_KEY" if cycle["state"] == "COLLECTED" else None,
+        "rearm": {"held": held, "automatic": bool(cfg.bin_auto_rearm_after_collected), "rearmed_at": cycle.get("rearmed_at"),
+                  "can_confirm": held and bool(bin_row is not None and rules.rearmed(bin_row, now, cycle["trigger_source"]))},
         "can_retry": cycle["state"] in ("FAILED", "PENDING_SEND"), "can_cancel": cycle["closed_at"] is None,
     }
     if bin_row is not None and cycle["closed_at"] is None:

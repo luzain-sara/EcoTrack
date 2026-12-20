@@ -7,9 +7,14 @@ Design (docs/SMART_BIN_DISPATCH_PROPOSAL.md, approved by Luzain):
   * Sending is claimed with a compare-and-set lease on the cycle row, so any number of workers or processes can run this pass: at most
     one sends a given cycle at a time, and every write of a claimed cycle is conditional on the claim.
   * A POST whose outcome is unknown (timeout, 5xx, a dropped connection) marks the cycle `send_uncertain`. Before the NEXT POST of such a
-    cycle the fleet is asked what it already has for this bin; a request created for this cycle is adopted instead of posting again. This
-    closes the case Member 2's own idempotency cannot: the first POST succeeded, the answer was lost, the collection finished (which frees
-    the (source, source_id) key), and a blind retry would have created a second request.
+    cycle the fleet is asked what it already has for this bin; the request whose `reference` IS this cycle's key is adopted instead of
+    posting again, whatever its status (a COLLECTED one is adopted and closed as collected, never replaced). This closes the case Member 2's
+    own idempotency cannot: the first POST succeeded, the answer was lost, the collection finished (which frees the (source, source_id)
+    key), and a blind retry would have created a second request. A request of ANOTHER cycle is never adopted. When the lookup fails, or
+    some request cannot be attributed to a cycle, nothing is posted: the send is retried later (and parked for an official if that persists).
+  * The lease covers the lookup AND the POST, so it is longer than twice the worst-case HTTP call, and a send that has used too much of it
+    does not start its POST. Every claim is conditional on the row as it was read (state, token and attempt count), so a stale batch row
+    can neither skip a backoff nor send twice.
   * Polling reads GET /api/dispatch/requests/{request_id}. A failed poll never closes a cycle.
   * Cancelling is only ever an official's action and only through the fleet's cancel API (its transactional guard decides).
   * Nothing here approves a truck, reserves capacity or ranks trucks. That stays entirely in Member 2's service.
@@ -18,6 +23,7 @@ import asyncio
 import logging
 import re
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta
 
@@ -55,6 +61,14 @@ def failure_text(error: DispatchError) -> tuple[str, str]:
             return f"FLEET_REFUSED_{code}"[:60], error.message
         # an unknown code: only the code (which has a safe shape) is shown, never the fleet's own free text
         return f"FLEET_REFUSED_{code}"[:60], f"The fleet service refused the request ({code}). Ask the fleet team."
+    if code == "DISPATCH_LOOKUP_UNDECIDABLE":
+        return "FLEET_LOOKUP_UNDECIDABLE", ("The fleet service holds a request for this bin that cannot be matched to a collection cycle, so this "
+                                            "request was not sent again. It will be retried; if it keeps happening ask the fleet team.")
+    if code == "DISPATCH_OTHER_OPEN_REQUEST":
+        return "FLEET_OTHER_OPEN_REQUEST", ("The fleet service already has an open request for this bin that belongs to another collection, so "
+                                            "this one was not adopted. It will be retried after that request closes.")
+    if code == "DISPATCH_SLOW":
+        return "FLEET_SLOW", "The fleet service was too slow to answer the pre-send check, so the request was not sent yet. It will be retried."
     if code == "DISPATCH_TIMEOUT":
         return "FLEET_TIMEOUT", "The fleet service did not answer in time."
     if code == "DISPATCH_UNREACHABLE":
@@ -68,9 +82,11 @@ def _claim(db, cycle: dict, now: datetime) -> tuple[dict, str] | None:
     if cycles.claim_is_live(cycle, now):
         return None
     token = str(uuid.uuid4())
-    claimed = cycles.update(db, cycle["id"], {"claim_token": token, "claim_until": clock.iso(now + timedelta(seconds=cfg.bin_dispatch_claim_seconds)),
+    # Conditional on the row as it was READ: still waiting to send, the same lease holder (or none), and no attempt finished since. The last
+    # condition stops a worker holding a stale batch row from sending again right after another worker's failed attempt, ignoring its backoff.
+    claimed = cycles.update(db, cycle["id"], {"claim_token": token, "claim_until": clock.iso(now + timedelta(seconds=cfg.claim_seconds())),
                                               "last_attempt_at": clock.iso(now)},
-                            {"state": "PENDING_SEND", "claim_token": cycle.get("claim_token")})
+                            {"state": "PENDING_SEND", "claim_token": cycle.get("claim_token"), "attempts": cycle.get("attempts")})
     return (claimed, token) if claimed else None
 
 
@@ -81,19 +97,32 @@ def _release(db, cycle: dict, token: str, changes: dict) -> dict | None:
 
 
 def _matching_request(client, cycle: dict, bin_id: str, history_ids: set[str]) -> dict | None:
-    """A request the fleet already holds for THIS cycle (found after an uncertain send), or None."""
+    """The request the fleet already holds for THIS cycle (looked for after an uncertain send), or None when it holds none.
+
+    A request is this cycle's only when its `reference` is this cycle's key: the key is unique per cycle, so a request of an earlier cycle
+    (still open, or finished) can never be adopted, whatever its status or age. A request that carries no usable reference and could have
+    been created after this cycle was frozen cannot be attributed either way, so the answer is "cannot decide" (a retryable error, no POST)
+    rather than a guess. Requests older than the frozen payload cannot be this cycle's create and are ignored."""
+    key = cycle["cycle_key"]
     frozen = clock.parse(cycle.get("payload_frozen_at"))
+    unattributed = False
     for item in client.list_requests(bin_id):
         rid = item.get("request_id")
         if (item.get("source") not in (None, "SMART_BIN") or item.get("source_id") not in (None, bin_id)
                 or not isinstance(rid, str) or not _REQUEST_ID.match(rid) or rid in history_ids):
             continue
-        status = item.get("status")
-        if status not in _TERMINAL:
-            return item                                                 # an active request for this bin is the one a POST would have returned
+        reference = item.get("reference")
+        if reference == key:
+            return item
+        if isinstance(reference, str) and reference.strip():
+            continue                                                    # another cycle's request
         created = clock.parse(item.get("created_at"))
-        if created is not None and frozen is not None and created >= frozen - _CLOCK_SKEW:
-            return item                                                 # it was created for this cycle and has already finished
+        if created is not None and frozen is not None and created < frozen - _CLOCK_SKEW:
+            continue                                                    # predates this cycle's payload, so it cannot be its create
+        unattributed = True                                             # keep looking: this cycle's own request may still be in the list
+    if unattributed:
+        raise DispatchError(UPSTREAM, "DISPATCH_LOOKUP_UNDECIDABLE", "a request for this bin cannot be attributed to a cycle",
+                            retryable=True, uncertain=True)
     return None
 
 
@@ -126,13 +155,21 @@ def send_one(db, client, cycle: dict, now: datetime) -> str:
                                     "last_error_message": "The fleet integration key (FLEET_MEMBER1_KEY) is not set on this server. The request is saved and will be sent once it is."})
         return "waiting_for_key"
 
+    started = time.monotonic()
     try:
         item = None
         if cycle["send_uncertain"]:                                      # a POST may already have landed: look before posting again
             history_ids = {c["fleet_request_id"] for c in cycles.history(db, cycle["bin_id"], 50) if c.get("fleet_request_id")}
             item = _matching_request(client, cycle, bin_id, history_ids)
         if item is None:
+            if cfg.claim_seconds() - (time.monotonic() - started) < cfg.worst_call_seconds() + 5:
+                # the lookup used up the lease: a POST now could outlive it and land for a cycle another worker (or an official) already moved
+                raise DispatchError(UPSTREAM, "DISPATCH_SLOW", "the pre-send check used up the lease", retryable=True)
             item = client.request_recommendation(payload)
+        reference = item.get("reference")
+        if isinstance(reference, str) and reference.strip() and reference != cycle["cycle_key"]:
+            # The fleet's idempotency answered with an open request of ANOTHER cycle of this bin. Never track it as ours.
+            raise DispatchError(UPSTREAM, "DISPATCH_OTHER_OPEN_REQUEST", "the fleet returned another cycle's request", retryable=True)
         rid = item.get("request_id")
         identity = interpret_fleet_identity(item)
         if not (isinstance(rid, str) and _REQUEST_ID.match(rid)):
@@ -304,7 +341,9 @@ MIN_PASS_SECONDS = 15
 def run_pass(db, now: datetime | None = None, client=None) -> dict:
     """One pass: send what is due, then poll what is due. Safe to call from any number of workers. A no-op while the integration is off."""
     cfg = get_bin_settings()
-    now = now or clock.now()
+    fixed = now                                                          # tests pass a clock; in service every cycle reads the real time
+    current = (lambda: fixed) if fixed is not None else clock.now        # a pass of slow cycles must not stamp leases with its start time
+    now = current()
     client = client or get_fleet_client()
     if client is None:
         return {"enabled": False}
@@ -312,11 +351,12 @@ def run_pass(db, now: datetime | None = None, client=None) -> dict:
     due = (db.table(cycles.TABLE).select("*").eq("state", "PENDING_SEND").lte("next_attempt_at", clock.iso(now))
            .order("next_attempt_at").limit(cfg.bin_dispatch_batch).execute().data or [])
     for cycle in due:
-        _count(summary, _safely(send_one, db, client, cycle, now))
+        _count(summary, _safely(send_one, db, client, cycle, current()))
+    now = current()
     due = (db.table(cycles.TABLE).select("*").eq("state", "ACTIVE").lte("next_poll_at", clock.iso(now))
            .order("next_poll_at").limit(cfg.bin_dispatch_batch).execute().data or [])
     for cycle in due:
-        _count(summary, _safely(poll_one, db, client, cycle, now))
+        _count(summary, _safely(poll_one, db, client, cycle, current()))
     return summary
 
 

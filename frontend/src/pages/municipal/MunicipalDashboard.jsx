@@ -32,7 +32,7 @@ import { usePolledSnapshot } from '../../lib/fleetPoll'
 import { errorMessage } from '../../lib/api'
 import {
   BIN_POLL_MS, PERIODS, alertRows, areaCounts, availabilityPct, binRows, binStats, cancelCollection, collectionByBin, collectionRows, collectionStats,
-  dailySeries, loadCollections, loadSmartBins, monitoredKg, requestCollection, resolveAlert, retryCollection,
+  dailySeries, loadCollections, loadSmartBins, monitoredKg, rearmCollection, requestCollection, resolveAlert, retryCollection,
 } from '../../lib/smartBins'
 import {
   COMPLAINT_LIMIT, COMPLAINTS_URL, FLEET_POLL_MS, complaintRows, complaintStats, historyRows, historyStats,
@@ -135,44 +135,46 @@ function CollectionPanel({ snapshot, refreshAll, binIds }) {
   const [failure, setFailure] = useState('')
   const [cancelling, setCancelling] = useState(null)
   const [reason, setReason] = useState('')
-  const [form, setForm] = useState({ bin: '', kg: '' })
+  const [bin, setBin] = useState('')
+  const [rearming, setRearming] = useState(null)
+  const [confirmed, setConfirmed] = useState(false)
   const data = snapshot.collections
   const rows = collectionRows(data?.items)
   const stats = collectionStats(rows)
   const integration = data?.integration
   const act = async (key, work) => {
     setBusy(key); setFailure('')
-    try { await work(); setCancelling(null); setReason('') } catch (error) { setFailure(errorMessage(error)) } finally { setBusy(null) }
+    try { await work(); setCancelling(null); setReason(''); setRearming(null); setConfirmed(false) } catch (error) { setFailure(errorMessage(error)) } finally { setBusy(null) }
     refreshAll()
   }
   const submitRequest = event => {
     event.preventDefault()
-    const kg = form.kg.trim() === '' ? null : Number(form.kg)
-    if (!form.bin) { setFailure('Choose a bin first.'); return }
-    if (kg != null && !(kg >= 0.01 && kg <= 2000)) { setFailure('The quantity must be between 0.01 and 2000 kg, or left empty to use the bin weight.'); return }
-    act('new', async () => { await requestCollection(form.bin, kg); setForm({ bin: '', kg: '' }) })
+    if (!bin) { setFailure('Choose a bin first.'); return }
+    act('new', async () => { await requestCollection(bin); setBin('') })
   }
   return <PagePanel title="Collection requests" subtitle="Requests the bins send to the fleet service. A fleet officer approves every truck; nothing here approves one">
     {snapshot.errors?.collections && <DataNote type={data ? 'warn' : 'error'} onRetry={snapshot.refresh}>{data ? 'Collection requests could not be refreshed, so the last known data is shown and may be out of date.' : 'Collection requests could not be loaded.'} ({snapshot.errors.collections})</DataNote>}
     {integration && !integration.enabled && <DataNote type="info">The dispatch integration is switched off (no fleet address is configured), so requests wait here and nothing is sent to the fleet service.</DataNote>}
     {integration?.enabled && !integration.key_configured && <DataNote type="warn">The fleet integration key is not configured on the server, so requests wait here and are not sent.</DataNote>}
     {failure && <DataNote type="error">{failure}</DataNote>}
-    <section className="collection-stats" aria-label="Collection request summary"><div><span>Open requests</span><strong>{stats.open}</strong></div><div><span>Waiting for a truck</span><strong>{stats.waitingForTruck}</strong></div><div><span>Truck on its way</span><strong>{stats.enRoute}</strong></div><div><span>Needs attention</span><strong>{stats.needsAttention}</strong></div></section>
+    <section className="collection-stats" aria-label="Collection request summary"><div><span>Open requests</span><strong>{stats.open}</strong></div><div><span>Waiting for a truck</span><strong>{stats.waitingForTruck}</strong></div><div><span>Truck on its way</span><strong>{stats.enRoute}</strong></div><div><span>Needs attention</span><strong>{stats.needsAttention}</strong></div><div><span>Awaiting re-arm</span><strong>{stats.awaitingRearm}</strong></div></section>
     <div className="table-wrap"><table><thead><tr><th>BIN</th><th>QUANTITY</th><th>PROGRESS</th><th>FLEET REQUEST</th><th>TRUCK</th><th>DETAILS</th><th>ACTIONS</th></tr></thead><tbody>
       {rows.map(r => <tr key={r.key}>
         <td><strong className="bin-id">{r.binId}</strong><span className="location-sub">{r.cycleKey}</span></td>
-        <td>{r.kg} kg<span className="location-sub">{r.kgSource === 'OFFICIAL' ? 'entered by an official' : 'latest net weight'}</span></td>
+        <td>{r.kg} kg<span className="location-sub">measured net weight</span></td>
         <td><span className={`stage-chip ${r.tone}`}>{r.stageLabel}</span>{r.waiting && <span className="location-sub">waiting for a truck</span>}</td>
         <td>{r.fleetId || '—'}</td>
         <td>{r.truck || '—'}{r.assignment && <span className="location-sub">{r.assignment.toLowerCase().replaceAll('_', ' ')}</span>}{r.reassignments > 0 && <span className="location-sub">reassigned {r.reassignments}×</span>}</td>
-        <td className="collection-details">{r.message}{r.stillFull && <strong className="still-full">Collected, but the bin still reports full: check the bin.</strong>}{r.disagree && <span className="location-sub">weight and fill disagree</span>}{r.error && r.errorCode && <span className="location-sub">{r.errorCode}</span>}{r.attempts > 0 && r.maxAttempts != null && r.state === 'PENDING_SEND' && <span className="location-sub">attempt {r.attempts} of {r.maxAttempts}</span>}{r.uncertain && <span className="location-sub">the last send may have reached the fleet: it is checked before sending again</span>}</td>
-        <td>{cancelling === r.key
+        <td className="collection-details">{r.message}{r.stillFull && <strong className="still-full">Collected, but the bin still reports full: check the bin.</strong>}{r.rearmHeld && <span className="location-sub">the fleet may have opened leftover work that is not visible here; the bin raises no new automatic request until an official confirms</span>}{r.disagree && <span className="location-sub">weight and fill disagree</span>}{r.error && r.errorCode && <span className="location-sub">{r.errorCode}</span>}{r.attempts > 0 && r.maxAttempts != null && r.state === 'PENDING_SEND' && <span className="location-sub">attempt {r.attempts} of {r.maxAttempts}</span>}{r.uncertain && <span className="location-sub">the last send may have reached the fleet: it is checked before sending again</span>}</td>
+        <td>{rearming === r.key
+          ? <div className="collection-actions"><label className="rearm-confirm"><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />I checked the fleet dashboard: no leftover or driver-assistance work remains for {r.binId}</label><button className="action-button" disabled={busy === r.key || !confirmed || !r.canConfirmRearm} onClick={() => act(r.key, () => rearmCollection(r.binId))}>{busy === r.key ? 'Working…' : 'Re-arm bin'}</button>{!r.canConfirmRearm && <span className="location-sub">the bin must first read below its re-arm level</span>}<button type="button" className="link-button" onClick={() => { setRearming(null); setConfirmed(false) }}>Keep waiting</button></div>
+          : cancelling === r.key
           ? <div className="collection-actions"><input aria-label={`Reason to cancel ${r.binId}`} value={reason} maxLength={200} onChange={e => setReason(e.target.value)} placeholder="Reason" /><button className="action-button" disabled={busy === r.key || !reason.trim()} onClick={() => act(r.key, () => cancelCollection(r.binId, reason.trim()))}>Confirm cancel</button><button type="button" className="link-button" onClick={() => setCancelling(null)}>Keep</button></div>
-          : <div className="collection-actions">{r.canRetry && <button className="action-button" disabled={busy === r.key} onClick={() => act(r.key, () => retryCollection(r.binId))}>{busy === r.key ? 'Working…' : 'Retry now'}</button>}{r.canCancel && <button className="link-button" onClick={() => { setCancelling(r.key); setReason('') }}>Cancel request</button>}{!r.canRetry && !r.canCancel && '—'}</div>}</td>
+          : <div className="collection-actions">{r.canRetry && <button className="action-button" disabled={busy === r.key} onClick={() => act(r.key, () => retryCollection(r.binId))}>{busy === r.key ? 'Working…' : 'Retry now'}</button>}{r.canCancel && <button className="link-button" onClick={() => { setCancelling(r.key); setReason('') }}>Cancel request</button>}{r.rearmHeld && <button className="action-button" onClick={() => { setRearming(r.key); setConfirmed(false) }}>Confirm and re-arm</button>}{!r.canRetry && !r.canCancel && !r.rearmHeld && '—'}</div>}</td>
       </tr>)}
       {rows.length === 0 && <EmptyRow columns={7}>{data ? 'No open collection requests. A request is created when a bin reaches its collection threshold.' : 'No collection data.'}</EmptyRow>}
     </tbody></table></div>
-    <form className="collection-form" onSubmit={submitRequest}><strong>Request a collection</strong><label>Bin<select value={form.bin} onChange={e => setForm({ ...form, bin: e.target.value })}><option value="">Choose a bin</option>{binIds.map(id => <option key={id} value={id}>{id}</option>)}</select></label><label>Quantity (kg, optional)<input inputMode="decimal" value={form.kg} onChange={e => setForm({ ...form, kg: e.target.value })} placeholder="bin weight" /></label><button className="action-button" disabled={busy === 'new'}>{busy === 'new' ? 'Sending…' : 'Request collection'}</button><small>Leave the quantity empty to use the bin's latest net weight. A bin without a load cell needs a quantity.</small></form>
+    <form className="collection-form" onSubmit={submitRequest}><strong>Request a collection</strong><label>Bin<select value={bin} onChange={e => setBin(e.target.value)}><option value="">Choose a bin</option>{binIds.map(id => <option key={id} value={id}>{id}</option>)}</select></label><button className="action-button" disabled={busy === 'new'}>{busy === 'new' ? 'Sending…' : 'Request collection'}</button><small>The request carries the bin's latest measured net waste weight; no quantity can be typed. A bin with no valid weight reading cannot be requested.</small></form>
     <div className="table-footer">Showing {rows.length} open {rows.length === 1 ? 'request' : 'requests'}<span>Live from the smart bin service, refreshed every 15 seconds</span></div>
   </PagePanel>
 }

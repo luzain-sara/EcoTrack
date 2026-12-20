@@ -29,7 +29,7 @@ class BinSettings(BaseSettings):
     bin_dispatch_max_attempts: int = 8               # sends per cycle, then it is parked as FAILED for an official
     bin_dispatch_backoff_base_seconds: int = 30      # retry delay after attempt n: base * 2**(n-1), capped
     bin_dispatch_backoff_max_seconds: int = 900
-    bin_dispatch_claim_seconds: int = 60             # lease on a cycle being sent; always longer than the HTTP timeout
+    bin_dispatch_claim_seconds: int = 120            # lease on a cycle being sent (lookup + POST); raised automatically above 2 x the worst-case call time
     bin_dispatch_pass_seconds: int = 60              # background pass interval (never below 15; 0 switches the scheduler off)
     bin_dispatch_poll_seconds: int = 60              # how often an ACTIVE cycle's fleet request is read
     bin_dispatch_poll_max_backoff_seconds: int = 900
@@ -38,6 +38,19 @@ class BinSettings(BaseSettings):
     bin_still_full_grace_seconds: int = 600          # after a collection, a bin still reading full this long later is flagged
     bin_signal_disagree_points: int = 40             # weight % and fill % further apart than this are shown as a disagreement
     bin_max_estimate_kg: float = 2000.0              # Member 2's limit for estimated_quantity_kg
+    # After the fleet reports a request COLLECTED, may the bin raise its next AUTOMATIC request by itself once the sensors read below the
+    # re-arm level? OFF by default: a leftover collection creates a child DRIVER_ASSISTANCE request that the Member 1 key cannot see, so an
+    # official confirms (POST /api/smart-bins/{bin_id}/collection/rearm) that no related work remains. Switch on only after Member 2 confirms
+    # that COLLECTED is never reported while child work is open, or that the Member 1 key can see it.
+    bin_auto_rearm_after_collected: bool = False
+
+    def worst_call_seconds(self) -> float:
+        """The longest one HTTP call to the fleet can take: connect (capped at 5 s) + write + read + pool, each bounded by the timeout."""
+        return 3 * self.bin_dispatch_timeout_seconds + min(self.bin_dispatch_timeout_seconds, 5.0)
+
+    def claim_seconds(self) -> int:
+        """The lease length actually used: never shorter than a lookup plus a POST at their worst, with a margin."""
+        return int(max(self.bin_dispatch_claim_seconds, 2 * self.worst_call_seconds() + 15))
 
 
 @lru_cache

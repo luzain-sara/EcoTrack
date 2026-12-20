@@ -123,6 +123,14 @@ class Clock:
 
 
 @pytest.fixture
+def auto_rearm(monkeypatch):
+    """Switch ON the optional automatic re-arm after a COLLECTED request (BIN_AUTO_REARM_AFTER_COLLECTED). The default is OFF: see
+    tests/test_smartbins_contract_safety.py."""
+    from app.smartbins.settings import get_bin_settings
+    monkeypatch.setattr(get_bin_settings(), "bin_auto_rearm_after_collected", True)
+
+
+@pytest.fixture
 def tick(monkeypatch):
     controlled = Clock()
     monkeypatch.setattr(clock, "now", controlled.now)
