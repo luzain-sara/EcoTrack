@@ -92,3 +92,11 @@ def dispatch_view(complaint: dict, now: datetime | None = None) -> dict:
         view["reassigned_at"] = meta.get("reassigned_at") if meta.get("outcome") == "REASSIGNED" else None
         view["cancellation"] = cancellation_view(complaint)
     return view
+
+
+def adopted_meta(previous: dict | None, message: str, now: datetime | None = None) -> dict:
+    """The fleet team's own assignment was taken over after the fact (see collection_reconcile): the stored recommendation
+    is no longer relevant, and no version stays that could be sent."""
+    kept = {k: v for k, v in (previous or {}).items() if k not in {"recommended_at", "invalidated_at"}}
+    return {**kept, "outcome": "RECONCILED", "recommendation_version": None, "message": message,
+            "rejected": [], "reconciled_at": (now or utc_now()).isoformat()}

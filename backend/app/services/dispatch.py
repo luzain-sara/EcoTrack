@@ -326,6 +326,15 @@ def interpret_fleet_status(body) -> dict:
     }
 
 
+def interpret_fleet_identity(body) -> dict:
+    """Whose request the status answer is about (Member 2's flat answer carries `request_id`, `source`, `source_id`).
+    Kept apart from interpret_fleet_status so that function's result is unchanged. Never raises; a missing or odd
+    value is None, which a caller must treat as "cannot verify"."""
+    body = body if isinstance(body, dict) else {}
+    pick = lambda key, limit: body[key][:limit] if isinstance(body.get(key), str) and body[key].strip() else None   # noqa: E731
+    return {"request_id": pick("request_id", 30), "source": pick("source", 30), "source_id": pick("source_id", 64)}
+
+
 # ---------------------------------------------------------------- clients
 class MockDispatchClient:
     """Stand-in used while DISPATCH_API_URL is empty. Always succeeds."""
