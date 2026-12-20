@@ -10,7 +10,7 @@ import { after, before, describe, test } from 'node:test'
 const read = (file) => readFileSync(new URL(file, import.meta.url), 'utf8')
 const stub = read('./supabase_stub.sql')
 const M = Object.fromEntries(['001_member3_citizen_portal', '002_member2_fleet_dispatch', '003_member2_fleet_operations', '004_member2_dispatch_engine',
-  '005_member3_dispatch_sync', '006_member2_cancel_guard', '008_member1_smart_bins'].map((n) => [n.slice(0, 3), read(`../migrations/${n}.sql`)]))
+  '005_member3_dispatch_sync', '006_member2_cancel_guard', '007_member2_quote_guard_and_callback_recovery', '008_member1_smart_bins'].map((n) => [n.slice(0, 3), read(`../migrations/${n}.sql`)]))
 const AUTO_GRANTS = `alter default privileges in schema public grant all on tables to anon, authenticated, service_role;`
 
 const fresh = async (setup, order) => {
@@ -142,12 +142,14 @@ for (const [label, setup] of [['with automatic grants', AUTO_GRANTS], ['without 
   })
 }
 
-describe('migration 008 in the chain (it depends only on 001)', () => {
+describe('migration 008 in the chain (it depends only on 001; 007 is now on Luzain\'s remote)', () => {
   const orders = {
-    'planned order 001 002 003 004 006 (007) 005 008': ['001', '002', '003', '004', '006', '005', '008'],
-    'numeric order with 008 last': ['001', '002', '003', '004', '005', '006', '008'],
-    '008 straight after 001': ['001', '008', '002', '003', '004', '006', '005'],
-    '008 before 005 and 006': ['001', '002', '003', '004', '008', '006', '005'],
+    "Luzain's planned order 001-004, 006, 007, 005, then 008": ['001', '002', '003', '004', '006', '007', '005', '008'],
+    'numeric order 001-008': ['001', '002', '003', '004', '005', '006', '007', '008'],
+    '008 straight after 001': ['001', '008', '002', '003', '004', '006', '007', '005'],
+    '008 before 005, 006 and 007': ['001', '002', '003', '004', '008', '006', '007', '005'],
+    '008 between 006 and 007': ['001', '002', '003', '004', '006', '008', '007', '005'],
+    'without 007 (not yet applied)': ['001', '002', '003', '004', '006', '005', '008'],
     '008 alone on 001': ['001', '008'],
   }
   for (const [name, order] of Object.entries(orders)) {
@@ -160,6 +162,9 @@ describe('migration 008 in the chain (it depends only on 001)', () => {
         if (order.includes('005')) {
           const cols = (await db.query(`select count(*)::int n from information_schema.columns where table_name='complaints' and column_name like 'dispatch_cancel%'`)).rows[0].n
           assert.ok(cols >= 3, '005 columns survive')
+        }
+        if (order.includes('007')) {
+          assert.equal((await db.query(`select count(*)::int n from pg_proc where proname='fleet_callback_requeue'`)).rows[0].n, 1, '007 function survives')
         }
         if (order.includes('006')) {
           assert.equal((await db.query(`select count(*)::int n from pg_proc where proname='fleet_cancel_request_guarded'`)).rows[0].n, 1)

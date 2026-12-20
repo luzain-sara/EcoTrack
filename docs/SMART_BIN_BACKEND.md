@@ -48,9 +48,12 @@ with and without Supabase's automatic grants, and a second run changes nothing).
 | `smart_bin_readings` | History. Fill 0-100, weight >= 0, distance 2-400 cm, at least one measurement. Unique `(bin_id, measured_at)` makes a retried reading harmless; index `(bin_id, received_at desc)` serves history |
 | `smart_bin_alerts` | `FILL_WARNING`, `FILL_CRITICAL`, `OFFLINE`, `WEIGHT_NEAR_RATING`; OPEN or RESOLVED (AUTO or MANUAL, who and when). A partial unique index allows **one OPEN alert per bin and type** |
 
-**Numbering (for Luzain to confirm):** 005 = Member 3 dispatch sync, 006 = Member 2 cancel guard, 007 = reserved for Luzain's
-Phase 6B (not on any remote when this was written), **008 = this migration**. If 007 changes number, only the file name needs to
-change; 008 does not reference it. Hosted application is Luzain's call, in her agreed order.
+**Numbering (for Luzain to confirm):** 005 = Member 3 dispatch sync, 006 = Member 2 cancel guard, 007 = Member 2 Phase 6B
+(`007_member2_quote_guard_and_callback_recovery.sql`, on her remote at `89995ea`; it is merged into this branch for the tests), **008 =
+this migration**. 008 does not reference any of them, so the order does not matter: it is tested after 007, between 006 and 007,
+before 005/006/007, straight after 001, and without 007, each with a full re-run of the chain (note Luzain's warning in 007: re-running
+004 after 007 restores the old `fleet_approve_quoted`, so 007 must follow any re-run of 004). Hosted application is Luzain's call, in her
+agreed order 006, 007, 005 (008 anywhere after 001; suggested last).
 
 ## 3. Device authentication
 
