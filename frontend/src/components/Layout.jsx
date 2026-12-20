@@ -10,10 +10,11 @@ function linksFor(profile) {
       ['/incidents', 'Incidents']]
   }
   if (profile.role === 'admin') {
-    const links = [['/admin/complaints', 'Complaint review']]
+    const links = [['/admin/complaints', 'Complaint review'], ['/fleet', 'Fleet']]
     if (profile.is_incident_officer) links.push(['/admin/incidents', 'Serious incidents'])
     return links
   }
+  if (profile.role === 'driver') return [['/', 'Home'], ['/driver', 'Driver portal']]
   return [['/', 'Home']]
 }
 
