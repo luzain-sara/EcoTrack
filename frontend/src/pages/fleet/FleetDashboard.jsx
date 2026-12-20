@@ -6,6 +6,7 @@ import { Section } from '../../components/fleet/FleetBits'
 import RegisterTruck from '../../components/fleet/RegisterTruck'
 import RequestDetail from '../../components/fleet/RequestDetail'
 import RequestQueue from '../../components/fleet/RequestQueue'
+import SimulatorPanel from '../../components/fleet/SimulatorPanel'
 import SummaryCards from '../../components/fleet/SummaryCards'
 import TruckDetail from '../../components/fleet/TruckDetail'
 import TruckList from '../../components/fleet/TruckList'
@@ -98,6 +99,7 @@ export default function FleetDashboard() {
             </Suspense>
           )}
         <MapLegend trucks={trucks} />
+        <SimulatorPanel trucks={trucks} onTicked={refresh} />
       </Section>
 
       <Section id="dispatch-queue" title="Dispatch queue" hint="Choose a request, ask for a recommendation, then approve a truck yourself.">

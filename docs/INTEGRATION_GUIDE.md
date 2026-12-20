@@ -1,8 +1,11 @@
 # Connecting Member 1 and Member 2 to the Member 3 module
 
-Status on 2026-12-19: neither teammate has pushed code. `main` and `feature/truck-dispatch` are
-still the initial commit, so every connection below is a **mock** until you build your side.
-The exact request and response shapes are also in [API.md](API.md).
+Status on 2026-12-20: Member 2 (Luzain) has pushed her dispatch implementation to
+`feature/truck-dispatch` (`8f4dc7d`, documented in `docs/member2/API_CONTRACT.md`). Member 3's adapter was
+updated to match it (M3-R1, M3-R3 below). It has **not** been run against the shared Supabase with both
+services live; until then everything here is verified against a stateful mock of her documented contract and
+against her real routers in-process (`backend/tests/test_integration_member2_real_routes.py`, runs after the
+branches are merged). Member 1 has not pushed. The exact shapes are also in [API.md](API.md).
 
 ## The rules that keep us from breaking each other
 1. **One Supabase project, one schema.** The Member 3 migration
@@ -57,10 +60,23 @@ We never choose the truck.
    refused with "The dispatch service has not recommended a truck for this request", and the official
    can press **Request truck recommendation** again. That sends a *new* request and stores the new
    `request_id`, so treat the earlier one as abandoned.
-2. `POST {DISPATCH_API_URL}/api/dispatch/requests/{request_id}/approve`, same header, empty body.
-   Return any 200 JSON. After it succeeds we set the complaint to `ASSIGNED` and notify the citizen.
-3. Any non-2xx response, timeout (15 s) or invalid JSON shows the official "The truck dispatch
-   service did not respond correctly" (HTTP 502). Nothing changes in the complaint.
+2. `POST {DISPATCH_API_URL}/api/dispatch/requests/{request_id}/approve`, same header, body
+   `{"truck_id": "...", "recommendation_version": n}` (M3-R2/R1: the truck the official saw, and the version only
+   when we hold a trusted one; version 0 / already-assigned replies yield no version). Return any 200 JSON. After it
+   succeeds we set the complaint to `ASSIGNED` and notify the citizen.
+3. `POST {DISPATCH_API_URL}/api/dispatch/requests/{request_id}/cancel` (M3-R3), same header, body
+   `{"reason": "<fixed sentence>"}`; 200 `{request_id, status: "CANCELLED", released_kg}`; repeat = 200 with
+   `released_kg: 0`; collected = 409 `REQUEST_ALREADY_COLLECTED`; unknown id = 404. We send no `cancelled_by`.
+   Optional `GET {DISPATCH_API_URL}/api/dispatch/requests/{request_id}` → `{status, ...}` is used by "Check fleet status".
+4. Errors are no longer one generic message (M3-R1). A JSON refusal with a `code` (`NO_TRUCK_AVAILABLE`,
+   `INSUFFICIENT_CAPACITY`, `TRUCK_NOT_ELIGIBLE`, `STALE_RECOMMENDATION`, `NO_RECOMMENDATION`, `ALREADY_ASSIGNED`,
+   `REQUEST_NOT_APPROVABLE`, `REQUEST_ALREADY_COLLECTED`, `TRY_AGAIN`, …) becomes a 409 with our own plain wording
+   and the whitelisted `extra` numbers; the upstream text is never shown or logged. 408/429/5xx/timeouts/network
+   errors are separate kinds, are not business errors, and writes that may have taken effect are flagged
+   `outcome_uncertain`. We time out after `DISPATCH_TIMEOUT_SECONDS` (15 s) and retry **only** connection
+   failures once (nothing was sent); a read timeout is never auto-retried. Safety against duplicates comes from
+   your idempotent create on `(source, source_id)`, same-truck approve replay and cancel replay, not from an
+   extra header. Keys are never logged or returned.
 
 ### What Member 2 must call
 `POST {our backend}/api/integrations/collection-status`, header `X-Integration-Key: <INTEGRATION_API_KEY>`
@@ -85,8 +101,11 @@ We never choose the truck.
 ### Things Member 2 should know
 - Send **only** the `source_id` we gave you; do not look up complaints in our tables.
 - Serious incidents are never dispatched. You will never receive one.
-- If a complaint is rejected after your recommendation, we do not cancel your request yet. If you
-  need that, define a cancel endpoint and tell us.
+- A complaint rejected or marked duplicate after a recommendation or an approval makes us call your `/cancel`
+  first and change the complaint only after a 2xx (fail-closed). Your callbacks for such a complaint get
+  200 `{"status":"CANCELLED","ignored":true}` (cancel confirmed), 409 `COMPLAINT_CANCELLED` (not confirmed) or
+  409 `CANCELLATION_IN_PROGRESS`; none of them can move it back to an active state. Collections that are
+  `IN_PROGRESS` on our side or `COLLECTED` cannot be cancelled from our page (no agreed business rule).
 - Driver screens and the truck table are yours. Driver accounts are `profiles` rows with
   `role = 'driver'`; you may read `profiles` through your own backend.
 
@@ -166,12 +185,41 @@ the code at `92fd312`.
 callback payload and status values, the `X-Integration-Key` header name, the status flow, role values
 (`citizen`, `admin`, `driver`), and the single shared `profiles` table.
 
+## M3-R1 / M3-R3 change log (2026-12-20)
+**Needs action from Member 2**
+- Your stub tests define `approve(self, request_id)`; our adapter now calls `approve(request_id, truck_id=…,
+  recommendation_version=…)`. Three one-line signature changes make your suite pass against our code:
+  `def approve(self, request_id, truck_id=None, recommendation_version=None)` in
+  `test_fleet_member3_contract.py` (line ~84) and `test_fleet_member3_engine_bridge.py` (lines ~42 and ~83). With
+  only that change the merged suites (yours + ours) pass in a scratch merge of `feature/truck-dispatch`.
+- Migration `supabase/migrations/005_member3_dispatch_sync.sql` (ours, additive, five columns on `complaints`)
+  is numbered after your 002-004. It is **not applied** to the shared project; apply it only when you agree,
+  after 001. Until then rejecting an already-dispatched complaint answers 503 and everything else works.
+
+**Backward-compatible additions:** error body gained `code`/`kind`/`retryable`/`outcome_uncertain`/`extra` (`detail`
+is still a string); new admin endpoints `/dispatch/refresh` and `/dispatch/reconcile`; new callback replies above.
+**Behaviour changes:** `ASSIGNED → REJECTED/DUPLICATE` is now allowed (only via `verify`, with cancel sync);
+`POST …/dispatch` no longer re-requests when a recommendation is already held (use `/dispatch/refresh`);
+recommendations older than `DISPATCH_RECOMMENDATION_MAX_AGE_SECONDS` (our own policy, 900 s) cannot be approved.
+
+**Questions for Member 2 (not agreed until she confirms):**
+1. `/cancel` also cancels EN_ROUTE/ARRIVED assignments in your SQL: intended, and should it return a distinct code?
+2. We treat 404 `REQUEST_NOT_FOUND` on cancel as a failure (except for a leftover `MOCK-` id) and repeat as `released_kg: 0`: correct?
+3. Is a 200 "ignored" reply to a late callback for a cancelled complaint acceptable for your sender, or do you
+   prefer a 409 so it parks the callback?
+4. Is a fixed `reason` with no `cancelled_by` fine?
+5. `recommendation_version: 0` on already-assigned replies means "no version"; correct?
+6. Is 15 s with connect-only retry acceptable on your side?
+7. C6: what is the business rule for cancelling a request whose truck is already en route / collection in progress?
+8. Should `GET /requests/{id}` expose cancel/assignment detail for our reconcile button?
+
 ## Joint checklist before the final demo
 - [ ] `git fetch --all`; compare table names in the Supabase schema with the migration (query in
       [SUPABASE_SETUP.md](SUPABASE_SETUP.md) step 2).
 - [ ] The three keys are set and different; none is committed (`git grep` for a key prefix).
 - [ ] Member 2: smoke test above returns `IN_PROGRESS`, then `COLLECTED` marks the complaint Resolved.
 - [ ] Member 1: a complaint with `bin_id` shows the real bin card without the MOCK DATA badge.
-- [ ] Run `python backend/scripts/e2e_real_supabase.py` after merging: it should still print 162 PASS.
-- [ ] Run `cd supabase/tests && npm test` after any new migration (22 tests).
+- [ ] Run `python backend/scripts/e2e_real_supabase.py` after merging: it should still print 162 PASS (its dispatch steps need migration 005 applied).
+- [ ] Run `cd supabase/tests && npm test` after any new migration (48 tests incl. migration 005).
+- [ ] Apply migration 005 (agreed with Member 2), then a real two-service run: recommend, approve, reject -> `/cancel` -> callback ignored.
 - [ ] Merging into `main` happens only after all three members agree.

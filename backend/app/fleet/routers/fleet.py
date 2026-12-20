@@ -151,7 +151,7 @@ def list_assistance(limit: int = Query(50, ge=1, le=100), admin=Depends(require_
 
 @router.get("/invariants")
 def invariants(admin=Depends(require_admin), db=Depends(get_db)):
-    """Consistency check (reserved_kg == sum of active reservations, ...). Empty list = healthy."""
+    """Consistency check (reserved_kg == sum of active reservations, ...). Healthy = `{"ok": true, "violations": []}`."""
     rows = db.rpc("fleet_check_invariants", {}).execute().data or []
     return {"ok": not rows, "violations": rows}
 

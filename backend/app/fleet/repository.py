@@ -106,6 +106,41 @@ def request_view(row: dict) -> dict:
     }
 
 
+def request_details(db, rows: list[dict]) -> list[dict]:
+    """`request_view` plus the reconciliation fields Member 3 reads (additive, Phase 6A), batched (no N+1):
+      truck_id           truck of the CURRENT assignment (the active one; else the most recent one), null if never assigned
+      assignment_status  that assignment's status (ASSIGNED/ACCEPTED/EN_ROUTE/ARRIVED/COMPLETED/CANCELLED/DECLINED), null if none
+      cancelled_at       when the REQUEST was cancelled (status CANCELLED only), from the audit trail; null otherwise
+    A reassignment shows up as a new truck_id, an officer cancelling an assignment as assignment_status CANCELLED
+    while the request goes back to OPEN / PENDING_APPROVAL."""
+    if not rows:
+        return []
+    ids = sorted({r["id"] for r in rows})
+    by_request: dict[str, list[dict]] = {}
+    for a in (db.table("fleet_assignments").select("*").in_("request_id", ids).order("assigned_at", desc=True)
+              .execute().data or []):
+        by_request.setdefault(a["request_id"], []).append(a)
+    trucks = {t["id"]: t["truck_code"] for t in db.table("fleet_trucks").select("id, truck_code")
+              .in_("id", sorted({a["truck_id"] for lst in by_request.values() for a in lst})).execute().data or []} \
+        if by_request else {}
+    cancelled = sorted({r["id"] for r in rows if r["status"] == "CANCELLED"})
+    cancelled_at: dict[str, Any] = {}
+    if cancelled:
+        for log in (db.table("audit_logs").select("entity_id, created_at").eq("action", "REQUEST_CANCELLED")
+                    .eq("entity_type", "collection_request").in_("entity_id", cancelled)
+                    .order("created_at", desc=True).execute().data or []):
+            cancelled_at.setdefault(log["entity_id"], log["created_at"])      # newest first: the latest cancellation wins
+    out = []
+    for r in rows:
+        mine = by_request.get(r["id"], [])
+        current = next((a for a in mine if a["status"] in ACTIVE_ASSIGNMENT_STATUSES), mine[0] if mine else None)
+        out.append({**request_view(r),
+                    "truck_id": trucks.get(current["truck_id"]) if current else None,
+                    "assignment_status": current["status"] if current else None,
+                    "cancelled_at": cancelled_at.get(r["id"])})
+    return out
+
+
 def assignment_view(row: dict, request: dict | None = None, truck_code: str | None = None) -> dict:
     out = {
         "id": row["id"], "status": row["status"], "reserved_kg": float(row["reserved_kg"]),

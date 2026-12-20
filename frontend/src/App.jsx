@@ -28,7 +28,7 @@ function Home() {
   const { profile } = useAuth()
   if (profile.role === 'admin') return <Navigate to="/admin/complaints" replace />
   if (profile.role === 'driver') {
-    return <Empty>You are signed in as a driver. The driver portal is part of the truck dispatch module.</Empty>
+    return <Empty>You are signed in as a driver. <Link className="link" to="/driver">Open the driver portal</Link></Empty>
   }
   return <Dashboard />
 }

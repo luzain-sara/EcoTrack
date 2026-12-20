@@ -31,8 +31,27 @@ export const ASSISTANCE_KINDS = {
   BREAKDOWN: 'Vehicle breakdown', OTHER: 'Something else',
 }
 
+// Driver-portal wording for codes whose dashboard wording would be wrong for a driver
+export const DRIVER_HINTS = {
+  ASSIGNMENT_NOT_FOUND: 'This job is no longer on your truck (the office may have changed it). Your list has been refreshed.',
+  TRUCK_NOT_FOUND: 'No truck is linked to your account. Ask the office to link you to a truck.',
+  INVALID_TRANSITION: 'That step is not possible any more: the job changed. Your list has been refreshed.',
+  TIMESTAMP_IN_FUTURE: 'Your phone clock looks wrong, so the location was refused. Check the time on your phone.',
+}
+
 // How often pages refresh (polling; no realtime infrastructure)
 export const POLL_MS = { dashboard: 5000, driver: 10000 }
+
+// What a driver may do next from each assignment status. This only decides which buttons to SHOW;
+// the server (fleet_transition_assignment) is the authority and answers 409 INVALID_TRANSITION otherwise.
+// A test compares this table with the SQL.
+export const DRIVER_ACTIONS = {
+  ASSIGNED: ['accept', 'enRoute', 'decline'],
+  ACCEPTED: ['enRoute', 'decline'],
+  EN_ROUTE: ['arrive'],
+  ARRIVED: ['complete'],
+}
+export const DRIVER_STEPS = ['ASSIGNED', 'ACCEPTED', 'EN_ROUTE', 'ARRIVED', 'COMPLETED']
 
 // Statuses that put a request in the dispatcher's queue (a recommendation may be requested for these)
 export const QUEUE_STATUSES = ['OPEN', 'PENDING_APPROVAL', 'NO_TRUCK_AVAILABLE']
@@ -59,4 +78,5 @@ export const ERROR_HINTS = {
   DRIVER_ALREADY_ASSIGNED: 'That driver is already linked to another truck.',
   DUPLICATE_TRUCK: 'A truck with that code or registration already exists.',
   NOT_A_DRIVER: 'That account is not a driver.',
+  TIMESTAMP_IN_FUTURE: 'The device clock looks wrong, so the location was refused. Check the time on the device.',
 }

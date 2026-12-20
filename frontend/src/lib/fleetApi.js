@@ -12,7 +12,7 @@
 //             location:FleetLocation|null }} FleetTruck
 // @typedef {{ detail:string, code?:string, extra?:object }} FleetError
 import { api, errorMessage } from './api'
-import { ERROR_HINTS } from './fleetConstants'
+import { DRIVER_HINTS, ERROR_HINTS } from './fleetConstants'
 
 const data = (response) => response.data
 const enc = encodeURIComponent
@@ -40,6 +40,30 @@ export const fleetApi = {
   approve: (requestId, body) => api.post(`/dispatch/requests/${enc(requestId)}/approve`, body).then(data),
   cancelRequest: (requestId, reason) => api.post(`/dispatch/requests/${enc(requestId)}/cancel`, { reason }).then(data),
   cancelAssignment: (assignmentId, reason) => api.post(`/fleet/assignments/${enc(assignmentId)}/cancel`, { reason }).then(data),
+
+  // ---- driver portal (logged-in driver; the server only ever answers about the driver's own truck) ----
+  driverMe: () => api.get('/driver/me').then(data),
+  driverAccept: (id) => api.post(`/driver/assignments/${enc(id)}/accept`).then(data),
+  driverDecline: (id, reason) => api.post(`/driver/assignments/${enc(id)}/decline`, reason ? { reason } : {}).then(data),
+  driverEnRoute: (id) => api.post(`/driver/assignments/${enc(id)}/en-route`).then(data),
+  driverArrive: (id) => api.post(`/driver/assignments/${enc(id)}/arrive`).then(data),
+  driverComplete: (id, body) => api.post(`/driver/assignments/${enc(id)}/complete`, body).then(data),
+  driverAssistance: (body) => api.post('/driver/assistance', body).then(data),
+  driverUnload: (body) => api.post('/driver/truck/unload', body).then(data),
+  driverLocation: (body) => api.post('/driver/location', body).then(data),
+
+  // ---- GPS simulator (admin; the server answers 404 unless DEMO_MODE=true) ----
+  simulatorStatus: () => api.get('/fleet/simulator/status').then(data),
+  simulatorTick: (body) => api.post('/fleet/simulator/tick', body).then(data),
+}
+
+/** The driver portal's one poll. Same shape as loadSnapshot so the polling hook can be shared. */
+export async function loadDriverSnapshot(calls = fleetApi) {
+  try {
+    return { me: await calls.driverMe(), errors: {} }
+  } catch (error) {
+    return { errors: { me: fleetErrorMessage(error, DRIVER_HINTS) } }
+  }
 }
 
 /**
@@ -58,7 +82,7 @@ export async function loadSnapshot(calls = fleetApi) {
 }
 
 /** Readable text for an error from the fleet API, preferring a known code's hint. */
-export function fleetErrorMessage(error) {
+export function fleetErrorMessage(error, hints = {}) {
   const code = error?.response?.data?.code
-  return (code && ERROR_HINTS[code]) || errorMessage(error)
+  return (code && (hints[code] || ERROR_HINTS[code])) || errorMessage(error)
 }

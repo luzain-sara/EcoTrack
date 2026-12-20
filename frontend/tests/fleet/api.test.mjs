@@ -96,3 +96,61 @@ test('known error codes get a plain-language hint; others show the server messag
   assert.equal(m.fleetErrorMessage(failure(409, 'TRUCK_HAS_ACTIVE_ASSIGNMENTS', 'This truck has active assignments; cancel them')), 'This truck has active assignments; cancel them')
   assert.match(m.fleetErrorMessage({ code: 'ERR_NETWORK', message: 'x' }), /Cannot reach the server/)
 })
+
+// ---------------------------------------------------------------- driver portal + simulator
+test('driver actions hit the driver routes with the right verb, path and body', async () => {
+  await m.fleetApi.driverMe()
+  await m.fleetApi.driverAccept('a1'); await m.fleetApi.driverEnRoute('a1'); await m.fleetApi.driverArrive('a1')
+  await m.fleetApi.driverDecline('a2', 'tyre burst'); await m.fleetApi.driverDecline('a3')
+  await m.fleetApi.driverComplete('a1', { actual_kg: 120, leftover_kg: 5 })
+  await m.fleetApi.driverAssistance({ assignment_id: 'a1', kind: 'EXTRA_WASTE', estimated_extra_kg: 60 })
+  await m.fleetApi.driverUnload({ new_load_kg: 0, reason: 'Unloaded at depot' })
+  await m.fleetApi.driverLocation({ latitude: 12.97, longitude: 77.6, recorded_at: '2026-12-20T10:00:00.000Z', source: 'DRIVER_PHONE' })
+  assert.deepEqual(calls.map((c) => [c.method, c.url, c.data]), [
+    ['get', '/driver/me', undefined],
+    ['post', '/driver/assignments/a1/accept', undefined], ['post', '/driver/assignments/a1/en-route', undefined], ['post', '/driver/assignments/a1/arrive', undefined],
+    ['post', '/driver/assignments/a2/decline', { reason: 'tyre burst' }], ['post', '/driver/assignments/a3/decline', {}],
+    ['post', '/driver/assignments/a1/complete', { actual_kg: 120, leftover_kg: 5 }],
+    ['post', '/driver/assistance', { assignment_id: 'a1', kind: 'EXTRA_WASTE', estimated_extra_kg: 60 }],
+    ['post', '/driver/truck/unload', { new_load_kg: 0, reason: 'Unloaded at depot' }],
+    ['post', '/driver/location', { latitude: 12.97, longitude: 77.6, recorded_at: '2026-12-20T10:00:00.000Z', source: 'DRIVER_PHONE' }],
+  ])
+  assert.ok(calls.every((c) => c.auth === 'Bearer test-token'))
+})
+
+test('driver ids are URL-encoded', async () => {
+  await m.fleetApi.driverAccept('../../fleet/trucks')
+  assert.equal(calls[0].url, '/driver/assignments/..%2F..%2Ffleet%2Ftrucks/accept')
+})
+
+test('the driver poll is one read-only call and keeps working when it fails', async () => {
+  respond = () => ({ status: 200, data: { driver: { id: 'u' }, truck: null, tasks: [], history: [], open_assistance: [] } })
+  const ok = await m.loadDriverSnapshot()
+  assert.deepEqual(Object.keys(ok).sort(), ['errors', 'me'])
+  assert.deepEqual(calls.map((c) => `${c.method} ${c.url}`), ['get /driver/me'])
+  respond = () => ({ status: 403, data: { detail: 'Only drivers can do this', code: 'FORBIDDEN' } })
+  const bad = await m.loadDriverSnapshot()
+  assert.equal(bad.me, undefined)
+  assert.equal(bad.errors.me, 'Only drivers can do this')
+})
+
+test('"does not fit" and "task gone" errors are explained, and the server numbers stay available', () => {
+  assert.match(m.fleetErrorMessage(failure(409, 'LOAD_EXCEEDS_CAPACITY', 'x')), /Enter what fits/)
+  // driver wording is opt-in, so the dashboard never shows driver instructions
+  assert.match(m.fleetErrorMessage(failure(404, 'ASSIGNMENT_NOT_FOUND', 'x'), m.DRIVER_HINTS), /no longer on your truck/)
+  assert.match(m.fleetErrorMessage(failure(404, 'TRUCK_NOT_FOUND', 'x'), m.DRIVER_HINTS), /linked to your account/)
+  assert.doesNotMatch(m.fleetErrorMessage(failure(404, 'TRUCK_NOT_FOUND', 'Truck not found')), /your account|your truck/)
+  assert.doesNotMatch(m.fleetErrorMessage(failure(404, 'ASSIGNMENT_NOT_FOUND', 'Assignment not found')), /your truck/)
+  assert.match(m.fleetErrorMessage(failure(409, 'INVALID_TRANSITION', 'x')), /not allowed from the current status/)
+  assert.match(m.fleetErrorMessage(failure(422, 'TIMESTAMP_IN_FUTURE', 'x'), m.DRIVER_HINTS), /clock/)
+})
+
+test('simulator calls: status is a GET, a tick names its trucks and never carries a key', async () => {
+  await m.fleetApi.simulatorStatus()
+  await m.fleetApi.simulatorTick({ truck_ids: ['DM-001'], step_m: 250, heartbeat_only: false })
+  assert.deepEqual(calls.map((c) => [c.method, c.url, c.data]), [
+    ['get', '/fleet/simulator/status', undefined],
+    ['post', '/fleet/simulator/tick', { truck_ids: ['DM-001'], step_m: 250, heartbeat_only: false }],
+  ])
+  assert.ok(calls.every((c) => c.auth === 'Bearer test-token'))
+})

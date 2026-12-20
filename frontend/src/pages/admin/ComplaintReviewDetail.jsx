@@ -1,11 +1,12 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import MapView from '../../components/MapView'
 import Timeline from '../../components/Timeline'
 import { Alert, Fact, Loaded, MockBadge, PageTitle, StatusBadge } from '../../components/ui'
 import { useLoad } from '../../hooks/useLoad'
-import { api, errorMessage } from '../../lib/api'
+import { api } from '../../lib/api'
 import { CATEGORIES, formatDate, label } from '../../lib/constants'
+import { REJECT_WARNING, canReject, cancellationNotice, dispatchPanel, dispatchProblem, singleFlight } from '../../lib/dispatch'
 
 /** Buttons shown depend on the status. The backend enforces the same rules. */
 function Actions({ complaint, busy, run }) {
@@ -13,10 +14,13 @@ function Actions({ complaint, busy, run }) {
   const [duplicateOf, setDuplicateOf] = useState('')
   const [internal, setInternal] = useState('')
   const [resolution, setResolution] = useState('')
-  const { id, status, dispatch } = complaint
+  const { id, status } = complaint
   const url = `/complaints/${id}`
   const open = status === 'SUBMITTED' || status === 'UNDER_REVIEW'
-  const reviewable = open || status === 'VERIFIED'
+  const reviewable = canReject(status)
+  const sentForCollection = Boolean(complaint.dispatch?.request_id)
+  const panel = dispatchPanel(complaint)
+  const notice = cancellationNotice(complaint)
 
   const verify = (decision) => run(
     () => api.post(`${url}/verify`, {
@@ -47,6 +51,7 @@ function Actions({ complaint, busy, run }) {
         <details className="rounded-lg border p-3">
           <summary className="cursor-pointer text-sm font-semibold">Reject or mark as duplicate</summary>
           <div className="mt-3 space-y-2">
+            {sentForCollection && <Alert type="warning">{REJECT_WARNING}</Alert>}
             <textarea className="input" aria-label="Reason shown to the citizen" placeholder="Reason shown to the citizen (required to reject)"
               maxLength={1000} value={note} onChange={(e) => setNote(e.target.value)} />
             <button type="button" className="btn-danger" disabled={busy || !note.trim()} onClick={() => verify('REJECTED')}>Reject</button>
@@ -60,21 +65,48 @@ function Actions({ complaint, busy, run }) {
         </details>
       )}
 
-      {status === 'VERIFIED' && (
+      {notice && (
+        <div className="space-y-2">
+          <Alert type={notice.tone}><strong>{notice.title}.</strong> {notice.text}</Alert>
+          {notice.canCheck && (
+            <button type="button" className="btn-secondary" disabled={busy}
+              onClick={() => run(() => api.post(`${url}/dispatch/reconcile`))}>Check fleet status</button>
+          )}
+        </div>
+      )}
+
+      {panel && (
         <div className="space-y-2 rounded-lg bg-sky-50 p-3">
           <p className="text-sm font-semibold">Garbage collection</p>
           {complaint.category === 'HAZARDOUS_WASTE' && (
             <Alert type="warning">Hazardous waste: confirm that a suitable crew is sent.</Alert>
           )}
-          {!dispatch?.truck ? (
-            <button type="button" className="btn-primary" disabled={busy} onClick={() => run(() => api.post(`${url}/dispatch`))}>
-              Request truck recommendation
-            </button>
-          ) : (
-            <button type="button" className="btn-primary" disabled={busy} onClick={() => run(() => api.post(`${url}/dispatch/approve`))}>
-              Approve dispatch
-            </button>
+          {panel.message && <Alert type={panel.state === 'RECOMMENDED' ? 'info' : 'warning'}>{panel.message}</Alert>}
+          {panel.reasons.length > 0 && (
+            <ul className="list-disc space-y-0.5 pl-5 text-sm text-slate-700">
+              {panel.reasons.map((truck) => (
+                <li key={truck.truck_id}>
+                  <strong>{truck.truck_id}</strong>: {truck.reasons.map((r) => r.message || label(r.code)).join('; ') || 'not eligible'}
+                </li>
+              ))}
+            </ul>
           )}
+          <div className="flex flex-wrap gap-2">
+            {panel.canApprove && (
+              <button type="button" className="btn-primary" disabled={busy} onClick={() => run(() => api.post(`${url}/dispatch/approve`))}>
+                Approve dispatch
+              </button>
+            )}
+            {panel.canRequest && (
+              <button type="button" className="btn-primary" disabled={busy} onClick={() => run(() => api.post(`${url}/dispatch`))}>
+                {panel.requestLabel}
+              </button>
+            )}
+            {panel.canRefresh && (
+              <button type="button" className={panel.canApprove ? 'btn-secondary' : 'btn-primary'} disabled={busy}
+                onClick={() => run(() => api.post(`${url}/dispatch/refresh`))}>{panel.refreshLabel}</button>
+            )}
+          </div>
         </div>
       )}
 
@@ -115,20 +147,26 @@ export default function ComplaintReviewDetail() {
   const { id } = useParams()
   const state = useLoad(`/complaints/${id}`)
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
+  const [problem, setProblem] = useState(null)
+  const once = useRef(singleFlight()) // a double click, or a click during a slow request, must not send twice
 
-  async function run(request, done) {
-    setBusy(true)
-    setError('')
-    try {
-      const { data } = await request()
-      state.setData(data)
-      done?.()
-      window.dispatchEvent(new Event('notifications-changed'))
-    } catch (failure) {
-      setError(errorMessage(failure))
-    }
-    setBusy(false)
+  function run(request, done) {
+    return once.current(async () => {
+      setBusy(true)
+      setProblem(null)
+      try {
+        const { data } = await request()
+        state.setData(data)
+        done?.()
+        window.dispatchEvent(new Event('notifications-changed'))
+      } catch (failure) {
+        const found = dispatchProblem(failure)
+        setProblem(found)
+        // The server may have discarded a recommendation or marked a cancellation: show its real state
+        if (found.fromDispatch || found.uncertain) state.reload()
+      }
+      setBusy(false)
+    })
   }
 
   return (
@@ -140,7 +178,10 @@ export default function ComplaintReviewDetail() {
             <PageTitle title={c.tracking_id} subtitle={CATEGORIES[c.category]}>
               <StatusBadge status={c.status} />
             </PageTitle>
-            <Alert>{error}</Alert>
+            <Alert>{problem?.message}</Alert>
+            {c.dispatch?.reconciliation && (
+              <Alert type={c.dispatch.reconciliation.consistent ? 'success' : 'warning'}>{c.dispatch.reconciliation.message}</Alert>
+            )}
             <div className="grid items-start gap-3 lg:grid-cols-2">
               <div className="space-y-3">
                 <div className="card space-y-3">
@@ -189,6 +230,10 @@ export default function ComplaintReviewDetail() {
                       <Fact name="ETA">{c.dispatch.truck.eta_minutes ?? '—'} min</Fact>
                       <Fact name="Request">{c.dispatch.request_id}</Fact>
                     </dl>
+                    {c.dispatch.cancellation?.status === 'CONFIRMED' && ['REJECTED', 'DUPLICATE'].includes(c.status) && (
+                      <p className="text-sm text-slate-600">The dispatch service confirmed this truck request was cancelled
+                        {c.dispatch.cancellation.cancelled_at ? ` on ${formatDate(c.dispatch.cancellation.cancelled_at)}` : ''}.</p>
+                    )}
                   </div>
                 )}
                 {!['RESOLVED', 'REJECTED', 'DUPLICATE'].includes(c.status) && (

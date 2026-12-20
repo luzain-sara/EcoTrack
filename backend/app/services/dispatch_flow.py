@@ -1,0 +1,247 @@
+"""The dispatch workflow of one complaint: recommend -> approve, and cancel when it is withdrawn.
+
+Rules this module enforces (each has a test in tests/test_dispatch_flow.py):
+
+RECOMMEND / APPROVE (M3-R1)
+  * One collection request per complaint, ever. Member 2's create is idempotent on
+    (source, source_id=complaint id), so asking again can never make a second request. We also refuse
+    to overwrite a stored request id with a different real one (that would mean a duplicate exists).
+  * A recommendation is held with its version and time. Approve sends the truck the officer saw and
+    that version; a recommendation that is expired, stale or refused is DISCARDED so it cannot be
+    approved by accident. The request id is kept, so asking again reuses the same request.
+  * Approve is safe to repeat: Member 2 replays the same truck, and a second click on a complaint that
+    is already ASSIGNED is a no-op here.
+
+CANCEL (M3-R3). A complaint with a dispatch request cannot be rejected / marked duplicate until
+Member 2 has confirmed the cancel:  claim (PENDING) -> call cancel -> CONFIRMED -> change status.
+  * Fail closed: any failure leaves the complaint exactly as it was and tells the officer.
+  * PENDING is the durable "we asked and do not know yet" marker. While it (or an unfinished CONFIRMED)
+    is set, no other status change is allowed, and collection callbacks are answered 409 (Member 2
+    retries them) - so a callback cannot revive a complaint that is being cancelled.
+  * Retrying is the same action again; Member 2's cancel is idempotent. `reconcile` reads their
+    status to resolve a PENDING marker without guessing.
+"""
+import logging
+
+from fastapi import HTTPException
+
+from app.services import complaints as service
+from app.services import dispatch_state, events
+from app.services.dispatch import CONTRACT, BUSINESS, DispatchError, interpret_recommendation
+
+log = logging.getLogger("dispatch.flow")
+
+CANCEL_REASONS = {
+    # fixed wording on purpose: the officer's free text is shown to the citizen and is not shared with Member 2
+    "REJECTED": "Complaint rejected by the municipal officer",
+    "DUPLICATE": "Complaint marked as a duplicate of another complaint",
+}
+
+
+# ------------------------------------------------------------------ small best-effort helpers
+def _audit(db, actor_id, action, complaint, details):
+    """The audit row of a step that already happened must not undo it."""
+    try:
+        events.audit(db, actor_id, action, "complaint", complaint["id"], details)
+    except Exception:
+        log.exception("could not write audit entry %s", action)
+
+
+def _note(db, complaint, actor_id, text):
+    try:
+        events.add_complaint_history(db, complaint["id"], internal=True, changed_by=actor_id, event_type="NOTE", note=text)
+    except Exception:
+        log.exception("could not write history note")
+
+
+def _problem(code: str, message: str, kind: str = BUSINESS, **kw) -> DispatchError:
+    return DispatchError(kind, code, message, **kw)
+
+
+# ------------------------------------------------------------------ recommend
+def obtain_recommendation(db, dispatcher, complaint: dict, actor_id: str, *, refresh: bool) -> None:
+    """Ask Member 2 for a recommendation (idempotent) and store the answer. Raises DispatchError."""
+    if complaint.get("dispatch_cancel_status"):
+        raise HTTPException(409, "A cancellation with the dispatch service is unfinished for this complaint. Finish or check it first.")
+    result = dispatcher.request_recommendation({
+        "source": "CITIZEN_COMPLAINT",
+        "source_id": complaint["id"],
+        "reference": complaint["tracking_id"],
+        "latitude": complaint["latitude"],
+        "longitude": complaint["longitude"],
+        "category": complaint["category"],
+        "priority": complaint["priority"],
+    })
+    interpreted = interpret_recommendation(result)
+    request_id, stored = interpreted["request_id"], complaint.get("dispatch_request_id")
+    if stored and stored != request_id and not stored.startswith("MOCK-"):
+        # Member 2 promises a stable id per complaint. A different one means a SECOND request exists.
+        _audit(db, actor_id, "DISPATCH_REQUEST_ID_CHANGED", complaint, {"stored": stored, "returned": request_id})
+        raise _problem("DISPATCH_REQUEST_ID_CHANGED", "The dispatch service answered with a different request number than before for this "
+                       "complaint, so a second collection request may exist. Nothing was changed. Contact the fleet team.", CONTRACT)
+
+    truck = interpreted["truck"]
+    if truck:
+        truck = {**truck, "is_mock": dispatcher.is_mock}
+    values = {"dispatch_request_id": request_id,
+              "assigned_truck_id": str(truck["truck_id"]) if truck else None,
+              "assigned_truck_info": truck}
+    guarded = service.has_dispatch_sync_columns(complaint)
+    if guarded:
+        values["dispatch_meta"] = dispatch_state.new_meta(interpreted)
+    query = db.table("complaints").update(values).eq("id", complaint["id"]).eq("status", "VERIFIED")
+    if guarded:
+        query = query.is_("dispatch_cancel_status", "null")
+    if not query.execute().data:
+        raise HTTPException(409, "This complaint changed while the dispatch service was being asked. Reload and try again.")
+
+    outcome = interpreted["outcome"]
+    note = (f"Dispatch requested ({request_id})" if outcome == "RECOMMENDED"
+            else f"Dispatch requested ({request_id}): {interpreted['message']}")
+    if refresh:
+        note = note.replace("Dispatch requested", "Fresh dispatch recommendation requested", 1)
+    events.add_complaint_history(db, complaint["id"], internal=True, changed_by=actor_id, event_type="NOTE", note=note)
+    events.audit(db, actor_id, "DISPATCH_REQUESTED", "complaint", complaint["id"],
+                 {"request_id": request_id, "mock": dispatcher.is_mock, "outcome": outcome, "refresh": refresh,
+                  "version": interpreted["version"]})
+
+
+# ------------------------------------------------------------------ approve
+def _discard_recommendation(db, complaint: dict, actor_id: str, outcome: str, message: str) -> None:
+    """Forget the truck we hold so it cannot be approved. Keeps the request id (asking again reuses it)."""
+    values = {"assigned_truck_id": None, "assigned_truck_info": None}
+    guarded = service.has_dispatch_sync_columns(complaint)
+    if guarded:
+        values["dispatch_meta"] = dispatch_state.invalidated_meta(complaint.get("dispatch_meta"), outcome, message)
+    db.table("complaints").update(values).eq("id", complaint["id"]).eq("status", "VERIFIED").execute()
+    _note(db, complaint, actor_id, f"Truck recommendation discarded: {message}")
+
+
+def approve(db, dispatcher, complaint: dict, actor_id: str) -> None:
+    """Approve the stored recommendation. Raises DispatchError / HTTPException; changes nothing on failure."""
+    if not complaint.get("dispatch_request_id"):
+        raise HTTPException(409, "Request a truck recommendation first")
+    if complaint["status"] == "ASSIGNED":
+        return                                              # repeated click / retry: already done
+    service.ensure_can_move(complaint, "ASSIGNED")
+    if complaint.get("dispatch_cancel_status"):
+        raise HTTPException(409, "A cancellation with the dispatch service is unfinished for this complaint, so it cannot be approved.")
+    if not complaint.get("assigned_truck_info"):
+        raise HTTPException(409, "The dispatch service has not recommended a truck for this request")
+
+    meta = complaint.get("dispatch_meta")
+    if dispatch_state.is_expired(meta):
+        age = int((dispatch_state.utc_now() - dispatch_state.parse_time(meta["recommended_at"])).total_seconds() // 60)
+        message = f"This truck recommendation is {age} minutes old and has expired. Request a new recommendation before approving."
+        _discard_recommendation(db, complaint, actor_id, "EXPIRED", message)
+        raise _problem("RECOMMENDATION_EXPIRED", message)
+
+    request_id = complaint["dispatch_request_id"]
+    try:
+        dispatcher.approve(request_id, truck_id=complaint.get("assigned_truck_id"),
+                           recommendation_version=(meta or {}).get("recommendation_version"))
+    except DispatchError as error:
+        _audit(db, actor_id, "DISPATCH_APPROVE_FAILED", complaint,
+               {"request_id": request_id, "code": error.code, "kind": error.kind,
+                "upstream_status": error.upstream_status, "outcome_uncertain": error.uncertain})
+        if error.invalidates_recommendation:
+            _discard_recommendation(db, complaint, actor_id, "INVALIDATED", error.message)
+        raise
+
+    try:
+        service.change_status(db, complaint, "ASSIGNED", actor_id=actor_id, extra={"assigned_at": service.now_iso()})
+    except HTTPException:
+        if service.get_or_404(db, complaint["id"])["status"] == "ASSIGNED":
+            return                                          # a concurrent click finished it: same result
+        raise
+    events.audit(db, actor_id, "DISPATCH_APPROVED", "complaint", complaint["id"], {"request_id": request_id})
+
+
+# ------------------------------------------------------------------ cancel
+def cancel_upstream(db, dispatcher, complaint: dict, actor_id: str, decision: str) -> None:
+    """Have Member 2 cancel this complaint's request. Returns only when it is confirmed (or there is
+    nothing to cancel). Raises DispatchError otherwise, leaving the complaint's status untouched."""
+    request_id = complaint.get("dispatch_request_id")
+    if not request_id:
+        return
+    if not service.has_dispatch_sync_columns(complaint):
+        raise HTTPException(503, "Rejecting a complaint that was sent for collection needs database migration "
+                                 "005_member3_dispatch_sync.sql, which has not been applied yet. Nothing was changed.")
+    if complaint.get("dispatch_cancel_status") == "CONFIRMED":
+        return                                              # confirmed earlier; only the status change is left
+
+    attempt = (complaint.get("dispatch_cancel_attempts") or 0) + 1
+    claimed = (db.table("complaints").update({"dispatch_cancel_status": "PENDING", "dispatch_cancel_attempts": attempt,
+                             "dispatch_cancel_error": None})
+               .eq("id", complaint["id"]).eq("status", complaint["status"]).execute().data)
+    if not claimed:
+        raise HTTPException(409, "This complaint was just changed by someone else. Reload and try again.")
+
+    try:
+        result = dispatcher.cancel(request_id, CANCEL_REASONS[decision])
+    except DispatchError as error:
+        if error.code == "REQUEST_NOT_FOUND" and request_id.startswith("MOCK-"):
+            result = {"released_kg": 0, "mock_leftover": True}      # a sample request from before Member 2 was connected
+        else:
+            # Uncertain (it may have been applied) keeps the PENDING marker. A definite refusal releases it.
+            db.table("complaints").update(
+                {"dispatch_cancel_status": "PENDING", "dispatch_cancel_error": error.code} if error.uncertain
+                else {"dispatch_cancel_status": None, "dispatch_cancel_error": None}
+            ).eq("id", complaint["id"]).execute()
+            _audit(db, actor_id, "DISPATCH_CANCEL_ATTEMPT", complaint,
+                   {"request_id": request_id, "attempt": attempt, "decision": decision,
+                    "outcome": "UNCERTAIN" if error.uncertain else "FAILED", "code": error.code,
+                    "kind": error.kind, "upstream_status": error.upstream_status})
+            _note(db, complaint, actor_id, (
+                f"Cancelling dispatch request {request_id} was not confirmed ({error.code}); the complaint is unchanged."
+                + (" The fleet service may have cancelled it: use Check fleet status." if error.uncertain else "")))
+            raise
+
+    released = result.get("released_kg") if isinstance(result.get("released_kg"), (int, float)) else None
+    confirmed = (db.table("complaints").update({"dispatch_cancel_status": "CONFIRMED", "dispatch_cancel_error": None,
+                               "dispatch_cancelled_at": service.now_iso()})
+                 .eq("id", complaint["id"]).eq("status", complaint["status"]).execute().data)
+    if not confirmed:
+        raise HTTPException(409, "This complaint was just changed by someone else. Reload and try again.")
+    _audit(db, actor_id, "DISPATCH_CANCEL_ATTEMPT", complaint,
+           {"request_id": request_id, "attempt": attempt, "decision": decision, "outcome": "CONFIRMED",
+            "released_kg": released})
+    _note(db, complaint, actor_id, f"Dispatch request {request_id} cancelled with the fleet service"
+          + (f" (released {released:g} kg)" if released else ""))
+
+
+# ------------------------------------------------------------------ reconcile
+def reconcile(db, dispatcher, complaint: dict, actor_id: str) -> dict:
+    """Compare with Member 2's own record and settle a PENDING cancellation. Returns a small report."""
+    request_id = complaint.get("dispatch_request_id")
+    if not request_id:
+        raise HTTPException(409, "This complaint was never sent to the dispatch service")
+    if not service.has_dispatch_sync_columns(complaint):
+        raise HTTPException(503, "Checking the fleet status needs database migration 005_member3_dispatch_sync.sql.")
+    upstream = dispatcher.get_status(request_id).get("status")
+    upstream = upstream if isinstance(upstream, str) else None
+    marker, status = complaint.get("dispatch_cancel_status"), complaint["status"]
+    report = {"upstream_status": upstream, "consistent": True, "message": "The fleet service and this complaint agree."}
+
+    if upstream == "CANCELLED":
+        if marker == "PENDING":
+            db.table("complaints").update({"dispatch_cancel_status": "CONFIRMED", "dispatch_cancel_error": None,
+                          "dispatch_cancelled_at": service.now_iso()}).eq("id", complaint["id"]).eq("status", status).execute()
+            report["message"] = "The fleet service confirms the request is cancelled. Press Reject (or Mark duplicate) again to finish."
+        elif marker is None and status in {"VERIFIED", "ASSIGNED", "IN_PROGRESS"}:
+            report |= {"consistent": False, "message": f"The fleet service shows this request as cancelled but the complaint is still {status.replace('_', ' ').title()}. "
+                       "Ask the fleet team why, then reject or resolve the complaint."}
+    else:
+        if marker == "PENDING":
+            db.table("complaints").update({"dispatch_cancel_status": None, "dispatch_cancel_error": None}).eq("id", complaint["id"]).eq("status", status).execute()
+            report["message"] = (f"The fleet service shows the request as {upstream or 'unknown'}, so the cancellation did not take effect. "
+                                 "You can try to reject or mark duplicate again.")
+        elif upstream == "COLLECTED" and status in {"VERIFIED", "ASSIGNED", "IN_PROGRESS"}:
+            report |= {"consistent": False, "message": "The fleet service says the waste was collected, but the complaint is not resolved. "
+                       "Ask the fleet team to resend the collection report."}
+        elif upstream in {"ASSIGNED", "IN_PROGRESS"} and status == "VERIFIED":
+            report |= {"consistent": False, "message": f"The fleet service shows this request as {upstream.replace('_', ' ').lower()}, but you have not approved it here. "
+                       "Press Approve dispatch to confirm; repeating it is safe."}
+    _audit(db, actor_id, "DISPATCH_RECONCILED", complaint,
+           {"request_id": request_id, "upstream_status": upstream, "cancel_marker": marker, "consistent": report["consistent"]})
+    return report

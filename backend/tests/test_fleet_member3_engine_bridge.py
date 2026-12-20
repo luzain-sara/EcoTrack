@@ -39,10 +39,15 @@ def flow(client, sdb, monkeypatch):
             created.append(row)
             return response.json()
 
-        def approve(self, request_id):          # body-less, exactly like their HttpDispatchClient
+        def approve(self, request_id, truck_id=None, recommendation_version=None):     # same body rules as their HttpDispatchClient
+            body = {}
+            if truck_id:
+                body["truck_id"] = truck_id
+            if recommendation_version is not None:
+                body["recommendation_version"] = recommendation_version
             sdb.script("fleet_approve_quoted", {"ok": True, "idempotent_replay": False, "request": {"status": "ASSIGNED"},
                                                     "truck": {"truck_id": "TR-002"}, "assignment": {"id": str(uuid.uuid4()), "reserved_kg": 180}})
-            response = client.post(f"/api/dispatch/requests/{request_id}/approve", headers=key(M3_KEY))
+            response = client.post(f"/api/dispatch/requests/{request_id}/approve", json=body or None, headers=key(M3_KEY))
             assert response.status_code == 200, response.text
             return response.json()
 
@@ -63,11 +68,12 @@ def test_their_real_request_dispatch_stores_our_six_field_recommendation(client,
     assert sdb.rows("complaints")[0]["dispatch_request_id"] == "DR-5001"
 
 
-def test_their_real_body_less_approve_reserves_exactly_the_quoted_truck_and_assigns_the_complaint(client, sdb, flow):
+def test_their_real_approve_names_the_quoted_truck_and_version_and_assigns_the_complaint(client, sdb, flow):
     client.post(f"/api/complaints/{flow['cid']}/dispatch", headers=auth("admin"))
     approved = client.post(f"/api/complaints/{flow['cid']}/dispatch/approve", headers=auth("admin"))
     assert approved.status_code == 200, approved.text
-    assert sdb.last("fleet_approve_quoted")["p_truck_code"] is None          # body-less: the DB reserves the quoted truck
+    assert sdb.last("fleet_approve_quoted")["p_truck_code"] == "TR-002"       # M3-R2: the truck the official was shown (= the quoted one)
+    assert sdb.last("fleet_approve_quoted")["p_expected_version"] == flow["rows"][0]["recommendation_version"]   # M3-R1: guards a stale quote
     assert sdb.last("fleet_approve_quoted")["p_actor_kind"] == "INTEGRATION"
     assert client.get(f"/api/complaints/{flow['cid']}", headers=auth("asha")).json()["status"] == "ASSIGNED"
 
@@ -80,7 +86,7 @@ def test_a_failed_approval_is_a_visible_409_on_their_side_and_leaves_the_complai
     class Failing:
         is_mock = False
 
-        def approve(self, request_id):
+        def approve(self, request_id, truck_id=None, recommendation_version=None):
             sdb.script("fleet_approve_quoted", {"ok": False, "code": "INSUFFICIENT_CAPACITY", "message": "no room", "extra": {}})
             response = client.post(f"/api/dispatch/requests/{request_id}/approve", headers=key(M3_KEY))
             assert response.status_code == 409 and response.json()["code"] == "INSUFFICIENT_CAPACITY"
@@ -157,5 +163,5 @@ def test_an_additional_collection_child_never_disturbs_the_parent_assignment(cli
     # nothing in this flow touched the parent
     assert [a for a in sdb.rows("fleet_assignments") if a["id"] == "parent-a"][0] == {"id": "parent-a", "request_id": parent["id"], "truck_id": "t-TR-003",
                                                 "status": "ACCEPTED", "reserved_kg": 180}
-    assert all(p["p_request"] != parent["id"] for n, p in sdb.calls if n in ("fleet_approve_quoted", "fleet_cancel_request", "fleet_cancel_assignment"))
-    assert not [n for n, _ in sdb.calls if n in ("fleet_cancel_assignment", "fleet_cancel_request")]
+    assert all(p["p_request"] != parent["id"] for n, p in sdb.calls if n in ("fleet_approve_quoted", "fleet_cancel_request", "fleet_cancel_request_guarded", "fleet_cancel_assignment"))
+    assert not [n for n, _ in sdb.calls if n in ("fleet_cancel_assignment", "fleet_cancel_request", "fleet_cancel_request_guarded")]

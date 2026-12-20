@@ -33,6 +33,10 @@ class FleetSettings(BaseSettings):
     collection_status_url: str = ""
     callback_timeout_seconds: float = 5.0
     callback_max_attempts: int = 8         # then the callback is parked (visible to staff), never retried silently
+    # Automatic retry pass for queued callbacks (Phase 6A). Seconds between passes; never more often than every
+    # 60 s (values 1..59 are raised to 60); 0 turns the scheduler off. It does nothing while COLLECTION_STATUS_URL is
+    # empty, and each pass still honours the per-callback backoff and callback_max_attempts above.
+    callback_retry_interval_seconds: int = 60
     demo_mode: bool = False                # enables simulator / reset endpoints in later phases
 
 

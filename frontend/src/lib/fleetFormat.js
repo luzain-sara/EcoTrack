@@ -1,4 +1,4 @@
-import { ACTIVE_ASSIGNMENT_STATUSES, QUEUE_STATUSES, STAFF_CANCELLABLE_SOURCES } from './fleetConstants.js'
+import { ACTIVE_ASSIGNMENT_STATUSES, DRIVER_ACTIONS, DRIVER_STEPS, QUEUE_STATUSES, STAFF_CANCELLABLE_SOURCES } from './fleetConstants.js'
 
 // Pure helpers for fleet screens (no React, no network) - unit tested with node --test.
 // Capacity rule (BR-01): available = max - load - reserved.
@@ -157,4 +157,63 @@ export function mapModel({ trucks = [], requests = [], assignments = [], selecte
   const preview = previewTruck && byTruck.get(previewTruck)
   if (target && preview) lines.push({ id: 'preview', kind: 'preview', positions: [preview.position, [target.latitude, target.longitude]] })
   return { trucks: truckMarkers, requests: requestMarkers, lines, empty: truckMarkers.length === 0 && requestMarkers.length === 0 }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Driver portal helpers (Phase 5). Presentation and input checks only: legal transitions, ownership and
+// capacity are decided by the server.
+
+/** Buttons to show for a task, in order. Unknown status -> none. */
+export const driverActionsFor = (task) => DRIVER_ACTIONS[task?.status] ?? []
+
+/** 0-based position of the task in the lifecycle, for the progress indicator (-1 if terminal/unknown). */
+export const stepIndex = (status) => DRIVER_STEPS.indexOf(status)
+
+/** The job already being worked on comes first (arrived, then en route...); otherwise the server's order (oldest first) is kept. */
+export const tasksInWorkOrder = (tasks) => [...tasks].sort((a, b) => stepIndex(b.status) - stepIndex(a.status))
+
+/**
+ * Quick input check for the completion form. Returns { ok, errors, actual, leftover }.
+ * Not a capacity check: whether the weight fits is the server's decision (409 LOAD_EXCEEDS_CAPACITY).
+ */
+export function checkCompletion({ actual, leftover }) {
+  const errors = {}
+  const a = actual === '' || actual === null || actual === undefined ? NaN : Number(actual)
+  const l = leftover === '' || leftover === null || leftover === undefined ? 0 : Number(leftover)
+  if (!Number.isFinite(a) || a <= 0) errors.actual = 'Enter the weight you collected, more than 0 kg.'
+  else if (a > 100000) errors.actual = 'That weight is too large.'
+  if (!Number.isFinite(l) || l < 0) errors.leftover = 'Leftover cannot be negative.'
+  else if (l > 5000) errors.leftover = 'Leftover can be at most 5,000 kg.'
+  return { ok: Object.keys(errors).length === 0, errors, actual: a, leftover: l }
+}
+
+/** After LOAD_EXCEEDS_CAPACITY: what to enter instead (the server told us max_actual_kg). */
+export function splitForCapacity(entered, maxActual) {
+  const total = round2(Number(entered.actual) + Number(entered.leftover || 0))
+  const fits = Math.max(0, round2(maxActual))
+  return { actual: fits, leftover: Math.max(0, round2(total - fits)) }
+}
+
+/** Assistance kinds that need an estimated kilogram figure (mirrors the DB constraint; the server enforces it). */
+export const assistanceNeedsKg = (kind) => kind === 'EXTRA_WASTE' || kind === 'TRUCK_FULL'
+
+/** Plain-language summary of a finished completion response. */
+export function completionMessage(result) {
+  const parts = [`Collection recorded: ${formatKg(result.actual_kg)} added to your truck.`]
+  if (result.truck) parts.push(`${formatKg(result.truck.available_capacity_kg)} free now.`)
+  if (result.leftover_request_id) parts.push(`The office was asked to arrange the leftover (${result.leftover_request_id}).`)
+  if (result.idempotent_replay) parts.push('(This had already been recorded; nothing was added twice.)')
+  return parts.join(' ')
+}
+
+const SIM_OUTCOMES = {
+  MOVED: 'moved toward its job', HEARTBEAT: 'reported its position', AT_SITE: 'at the job site', PLACED_AT_DEPOT: 'placed at its depot',
+  REACHED_TARGET: 'reached the job site', SKIPPED_NOT_ACTIVE: 'skipped (truck is not active)', NOT_FOUND: 'not found',
+}
+
+/** What the server said for each truck of the last tick, in words. */
+export function describeSimResult(r) {
+  const base = SIM_OUTCOMES[r.outcome] ?? r.outcome.toLowerCase().replaceAll('_', ' ')
+  const extra = r.remaining_m != null && r.outcome === 'MOVED' ? `, ${formatKm(r.remaining_m / 1000)} to go` : ''
+  return `${base}${extra}${r.accepted === false ? ' (position refused by the server)' : ''}`
 }

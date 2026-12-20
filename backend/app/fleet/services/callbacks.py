@@ -11,8 +11,13 @@ Rules:
     404/422/400/403 can never succeed: parked at once (fleet_callback_giveup) and logged as a bug.
   * An empty COLLECTION_STATUS_URL disables sending entirely (nothing is lost; it stays queued).
   * Never sends from a GET. The API key is never logged.
+  * Phase 6A: a background pass (`start_retry_scheduler`) retries what is due, at most once every 60 s per process.
+    It uses the same `deliver_pending`, so backoff, the attempt limit, the disabled configuration and parking are
+    unchanged; parked callbacks stay visible at GET /api/dispatch/callbacks and are never retried silently.
 """
+import asyncio
 import logging
+import threading
 from datetime import datetime, timedelta
 from typing import Callable
 
@@ -117,3 +122,64 @@ def deliver_in_background() -> None:
         deliver_pending(get_db(), sender, get_fleet_settings())
     except Exception:
         log.exception("background callback delivery failed")
+
+
+# --------------------------------------------------------------------------- automatic retry (Phase 6A)
+RETRY_MIN_INTERVAL_SECONDS = 60
+_pass_lock = threading.Lock()
+
+
+def retry_interval(settings: FleetSettings) -> int | None:
+    """Seconds between automatic passes: the setting, never below 60. None (0 or negative) = scheduler off."""
+    value = settings.callback_retry_interval_seconds
+    return None if value <= 0 else max(value, RETRY_MIN_INTERVAL_SECONDS)
+
+
+def retry_pass() -> dict | None:
+    """One automatic pass. Never raises. Honours backoff (ignore_backoff=False), the attempt limit and the disabled
+    configuration (no sender = no database work at all). Passes never overlap inside a process."""
+    from app.db import get_db
+    from app.fleet.settings import get_fleet_settings
+    sender = sender_from_settings()
+    if sender is None:
+        return None
+    if not _pass_lock.acquire(blocking=False):
+        return None
+    try:
+        summary = deliver_pending(get_db(), sender, get_fleet_settings())
+        if summary["attempted"]:
+            log.info("callback retry pass: %s", summary)
+        return summary
+    except Exception:
+        log.exception("callback retry pass failed")
+        return None
+    finally:
+        _pass_lock.release()
+
+
+async def _retry_loop(interval: float, tick: Callable[[], object]) -> None:
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await asyncio.to_thread(tick)
+        except Exception:                      # a tick must never stop the scheduler
+            log.exception("callback retry tick failed")
+
+
+def start_retry_scheduler(settings: FleetSettings | None = None, tick: Callable[[], object] | None = None) -> "asyncio.Task | None":
+    """Start the background loop on the running event loop. None when switched off (interval 0)."""
+    from app.fleet.settings import get_fleet_settings
+    interval = retry_interval(settings or get_fleet_settings())
+    if interval is None:
+        return None
+    return asyncio.get_running_loop().create_task(_retry_loop(interval, tick or retry_pass), name="fleet-callback-retry")
+
+
+async def stop_retry_scheduler(task: "asyncio.Task | None") -> None:
+    if task is None:
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass

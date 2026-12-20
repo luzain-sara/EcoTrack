@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import HTTPException
 
 from app.constants import COMPLAINT_TRANSITIONS
-from app.services import bins, events, storage
+from app.services import bins, dispatch_state, events, storage
 
 COLLECTION_VISIBLE = {"ASSIGNED", "IN_PROGRESS", "RESOLVED"}
 
@@ -40,19 +40,37 @@ def ensure_can_move(complaint: dict, new_status: str) -> None:
         raise HTTPException(409, f"A complaint cannot move from {current} to {new_status}")
 
 
+def has_dispatch_sync_columns(complaint: dict) -> bool:
+    """True once migration 005 is applied (the column then comes back from select *, even when null).
+    Lets the code be deployed before the migration without breaking ordinary status changes."""
+    return "dispatch_cancel_status" in complaint
+
+
 def change_status(db, complaint: dict, new_status: str, *, actor_id: str | None,
-                  note: str | None = None, extra: dict | None = None) -> dict:
+                  note: str | None = None, extra: dict | None = None,
+                  during_cancellation: bool = False) -> dict:
     """Validates the transition, updates the row, writes history and notifies the citizen.
-    `note` is visible to the citizen."""
+    `note` is visible to the citizen.
+
+    While a dispatch cancellation is PENDING or CONFIRMED-but-unfinished, NO other status change may
+    happen (a collection callback or an officer's click must not revive a complaint the fleet service
+    is cancelling). Only the cancellation's own final step passes during_cancellation=True.
+    """
     ensure_can_move(complaint, new_status)
+    guarded = has_dispatch_sync_columns(complaint) and not during_cancellation
+    if guarded and complaint.get("dispatch_cancel_status"):
+        raise HTTPException(409, "A cancellation with the dispatch service is unfinished for this complaint. "
+                                 "Finish or check it first.")
     old_status = complaint["status"]
     values = {"status": new_status, **(extra or {})}
     if new_status == "RESOLVED":
         values["resolved_at"] = now_iso()
 
-    # Only update if nobody else changed the status in the meantime
-    updated = (db.table("complaints").update(values)
-               .eq("id", complaint["id"]).eq("status", old_status).execute().data)
+    # Only update if nobody else changed the status (or started a cancellation) in the meantime
+    query = db.table("complaints").update(values).eq("id", complaint["id"]).eq("status", old_status)
+    if guarded:
+        query = query.is_("dispatch_cancel_status", "null")
+    updated = query.execute().data
     if not updated:
         raise HTTPException(409, "This complaint was just changed by someone else. Reload and try again.")
 
@@ -102,11 +120,7 @@ def build_detail(db, complaint: dict, *, for_admin: bool) -> dict:
                 .eq("id", complaint["citizen_id"]).limit(1).execute().data)
         detail["citizen"] = rows[0] if rows else None
         if complaint.get("dispatch_request_id"):
-            detail["dispatch"] = {
-                "request_id": complaint["dispatch_request_id"],
-                "approved": bool(complaint.get("assigned_at")),
-                "truck": truck,
-            }
+            detail["dispatch"] = dispatch_state.dispatch_view(complaint)
         if complaint.get("bin_id"):
             detail["bin_info"] = bins.get_bin(complaint["bin_id"])
     return detail

@@ -18,11 +18,12 @@ from tests.fake_supabase import FakeDatabase, _Query
 MIGRATIONS = Path(__file__).resolve().parents[2] / "supabase" / "migrations"
 MIGRATION = MIGRATIONS / "003_member2_fleet_operations.sql"
 MIGRATION_004 = MIGRATIONS / "004_member2_dispatch_engine.sql"
+MIGRATION_006 = MIGRATIONS / "006_member2_cancel_guard.sql"
 
 
 def sql_signatures() -> dict[str, tuple[str, ...]]:
-    """{function: (param names)} parsed from `create function public.fleet_x(...)` in migrations 003/004."""
-    text = MIGRATION.read_text(encoding="utf8") + "\n" + MIGRATION_004.read_text(encoding="utf8")
+    """{function: (param names)} parsed from `create function public.fleet_x(...)` in migrations 003/004/006."""
+    text = "\n".join(m.read_text(encoding="utf8") for m in (MIGRATION, MIGRATION_004, MIGRATION_006))
     out = {}
     for name, args in re.findall(r"create function public\.(fleet_\w+)\((.*?)\)\s*returns", text, flags=re.S):
         if not args.strip() or " " not in args.strip().split(",")[0] and "." in args:
@@ -61,7 +62,7 @@ class ScriptedDatabase(FakeDatabase):
         return [p for n, p in self.calls if n == function][-1]
 
     def rpc(self, name, params):
-        assert name in self.signatures or name == "fleet_check_invariants", f"{name} does not exist in migrations 003/004"
+        assert name in self.signatures or name == "fleet_check_invariants", f"{name} does not exist in migrations 003/004/006"
         if name in self.signatures:
             assert tuple(params) == self.signatures[name], (
                 f"{name}: parameter names {tuple(params)} do not match SQL {self.signatures[name]}")

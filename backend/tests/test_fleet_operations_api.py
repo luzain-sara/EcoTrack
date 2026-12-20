@@ -17,7 +17,7 @@ from app.fleet import rpc
 from app.fleet.settings import get_fleet_settings
 from app.main import app
 from tests.conftest import auth
-from tests.fleet_helpers import MIGRATION, ScriptedDatabase, Seq, ok_truck, pg_error, sql_signatures
+from tests.fleet_helpers import MIGRATION, MIGRATION_006, ScriptedDatabase, Seq, ok_truck, pg_error, sql_signatures
 
 M3_KEY, M1_KEY, GPS_KEY = "m3-key-for-tests", "m1-key-for-tests", "gps-key-for-tests"
 A_UUID = str(uuid.uuid4())
@@ -278,11 +278,45 @@ def test_listing_is_limited_to_the_callers_sources(client, sdb):
 
 def test_cancel_passes_reason_and_releases(client, sdb):
     put_request(sdb)
-    sdb.script("fleet_cancel_request", {"ok": True, "released_kg": 50, "request": {"status": "CANCELLED"}})
+    sdb.script("fleet_cancel_request_guarded", {"ok": True, "released_kg": 50, "request": {"status": "CANCELLED"}})
     response = client.post("/api/dispatch/requests/DR-5001/cancel", json={"reason": "complaint rejected"}, headers=key(M3_KEY))
     assert response.status_code == 200 and response.json() == {"request_id": "DR-5001", "status": "CANCELLED", "released_kg": 50}
-    assert sdb.last("fleet_cancel_request")["p_reason"] == "complaint rejected"
+    sent = sdb.last("fleet_cancel_request_guarded")
+    assert sent["p_reason"] == "complaint rejected" and sent["p_actor_kind"] == "INTEGRATION"
+    assert sent["p_block_in_progress"] is True            # a source key is always guarded
+    assert not [n for n, _ in sdb.calls if n == "fleet_cancel_request"]
     assert client.post("/api/dispatch/requests/DR-5001/cancel", json={}, headers=key(M3_KEY)).status_code == 422
+
+
+def test_a_source_key_cannot_cancel_a_started_collection(client, sdb):
+    """Phase 6A: EN_ROUTE / ARRIVED -> 409 REQUEST_IN_PROGRESS in Member 3's exact error shape; nothing else is called."""
+    put_request(sdb)
+    sdb.script("fleet_cancel_request_guarded", {
+        "ok": False, "code": "REQUEST_IN_PROGRESS", "message": "Collection has already started for this request; a fleet officer must cancel it",
+        "extra": {"status": "IN_PROGRESS", "assignment_status": "EN_ROUTE"}})
+    response = client.post("/api/dispatch/requests/DR-5001/cancel", json={"reason": "complaint rejected"}, headers=key(M3_KEY))
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Collection has already started for this request; a fleet officer must cancel it",
+                               "code": "REQUEST_IN_PROGRESS", "extra": {"status": "IN_PROGRESS", "assignment_status": "EN_ROUTE"}}
+    assert [n for n, _ in sdb.calls if n.startswith("fleet_cancel")] == ["fleet_cancel_request_guarded"]
+
+
+def test_staff_cancellation_is_never_guarded(client, sdb):
+    put_request(sdb, source="SMART_BIN", source_id="BIN-1")
+    sdb.script("fleet_cancel_request", {"ok": True, "released_kg": 20, "request": {"status": "CANCELLED"}})
+    response = client.post("/api/dispatch/requests/DR-5001/cancel", json={"reason": "bin emptied"}, headers=auth("admin"))
+    assert response.status_code == 200 and response.json()["released_kg"] == 20
+    assert sdb.last("fleet_cancel_request")["p_actor_kind"] == "USER"
+    assert not [n for n, _ in sdb.calls if n == "fleet_cancel_request_guarded"]
+
+
+def test_key_cancel_fails_closed_when_migration_006_is_not_applied(client, sdb):
+    put_request(sdb)
+    sdb.script("fleet_cancel_request_guarded", pg_error("PGRST202", "Could not find the function public.fleet_cancel_request_guarded"))
+    response = client.post("/api/dispatch/requests/DR-5001/cancel", json={"reason": "x"}, headers=key(M3_KEY))
+    assert response.status_code == 503 and response.json()["code"] == "MIGRATION_REQUIRED"
+    assert not [n for n, _ in sdb.calls if n == "fleet_cancel_request"]       # no silent unguarded fallback
+    assert "fleet_cancel_request_guarded" not in response.text
 
 
 # ===================================================================== fleet management
@@ -457,7 +491,7 @@ def link_driver(sdb, token="driver", code="TR-001"):
 
 def test_driver_without_a_truck(client, sdb):
     body = client.get("/api/driver/me", headers=auth("driver")).json()
-    assert body["truck"] is None and body["assignments"] == []
+    assert body["truck"] is None and body["tasks"] == []
     assert client.post("/api/driver/location", json=GPS_BODY, headers=auth("driver")).status_code == 404
     assert sdb.calls == []
 
@@ -471,7 +505,7 @@ def test_driver_sees_only_their_own_truck_and_tasks(client, sdb):
         {"id": "a1", "request_id": "r1", "truck_id": "t-TR-001", "status": "ASSIGNED", "reserved_kg": 50, "created_at": "2026-12-19T09:00:00+00:00"},
         {"id": "a2", "request_id": "r1", "truck_id": "someone-else", "status": "ASSIGNED", "reserved_kg": 10, "created_at": "2026-12-19T09:00:00+00:00"}])
     body = client.get("/api/driver/me", headers=auth("driver")).json()
-    assert body["truck"]["truck_id"] == "TR-001" and [a["id"] for a in body["assignments"]] == ["a1"]
+    assert body["truck"]["truck_id"] == "TR-001" and [a["id"] for a in body["tasks"]] == ["a1"]
     assert client.get("/api/driver/me", headers=auth("driver2")).json()["truck"] is None
 
 
@@ -542,14 +576,14 @@ def test_driver_location_always_targets_their_own_truck(client, sdb):
 
 # ===================================================================== rpc wrapper: database failures
 def test_a_deadlock_is_retried_once(client, sdb):
-    sdb.script("fleet_cancel_request", Seq([pg_error("40P01"), {"ok": True, "released_kg": 0, "request": {"status": "CANCELLED"}}]))
+    sdb.script("fleet_cancel_request_guarded", Seq([pg_error("40P01"), {"ok": True, "released_kg": 0, "request": {"status": "CANCELLED"}}]))
     put_request(sdb)
     assert client.post("/api/dispatch/requests/DR-5001/cancel", json={"reason": "x"}, headers=key(M3_KEY)).status_code == 200
-    assert len([n for n, _ in sdb.calls if n == "fleet_cancel_request"]) == 2
+    assert len([n for n, _ in sdb.calls if n == "fleet_cancel_request_guarded"]) == 2
 
 
 def test_a_second_deadlock_becomes_try_again(client, sdb):
-    sdb.script("fleet_cancel_request", Seq([pg_error("40P01"), pg_error("40001")]))
+    sdb.script("fleet_cancel_request_guarded", Seq([pg_error("40P01"), pg_error("40001")]))
     put_request(sdb)
     response = client.post("/api/dispatch/requests/DR-5001/cancel", json={"reason": "x"}, headers=key(M3_KEY))
     assert response.status_code == 409 and response.json()["code"] == "TRY_AGAIN"
@@ -560,7 +594,7 @@ def test_constraint_and_unknown_database_errors_never_leak_sql_text(client, sdb)
     for error, status, code in ((pg_error("23514", "violates check constraint fleet_trucks_capacity_invariant"), 409, "CONFLICT"),
                                 (pg_error("XX000", "internal"), 503, "DATABASE_ERROR"),
                                 (ConnectionError("db down at 10.0.0.5"), 503, "DATABASE_UNAVAILABLE")):
-        sdb.script("fleet_cancel_request", error)
+        sdb.script("fleet_cancel_request_guarded", error)
         response = client.post("/api/dispatch/requests/DR-5001/cancel", json={"reason": "x"}, headers=key(M3_KEY))
         assert (response.status_code, response.json()["code"]) == (status, code)
         assert "fleet_trucks" not in response.text and "10.0.0.5" not in response.text and "secret" not in response.text
@@ -568,12 +602,13 @@ def test_constraint_and_unknown_database_errors_never_leak_sql_text(client, sdb)
 
 def test_a_malformed_function_result_is_a_502(client, sdb):
     put_request(sdb)
-    sdb.script("fleet_cancel_request", {"unexpected": True})
+    sdb.script("fleet_cancel_request_guarded", {"unexpected": True})
     assert client.post("/api/dispatch/requests/DR-5001/cancel", json={"reason": "x"}, headers=key(M3_KEY)).status_code == 502
 
 
 # ===================================================================== static contract with migration 003
 SQL = MIGRATION.read_text(encoding="utf8")
+SQL_006 = MIGRATION_006.read_text(encoding="utf8")
 
 
 def test_python_parameter_names_match_the_sql_signatures():
@@ -583,7 +618,7 @@ def test_python_parameter_names_match_the_sql_signatures():
 
 
 def test_every_business_code_in_sql_has_an_http_status():
-    codes = set(re.findall(r"fleet_fail\('([A-Z_]+)'", SQL))
+    codes = set(re.findall(r"fleet_fail\('([A-Z_]+)'", SQL + SQL_006))
     assert codes, "no codes found: the regex is stale"
     assert codes <= set(rpc.CODE_STATUS), sorted(codes - set(rpc.CODE_STATUS))
 

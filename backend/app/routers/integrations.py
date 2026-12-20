@@ -3,6 +3,7 @@ import hmac
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi.responses import JSONResponse
 
 from app.auth import CurrentUser, require_admin
 from app.config import get_settings
@@ -32,6 +33,28 @@ def collection_status(update: CollectionStatusUpdate, db=Depends(get_db)):
     complaint = service.get_or_404(db, complaint_id)
     if complaint.get("dispatch_request_id") != update.request_id:
         raise HTTPException(409, "request_id does not match this complaint")
+
+    # --- cancellation (M3-R3). Answer so Member 2's sender does the right thing: it retries a 409 with
+    # backoff, treats any 2xx as delivered, and parks 400/403/404/422 as "contract bug".
+    marker, details = complaint.get("dispatch_cancel_status"), {"status": update.status, "request_id": update.request_id}
+    if complaint["status"] in {"REJECTED", "DUPLICATE"}:
+        if marker == "CONFIRMED":
+            # The fleet service confirmed the cancel; this report was already in flight. Ignore it, say so,
+            # and never let it touch the complaint.
+            events.audit(db, None, "COLLECTION_STATUS_IGNORED", "complaint", complaint["id"],
+                         {**details, "reason": "cancelled", "complaint_status": complaint["status"]})
+            return {"status": "CANCELLED", "ignored": True}
+        # Closed without the fleet service ever confirming the cancel: the request may still be live.
+        # Refuse (they will retry, then park it where their staff see it) rather than hide the mismatch.
+        events.audit(db, None, "COLLECTION_STATUS_REFUSED", "complaint", complaint["id"],
+                     {**details, "reason": "cancelled_unconfirmed", "complaint_status": complaint["status"]})
+        return JSONResponse(status_code=409, content={
+            "detail": "This complaint was closed and its dispatch request was never confirmed as cancelled", "code": "COMPLAINT_CANCELLED"})
+    if marker:
+        events.audit(db, None, "COLLECTION_STATUS_DEFERRED", "complaint", complaint["id"],
+                     {**details, "reason": "cancellation_" + marker.lower(), "complaint_status": complaint["status"]})
+        return JSONResponse(status_code=409, content={
+            "detail": "A cancellation of this dispatch request is unfinished; try again later", "code": "CANCELLATION_IN_PROGRESS"})
 
     target = "IN_PROGRESS" if update.status == "IN_PROGRESS" else "RESOLVED"
     if complaint["status"] == target:

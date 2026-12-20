@@ -27,6 +27,7 @@ PARAMS: dict[str, tuple[str, ...]] = {
     "fleet_transition_assignment": ("p_assignment", "p_to", "p_actor", "p_actor_kind", "p_driver_id", "p_reason"),
     "fleet_cancel_assignment": ("p_assignment", "p_reason", "p_actor", "p_actor_kind"),
     "fleet_cancel_request": ("p_request", "p_reason", "p_actor", "p_actor_kind"),
+    "fleet_cancel_request_guarded": ("p_request", "p_reason", "p_actor", "p_actor_kind", "p_block_in_progress"),   # migration 006
     "fleet_complete_assignment": ("p_assignment", "p_actual_kg", "p_leftover_kg", "p_actor", "p_actor_kind", "p_driver_id"),
     "fleet_create_assistance": ("p_assignment", "p_driver_id", "p_kind", "p_extra_kg", "p_note"),
     "fleet_ack_callback": ("p_request", "p_sent", "p_delivered"),
@@ -44,10 +45,11 @@ CODE_STATUS: dict[str, int] = {
     "DUPLICATE_TRUCK": 409, "ALREADY_ASSIGNED": 409, "REQUEST_NOT_APPROVABLE": 409, "TRUCK_NOT_ELIGIBLE": 409,
     "INSUFFICIENT_CAPACITY": 409, "NO_RECOMMENDATION": 409, "STALE_RECOMMENDATION": 409, "INVALID_TRANSITION": 409, "LOAD_EXCEEDS_CAPACITY": 409,
     "CAPACITY_BELOW_COMMITMENTS": 409, "DRIVER_ALREADY_ASSIGNED": 409, "TRUCK_HAS_ACTIVE_ASSIGNMENTS": 409,
-    "REQUEST_ALREADY_COLLECTED": 409, "TRY_AGAIN": 409, "CONFLICT": 409,
+    "REQUEST_ALREADY_COLLECTED": 409, "REQUEST_IN_PROGRESS": 409, "TRY_AGAIN": 409, "CONFLICT": 409,
 }
 
 _RETRYABLE = {"40P01", "40001"}      # deadlock detected, serialization failure
+_MISSING_FUNCTION = {"PGRST202", "42883"}     # function not found in the schema cache / in Postgres
 _CONSTRAINT = {"23514", "23505", "23503", "23502"}
 
 
@@ -77,6 +79,9 @@ def call(db, name: str, **kwargs: Any) -> dict[str, Any]:
             if code in _CONSTRAINT:
                 log.error("fleet rpc %s rejected by a database constraint (%s)", name, code)
                 raise FleetError(409, "CONFLICT", "The change conflicts with existing data") from None
+            if code in _MISSING_FUNCTION:       # the migration that adds this function is not applied yet: fail closed
+                log.error("fleet rpc %s is not installed (apply the migration that adds it)", name)
+                raise FleetError(503, "MIGRATION_REQUIRED", "A required database migration has not been applied yet") from None
             log.error("fleet rpc %s failed (sqlstate %s)", name, code or "?")
             raise FleetError(503, "DATABASE_ERROR", "The fleet database could not complete the request") from None
         except Exception:   # network failure, timeout, ... (never echo details to the client)

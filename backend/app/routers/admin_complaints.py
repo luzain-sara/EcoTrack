@@ -1,8 +1,10 @@
 """BBMP official endpoints: review, verify and dispatch complaints."""
 from datetime import date, timedelta
+from functools import wraps
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
 from postgrest.exceptions import APIError
 
 from app.auth import CurrentUser, require_admin
@@ -10,14 +12,26 @@ from app.constants import ComplaintCategory, ComplaintStatus
 from app.db import get_db
 from app.schemas import ComplaintDetail, ComplaintPage, ComplaintUpdate, VerifyRequest
 from app.services import complaints as service
-from app.services import events
-from app.services.dispatch import get_dispatch_client
+from app.services import dispatch_flow, events
+from app.services.dispatch import DispatchError, get_dispatch_client
 
 router = APIRouter(tags=["admin: complaints"])
 
 
 def current_detail(db, complaint_id) -> dict:
     return service.build_detail(db, service.get_or_404(db, complaint_id), for_admin=True)
+
+
+def reports_dispatch_errors(route):
+    """A failed call to Member 2 becomes {"detail", "code", "kind", "retryable", "outcome_uncertain"}
+    with the right status (409 business refusal, 502 failure, 504 no answer) instead of a generic 502."""
+    @wraps(route)
+    def wrapper(*args, **kwargs):
+        try:
+            return route(*args, **kwargs)
+        except DispatchError as error:
+            return JSONResponse(status_code=error.http_status, content=error.body())
+    return wrapper
 
 
 @router.get("/admin/complaints", response_model=ComplaintPage)
@@ -89,8 +103,10 @@ def update_complaint(complaint_id: UUID, changes: ComplaintUpdate,
 
 
 @router.post("/complaints/{complaint_id}/verify", response_model=ComplaintDetail)
+@reports_dispatch_errors
 def verify_complaint(complaint_id: UUID, request: VerifyRequest,
-                     admin: CurrentUser = Depends(require_admin), db=Depends(get_db)):
+                     admin: CurrentUser = Depends(require_admin), db=Depends(get_db),
+                     dispatcher=Depends(get_dispatch_client)):
     complaint = service.get_or_404(db, complaint_id)
     extra, note = {}, request.note
 
@@ -106,12 +122,20 @@ def verify_complaint(complaint_id: UUID, request: VerifyRequest,
         extra["duplicate_of"] = rows[0]["id"]
         note = request.note or f"Already reported as {rows[0]['tracking_id']}"
 
-    service.change_status(db, complaint, request.decision, actor_id=admin.id, note=note, extra=extra)
+    if request.decision in {"REJECTED", "DUPLICATE"}:
+        # Check the move first, so an impossible one (e.g. IN_PROGRESS) never reaches Member 2 ...
+        service.ensure_can_move(complaint, request.decision)
+        # ... then make the fleet service cancel and release the truck. Fails closed: if it is not
+        # confirmed the complaint stays exactly as it is and the official is told (M3-R3).
+        dispatch_flow.cancel_upstream(db, dispatcher, complaint, admin.id, request.decision)
+    service.change_status(db, complaint, request.decision, actor_id=admin.id, note=note, extra=extra,
+                          during_cancellation=request.decision in {"REJECTED", "DUPLICATE"})
     events.audit(db, admin.id, f"COMPLAINT_{request.decision}", "complaint", complaint["id"])
     return current_detail(db, complaint_id)
 
 
 @router.post("/complaints/{complaint_id}/dispatch", response_model=ComplaintDetail)
+@reports_dispatch_errors
 def request_dispatch(complaint_id: UUID, admin: CurrentUser = Depends(require_admin),
                      db=Depends(get_db), dispatcher=Depends(get_dispatch_client)):
     """Ask Member 2's service which truck it recommends. Nothing is sent to a driver yet."""
@@ -119,45 +143,43 @@ def request_dispatch(complaint_id: UUID, admin: CurrentUser = Depends(require_ad
     if complaint["status"] != "VERIFIED":
         raise HTTPException(409, "Only verified complaints can be sent for collection")
 
-    # Ask again if an earlier request came back without a truck
+    # Ask again only if there is no truck yet (an earlier answer had none). To replace a truck that
+    # is already shown, use /dispatch/refresh.
     if not complaint.get("assigned_truck_info"):
-        result = dispatcher.request_recommendation({
-            "source": "CITIZEN_COMPLAINT",
-            "source_id": complaint["id"],
-            "reference": complaint["tracking_id"],
-            "latitude": complaint["latitude"],
-            "longitude": complaint["longitude"],
-            "category": complaint["category"],
-            "priority": complaint["priority"],
-        })
-        truck = result.get("recommended_truck")
-        if truck:
-            truck = {**truck, "is_mock": dispatcher.is_mock}
-        db.table("complaints").update({
-            "dispatch_request_id": str(result["request_id"]),
-            "assigned_truck_id": str(truck.get("truck_id")) if truck else None,
-            "assigned_truck_info": truck,
-        }).eq("id", complaint["id"]).execute()
-        events.add_complaint_history(db, complaint["id"], internal=True, changed_by=admin.id,
-                                     event_type="NOTE", note=f"Dispatch requested ({result['request_id']})")
-        events.audit(db, admin.id, "DISPATCH_REQUESTED", "complaint", complaint["id"],
-                     {"request_id": str(result["request_id"]), "mock": dispatcher.is_mock})
+        dispatch_flow.obtain_recommendation(db, dispatcher, complaint, admin.id, refresh=False)
+    return current_detail(db, complaint_id)
+
+
+@router.post("/complaints/{complaint_id}/dispatch/refresh", response_model=ComplaintDetail)
+@reports_dispatch_errors
+def refresh_dispatch(complaint_id: UUID, admin: CurrentUser = Depends(require_admin),
+                     db=Depends(get_db), dispatcher=Depends(get_dispatch_client)):
+    """A fresh recommendation, e.g. after the old one expired or was refused. Member 2's create is
+    idempotent per complaint, so this can never create a second collection request."""
+    complaint = service.get_or_404(db, complaint_id)
+    if complaint["status"] != "VERIFIED":
+        raise HTTPException(409, "Only verified complaints can be sent for collection")
+    dispatch_flow.obtain_recommendation(db, dispatcher, complaint, admin.id, refresh=True)
     return current_detail(db, complaint_id)
 
 
 @router.post("/complaints/{complaint_id}/dispatch/approve", response_model=ComplaintDetail)
+@reports_dispatch_errors
 def approve_dispatch(complaint_id: UUID, admin: CurrentUser = Depends(require_admin),
                      db=Depends(get_db), dispatcher=Depends(get_dispatch_client)):
     complaint = service.get_or_404(db, complaint_id)
-    if not complaint.get("dispatch_request_id"):
-        raise HTTPException(409, "Request a truck recommendation first")
-    service.ensure_can_move(complaint, "ASSIGNED")
-    if not complaint.get("assigned_truck_info"):
-        raise HTTPException(409, "The dispatch service has not recommended a truck for this request")
-
-    dispatcher.approve(complaint["dispatch_request_id"])
-    service.change_status(db, complaint, "ASSIGNED", actor_id=admin.id,
-                          extra={"assigned_at": service.now_iso()})
-    events.audit(db, admin.id, "DISPATCH_APPROVED", "complaint", complaint["id"],
-                 {"request_id": complaint["dispatch_request_id"]})
+    dispatch_flow.approve(db, dispatcher, complaint, admin.id)
     return current_detail(db, complaint_id)
+
+
+@router.post("/complaints/{complaint_id}/dispatch/reconcile", response_model=ComplaintDetail)
+@reports_dispatch_errors
+def reconcile_dispatch(complaint_id: UUID, admin: CurrentUser = Depends(require_admin),
+                       db=Depends(get_db), dispatcher=Depends(get_dispatch_client)):
+    """Compare this complaint with the fleet service's own record; settles an unconfirmed cancellation."""
+    complaint = service.get_or_404(db, complaint_id)
+    report = dispatch_flow.reconcile(db, dispatcher, complaint, admin.id)
+    detail = current_detail(db, complaint_id)
+    if detail.get("dispatch") is not None:
+        detail["dispatch"]["reconciliation"] = report
+    return detail

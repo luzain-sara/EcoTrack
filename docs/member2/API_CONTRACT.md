@@ -118,6 +118,8 @@ Response `200`:
 ```
 Cancels the request and any active assignment; releases reserved capacity exactly once. Response `200 { "request_id", "status": "CANCELLED", "released_kg": 180 }`. Repeating returns `200` with `released_kg: 0`. `409 REQUEST_ALREADY_COLLECTED` if collected.
 
+**Phase 6A guard (migration 006).** A **source-key caller** (Member 3, Member 1) is refused once the assignment is `EN_ROUTE` or `ARRIVED`: `409 {"detail": "Collection has already started for this request; a fleet officer must cancel it", "code": "REQUEST_IN_PROGRESS", "extra": {"status": "IN_PROGRESS", "assignment_status": "EN_ROUTE"}}`. The check runs inside the database transaction under the request's row lock (every driver transition takes the same lock first), so a cancel and an en-route that arrive together end as exactly one of *cancelled (the driver then gets `409 INVALID_TRANSITION`)* or *refused*. A refusal writes nothing. Not guarded: cancel while `ASSIGNED`/`ACCEPTED`, an idempotent repeat of a cancel (`released_kg: 0`), `REQUEST_ALREADY_COLLECTED`, and **every staff (JWT) cancel** (staff cancel an assignment at any active state with `POST /fleet/assignments/{id}/cancel`, or a `SMART_BIN` / `DRIVER_ASSISTANCE` request with this endpoint). If migration 006 is not applied the key cancel **fails closed**: `503 MIGRATION_REQUIRED` (no unguarded fallback). Cancelling a request never cancels its child requests (`DRIVER_ASSISTANCE` extra-waste / leftover linked by `parent_request_id`): they stay in the queue for staff.
+
 ### GET `/api/dispatch/requests/{request_id}` — status (Member 1 / Member 3 polling)
 ```json
 {
@@ -129,6 +131,11 @@ Cancels the request and any active assignment; releases reserved capacity exactl
   "created_at": "…Z", "updated_at": "…Z"
 }
 ```
+**As implemented (verified):** the response is flat: `request_id, source, source_id, reference, status, category, priority, estimated_quantity_kg, estimated_quantity_source, latitude, longitude, area, address, created_at` plus, **additive since Phase 6A**, `truck_id`, `assignment_status`, `cancelled_at`:
+- `truck_id` / `assignment_status`: the **current** assignment (the active one; otherwise the most recent), else both `null`. A reassignment shows as a new `truck_id`; an officer cancelling an assignment shows `assignment_status: "CANCELLED"` while `status` returns to `OPEN`/`PENDING_APPROVAL`. `assignment_status` ∈ `ASSIGNED, ACCEPTED, EN_ROUTE, ARRIVED, COMPLETED, CANCELLED, DECLINED`.
+- `cancelled_at`: when the **request** was cancelled (from the audit trail), `null` unless `status` is `CANCELLED`.
+- The list endpoint returns the same fields (batched queries). Both work before migration 006 is applied. The nested `assignment` / `history` object above remains a proposal, not implemented.
+
 Lookup by external id: `GET /api/dispatch/requests?source=SMART_BIN&source_id=BIN-017` → `{ "items": [ …same shape, without history ], "total": n }`. Other filters: `status`, `limit` (≤100), `offset`.
 
 ## 3. Outbound callback to Member 3 (existing contract, unchanged)
@@ -153,7 +160,8 @@ After the database commit, for `CITIZEN_COMPLAINT` requests only, I call Member 
 | `GET /fleet/assignments?status=&truck_id=` · `GET /fleet/assignments/{id}` | progress / history |
 | `POST /fleet/assignments/{id}/cancel` | `{ "reason": "…" }` → releases; request returns to `OPEN` and a fresh recommendation is attached (`reassignment_suggestion`) — **a new approval is still required** |
 | `GET /fleet/assistance-requests?status=OPEN` · `POST /fleet/assistance-requests/{id}/dismiss` | driver assistance queue |
-| `POST /fleet/simulator/tick` · `POST /fleet/demo/reset` | `DEMO_MODE` only: move/heartbeat trucks; reload seed |
+| `GET /fleet/simulator/status` · `POST /fleet/simulator/tick` | **(built Phase 5)** `DEMO_MODE=true` only, **admin JWT only** (a GPS/integration key is refused). When `DEMO_MODE` is off both answer `404 NOT_FOUND` (auth is checked first, so an anonymous caller still gets 401). Details in section 13 |
+| `POST /fleet/demo/reset` | **Deliberately NOT built** (Phase 5 decision): a reset would have to rewrite the shared seed data. Use `scripts/demo_fleet.py` (creates/removes only its own demo trucks and accounts) |
 
 **GPS body** (also used by `POST /driver/location`):
 ```json
@@ -175,7 +183,7 @@ After the database commit, for `CITIZEN_COMPLAINT` requests only, I call Member 
 ## 5. Driver portal — `JWT driver`
 | Method & path | Purpose |
 |---|---|
-| `GET /driver/me` | `{ driver:{id,name}, truck: Truck|null, tasks:[Task], open_assistance:[…] }` — `truck:null` ⇒ "no truck assigned" empty state |
+| `GET /driver/me` | `{ driver:{id,name}, truck: Truck|null, tasks:[Task], history:[Task], open_assistance:[…] }` — `tasks` = active jobs on **my** truck, oldest first; `history` = my truck's last 10 finished jobs (`COMPLETED/DECLINED/CANCELLED/…`); `open_assistance` = my own OPEN help requests `{id, assignment_id, kind, estimated_extra_kg, note, created_at, follow_up_created}`; `truck:null` ⇒ "no truck assigned" empty state (all lists empty). **Phase 5 change:** the key `assignments` of the earlier build is now `tasks`; nothing outside this module consumed it |
 | `GET /driver/assignments/{id}` | one task (404 if not on my truck) |
 | `POST /driver/assignments/{id}/accept` · `/decline` (`{reason}`) · `/en-route` · `/arrive` | lifecycle |
 | `POST /driver/assignments/{id}/complete` | `{ "actual_kg": 175, "leftover_kg": 0, "note": "" }` → `409 LOAD_EXCEEDS_CAPACITY` (`extra.max_actual_kg`) when it would not fit |
@@ -183,7 +191,7 @@ After the database commit, for `CITIZEN_COMPLAINT` requests only, I call Member 
 | `POST /driver/location` | GPS (own truck only) |
 | `POST /driver/truck/unload` | `{ "new_load_kg": 0 }` own truck, audited |
 
-**Task object:** `{ "id", "request_id", "status", "reserved_kg", "category", "priority", "address", "area", "latitude", "longitude", "navigation": { "google_maps_url": "https://www.google.com/maps/dir/?api=1&destination=12.9784,77.6408", "geo_uri": "geo:12.9784,77.6408" }, "assigned_at", … }`. It contains no citizen data, no incident data, no other trucks.
+**Task object** (flat; `request_id` is the public id such as `DR-4001`): `{ "id", "request_id", "status", "truck_id", "reserved_kg", "actual_kg", "leftover_kg", "assigned_at", "completed_at", "estimated_quantity_kg", "category", "priority", "address", "area", "latitude", "longitude", "navigation": { … } }`; earlier sketch: `{ "id", "request_id", "status", "reserved_kg", "category", "priority", "address", "area", "latitude", "longitude", "navigation": { "google_maps_url": "https://www.google.com/maps/dir/?api=1&destination=12.9784,77.6408", "geo_uri": "geo:12.9784,77.6408" }, "assigned_at", … }`. It contains no citizen data, no incident data, no other trucks.
 Transitions are table-driven; illegal ones return `409 INVALID_TRANSITION`.
 
 ## 6. Error codes
@@ -192,10 +200,10 @@ Transitions are table-driven; illegal ones return `409 INVALID_TRANSITION`.
 | 401 | `UNAUTHENTICATED` / `INVALID_INTEGRATION_KEY` | missing/invalid token or key |
 | 403 | `FORBIDDEN` · `APPROVAL_VIA_SOURCE_REQUIRED` | wrong role (e.g. admin on driver routes) · first approval of a complaint request attempted with a JWT |
 | 404 | `NOT_FOUND` | unknown **or not yours** (drivers) |
-| 409 | `INSUFFICIENT_CAPACITY` · `TRUCK_NOT_ELIGIBLE` · `ALREADY_ASSIGNED` · `REQUEST_NOT_APPROVABLE` · `REQUEST_ALREADY_COLLECTED` · `NO_RECOMMENDATION` · `INVALID_TRANSITION` · `LOAD_EXCEEDS_CAPACITY` · `TRUCK_HAS_ACTIVE_ASSIGNMENTS` · `DUPLICATE_TRUCK` · `DRIVER_ALREADY_ASSIGNED` · `TRY_AGAIN` (deadlock/serialization retry exhausted) | business rule conflicts |
+| 409 | `INSUFFICIENT_CAPACITY` · `TRUCK_NOT_ELIGIBLE` · `ALREADY_ASSIGNED` · `REQUEST_NOT_APPROVABLE` · `REQUEST_ALREADY_COLLECTED` · `REQUEST_IN_PROGRESS` (source-key cancel after the truck set off; Phase 6A) · `NO_RECOMMENDATION` · `INVALID_TRANSITION` · `LOAD_EXCEEDS_CAPACITY` · `TRUCK_HAS_ACTIVE_ASSIGNMENTS` · `DUPLICATE_TRUCK` · `DRIVER_ALREADY_ASSIGNED` · `TRY_AGAIN` (deadlock/serialization retry exhausted) | business rule conflicts |
 | 422 | `VALIDATION_ERROR` (generic Pydantic errors: list-shaped `detail`, no `code`) · `INVALID_COORDINATES` · `TIMESTAMP_IN_FUTURE` · `SERIOUS_INCIDENT_NOT_DISPATCHABLE` · `UNSUPPORTED_SOURCE` | invalid input |
 | 502 | `UPSTREAM_UNAVAILABLE` | database/callback target failure (routing failure is **not** an error: it degrades) |
-| 503 | `NOT_CONFIGURED` | missing server configuration |
+| 503 | `NOT_CONFIGURED` · `MIGRATION_REQUIRED` | missing server configuration · a database migration this endpoint needs (006, for source-key cancel) is not applied: fails closed |
 
 ## 7. Idempotency summary
 | Operation | Behaviour on repeat |
@@ -258,3 +266,31 @@ The dashboard (`/fleet`, admin only) uses **only** these existing endpoints, all
 - The UI **does not** recompute eligibility, ranking, freshness or capacity; it prints `rank, score, eta_minutes, distance_km, available_capacity_kg, available_after_kg, reasons, rejected[].reasons, routing_method` as returned. (Component terms of the score are not exposed by the API; adding them would be an additive change to `ranking.py`.)
 - Complaint-sourced requests: the approve button is **not** hard-disabled (BR-15 allows staff re-approval after a cancelled assignment, which is the reassignment workflow). The UI shows the rule; the server decides and its `403 APPROVAL_VIA_SOURCE_REQUIRED` is explained.
 - **Not available yet (UI is read-only / absent by design):** driver help requests have no action endpoint (`ACTIONED`/`DISMISSED` cannot be set from the dashboard); the simulator/demo-reset panel needs the `DEMO_MODE` endpoints that do not exist.
+
+## 13. Phase 5 implementation notes (2026-12-20): driver portal, GPS simulator, demo setup
+
+**Driver portal (`/driver`, role `driver`).** One poll every 10 s (`GET /driver/me`, paused while the tab is hidden). Actions use the endpoints of section 5 unchanged; every one is also idempotent on the server (`idempotent_replay`), and the page ignores a second tap while a request is running. A `404`/`409` after an action (e.g. the officer cancelled the job) is shown as a **page-level notice** that survives the card disappearing. `LOAD_EXCEEDS_CAPACITY` carries `extra.max_actual_kg`; the page offers "use N kg and report the rest as leftover". `GET /driver/assignments/{id}` returns `404` for another truck's job and for a malformed id. `POST /driver/truck/unload` accepts only a **reduction** (`422` otherwise): loading happens only by completing a collection.
+
+**Phone location.** Nothing is requested until the driver taps *Start sharing*. `watchPosition` → `POST /driver/location` (source forced to `DRIVER_PHONE`, own truck only), at most one send per 10 s, timestamp clamped to now. A phone that stands still raises no movement events, so while sharing a **keepalive** asks for a *fresh* fix (`maximumAge: 0`; a cached fix keeps its old timestamp, which the server rejects as out of order) when nothing was sent for 45 s (server freshness limit is 120 s). A failed request is ignored and retried on the next 15 s check. Browsers expose geolocation only on **https or localhost**: over a plain-http LAN address the page says so and the button is disabled.
+
+**Simulator** (`DEMO_MODE=true`, default `false`; set in the environment of the server process, never in the repository).
+- `GET /fleet/simulator/status` → `{ enabled, default_step_m, min_step_m, max_step_m, max_trucks_per_tick, gps_stale_after_seconds }`.
+- `POST /fleet/simulator/tick` body `{ "truck_ids": ["DM-001"], "step_m": 250, "heartbeat_only": false }` (1–20 trucks, `step_m` 50–2000, extra fields rejected). Stateless and deterministic: each named **ACTIVE** truck is placed at its home-area depot if it has no position, else moved a fixed `step_m` in a straight line toward the site of its oldest `ASSIGNED/ACCEPTED/EN_ROUTE` assignment (snapping onto it when within one step; an `ARRIVED` truck stays). Per truck outcome: `NOT_FOUND | SKIPPED_NOT_ACTIVE | PLACED_AT_DEPOT | HEARTBEAT | AT_SITE | MOVED | REACHED_TARGET` with `latitude, longitude, remaining_m, accepted, freshness`. A truck that is not named is never touched ("frozen": its GPS simply goes stale after 120 s). Writes go only through `fleet_record_gps` with source `SIMULATOR`; the simulator cannot change status, capacity or assignments.
+- Authorisation: admin JWT only (`403` for driver/citizen, `401` anonymous, GPS key refused). With `DEMO_MODE` off the routes answer `404 NOT_FOUND`; this is hiding by response, not by absence (the route still exists and the `detail`/`code` differ from an unknown path).
+- No integration secret is ever sent to the browser: the dashboard uses the officer's own JWT.
+
+**Scripts** (service-role key from `backend/.env`; run from `backend/`): `python -m scripts.demo_fleet plan|apply|gps|remove` (dedicated demo drivers/trucks; see RUNBOOK) and `python -m scripts.simulate_gps` (headless GPS feed using `FLEET_GPS_KEY`; dry run unless `--send`).
+
+**No migration** is required for Phase 5 (`002`–`004` unchanged).
+
+## 14. Member 3 adapter (`aa57d35`) — behaviour confirmed 2026-12-20
+- **Approve with a body.** `POST /dispatch/requests/{id}/approve` `{ "truck_id": "TR-002", "recommendation_version": 2 }` (both optional). `recommendation_version` is compared **exactly** with the stored version first, replays included (`409 STALE_RECOMMENDATION`, `extra.current_version`); `truck_id` replaces the quoted truck only when given. Same truck again = `200 idempotent_replay: true`; another truck after assignment = `409 ALREADY_ASSIGNED`.
+- **Versioning.** Starts at 0; +1 on every key-caller create/refresh; never changed by a dashboard refresh; `0` is returned for a request that is already assigned (nothing recomputed). No server-side expiry (eligibility, GPS and capacity are revalidated at approval).
+- **Cancel** (`POST /dispatch/requests/{id}/cancel` `{reason, cancelled_by?}`, strict model): *superseded for key callers by the Phase 6A guard (§15): `EN_ROUTE`/`ARRIVED` is now `409 REQUEST_IN_PROGRESS`; staff are unchanged.* Original behaviour: any active state up to `COLLECTED` (including `EN_ROUTE` / `ARRIVED`), `200 {request_id, status:"CANCELLED", released_kg}`; repeat `200` with `released_kg: 0`; collected `409 REQUEST_ALREADY_COLLECTED`; unknown or other-source id `404 REQUEST_NOT_FOUND`. Clears any queued callback for the request. Cancels **only the named request**: open `DRIVER_ASSISTANCE` children (linked by `parent_request_id`) stay in the queue. **Open team decision:** a key caller (Member 3) can cancel at `EN_ROUTE`/`ARRIVED` today; see INTEGRATION_HANDOFF Q7 for the proposed `409 REQUEST_IN_PROGRESS` guard.
+- `TRUCK_NOT_ELIGIBLE.extra.reasons` is a list of `{code, message}` objects (Member 3's client currently keeps only string entries: see INTEGRATION_HANDOFF).
+
+## 15. Phase 6A — integration safety corrections (2026-12-20)
+1. **Cancellation guard** for source keys: see §2 *cancel* (`REQUEST_IN_PROGRESS`, `MIGRATION_REQUIRED`). SQL: migration `006_member2_cancel_guard.sql`, one new function `fleet_cancel_request_guarded(p_request, p_reason, p_actor, p_actor_kind, p_block_in_progress)` that validates, locks the chain root + request in id order (same as `fleet_cancel_request`), refuses if the assignment is `EN_ROUTE`/`ARRIVED`, otherwise delegates to the unchanged `fleet_cancel_request`. Staff keep calling `fleet_cancel_request` directly.
+2. **Reconciliation fields** on `GET /dispatch/requests[/{id}]`: `truck_id`, `assignment_status`, `cancelled_at` (additive, §2). No SQL change.
+3. **Automatic callback retry:** a background pass every `CALLBACK_RETRY_INTERVAL_SECONDS` (default 60; values below 60 are raised to 60; `0` = off) per server process. It calls the same `deliver_pending` as the manual retry, so it honours the per-callback exponential backoff (5 s doubling, capped at 300 s), `CALLBACK_MAX_ATTEMPTS` (default 8, then the callback is **parked**), and a disabled configuration (empty `COLLECTION_STATUS_URL` = no sender = the pass does nothing and touches no database). Parked callbacks stay visible at `GET /dispatch/callbacks` (`parked: true`) and are never retried by the scheduler; staff can still force a pass with `POST /dispatch/callbacks/retry`. Passes never overlap inside a process; with several worker processes the per-callback backoff still bounds attempts, and acknowledgements are compare-and-clear.
+4. Demo verification: `backend/scripts/demo_verify.py` (the invariants endpoint answers `{"ok": true, "violations": []}` when healthy, not a bare list).

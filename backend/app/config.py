@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     dispatch_api_key: str = ""     # outgoing: us -> Member 2
     bin_api_key: str = ""          # outgoing: us -> Member 1
 
+    # Dispatch call limits. A recommendation older than this is treated as expired and must be
+    # requested again before it can be approved (our own policy: Member 2 does not expire them).
+    dispatch_timeout_seconds: float = 15
+    dispatch_recommendation_max_age_seconds: int = 900
+
     # Anti-spam limits (per user, per hour)
     complaints_per_hour: int = 10
     incidents_per_hour: int = 5

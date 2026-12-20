@@ -70,7 +70,7 @@ class RecordingDispatcher:
     is_mock = False
 
     def __init__(self):
-        self.recommend_calls, self.approve_calls = [], []
+        self.recommend_calls, self.approve_calls, self.approve_args = [], [], []
 
     def request_recommendation(self, payload):
         self.recommend_calls.append(payload)
@@ -78,11 +78,12 @@ class RecordingDispatcher:
             request_id="DR-5001", status="PENDING_APPROVAL", is_new=True,
             recommended_truck=member3.to_member3_truck(internal_candidate()),
             estimated_quantity_kg=180, estimated_quantity_source="PROVIDED",
-            routing_method="STRAIGHT_LINE_ESTIMATE")
+            routing_method="STRAIGHT_LINE_ESTIMATE", recommendation_version=1)       # our real create always returns it
         return response.model_dump(mode="json")
 
-    def approve(self, request_id):
+    def approve(self, request_id, truck_id=None, recommendation_version=None):     # Member 3's client signature since aa57d35 (M3-R2/R1)
         self.approve_calls.append(request_id)
+        self.approve_args.append({"truck_id": truck_id, "recommendation_version": recommendation_version})
         return {"request_id": request_id, "status": "ASSIGNED"}
 
 
@@ -110,9 +111,11 @@ def test_full_member3_flow_against_our_contract(client, db, dispatcher):
     assert admin_view["truck"]["truck_id"] == "TR-002" and admin_view["truck"]["registration"] == "KA-01-FD-0002"
     assert set(db.rows("complaints")[0]["assigned_truck_info"]) == MEMBER3_TRUCK_FIELDS | {"is_mock"}
 
-    # 3. approve is called with the request id we issued, and no body
+    # 3. approve is called with the request id we issued, the truck they were shown and the version they hold
     approved = client.post(f"/api/complaints/{cid}/dispatch/approve", headers=admin)
     assert approved.status_code == 200 and dispatcher.approve_calls == ["DR-5001"]
+    assert dispatcher.approve_args[0]["truck_id"] == "TR-002"                       # the truck the official saw is the truck reserved
+    assert dispatcher.approve_args[0]["recommendation_version"] == 1                 # the version we quoted them is the one they send back
     assert approved.json()["status"] == "ASSIGNED"
 
     # 4. the citizen sees only registration / eta - nothing about driver, capacity or distance

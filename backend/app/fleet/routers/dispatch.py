@@ -159,12 +159,14 @@ def list_requests(source: str | None = Query(None, max_length=20), source_id: st
     if caller.kind == "INTEGRATION":
         query = query.in_("source_type", sorted(caller.integration.allowed_sources))
     rows = query.order("created_at", desc=True).range(offset, offset + limit - 1).execute().data or []
-    return [repo.request_view(r) for r in rows]
+    return repo.request_details(db, rows)
 
 
 @router.get("/requests/{request_id}")
 def get_request(request_id: str, caller: Caller = Depends(caller_dep), db=Depends(get_db)):
-    return repo.request_view(_scoped_request(db, caller, request_id))      # staff may read every source
+    """Member 3's reconcile read. Staff may read every source. Fields are additive (Phase 6A): truck_id,
+    assignment_status, cancelled_at (see repository.request_details)."""
+    return repo.request_details(db, [_scoped_request(db, caller, request_id)])[0]
 
 
 @router.post("/requests/{request_id}/approve")
@@ -195,8 +197,15 @@ def cancel_request(request_id: str, body: CancelBody, caller: Caller = Depends(c
         # complaints are cancelled by their owner (Member 3) through its key
         raise FleetError(403, "SOURCE_NOT_ALLOWED", "Cancel complaint requests from the complaint review page")
     actor, actor_kind = _actor(caller)
-    result = rpc.call(db, "fleet_cancel_request", request=row["id"], reason=body.reason, actor=actor,
-                      actor_kind=actor_kind)
+    if caller.kind == "INTEGRATION":
+        # A source key must not recall a truck that has started (its own status lags ours): refused inside the
+        # transaction, under the request lock, with 409 REQUEST_IN_PROGRESS (migration 006). Fail closed (503
+        # MIGRATION_REQUIRED) if 006 is not applied. Staff keep the unguarded path.
+        result = rpc.call(db, "fleet_cancel_request_guarded", request=row["id"], reason=body.reason, actor=actor,
+                          actor_kind=actor_kind, block_in_progress=True)
+    else:
+        result = rpc.call(db, "fleet_cancel_request", request=row["id"], reason=body.reason, actor=actor,
+                          actor_kind=actor_kind)
     return {"request_id": row["public_id"], "status": result["request"]["status"], "released_kg": result["released_kg"]}
 
 

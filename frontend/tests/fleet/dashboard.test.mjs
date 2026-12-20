@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import * as C from '../../src/lib/fleetConstants.js'
 import * as F from '../../src/lib/fleetFormat.js'
+import { KEEPALIVE_MS, describeGeoError, geoSupport, needsKeepalive, shouldSend, toGpsBody } from '../../src/lib/fleetGeo.js'
 import { mergeSnapshot } from '../../src/lib/fleetPoll.js'
 
 const loc = (freshness, age = 10, lat = 12.97, lon = 77.64) => ({ latitude: lat, longitude: lon, recorded_at: '2026-12-20T10:00:00Z', age_seconds: age, freshness, source: 'API' })
@@ -119,4 +120,112 @@ test('relative times', () => {
   assert.equal(F.sinceText('2026-12-20T09:57:00Z', now), '3 min ago')
   assert.equal(F.sinceText(null, now), '—')
   assert.equal(F.sinceText('2026-12-20T10:00:30Z', now), '0 s ago')   // clock skew never shows a negative age
+})
+
+// ---------------------------------------------------------------- driver portal helpers
+const sql = readFileSync(new URL('../../../supabase/migrations/003_member2_fleet_operations.sql', import.meta.url), 'utf8')
+
+test('the buttons a driver is shown match the legal transitions in the database function', () => {
+  // v_ok := (p_to = 'ACCEPTED' and a.status = 'ASSIGNED') or (p_to = 'EN_ROUTE' and a.status in ('ASSIGNED', 'ACCEPTED')) ...
+  const block = sql.match(/v_ok := ([\s\S]*?);\s*if not v_ok/)[1]
+  const legal = {}
+  for (const clause of block.split(/\bor\b\s*\n?/)) {
+    const to = clause.match(/p_to = '([A-Z_]+)'/)?.[1]
+    const from = [...(clause.match(/a\.status (?:=|in) \(?([^)]*?)\)?\s*\)?\s*$/)?.[1] ?? '').matchAll(/'([A-Z_]+)'/g)].map((m) => m[1])
+    if (to) for (const f of from) (legal[f] ??= []).push(to)
+  }
+  const toAction = { ACCEPTED: 'accept', EN_ROUTE: 'enRoute', ARRIVED: 'arrive', DECLINED: 'decline' }
+  for (const [status, targets] of Object.entries(legal)) {
+    assert.deepEqual([...C.DRIVER_ACTIONS[status].filter((a) => a !== 'complete')].sort(), targets.map((t) => toAction[t]).sort(), status)
+  }
+  assert.deepEqual(Object.keys(legal).sort(), ['ACCEPTED', 'ASSIGNED', 'EN_ROUTE'])      // the statuses a driver can move FROM
+  assert.deepEqual(C.DRIVER_ACTIONS.ARRIVED, ['complete'])       // only an ARRIVED assignment can be completed
+  assert.match(sql, /a\.status <> 'ARRIVED' then\s+return public\.fleet_fail\('INVALID_TRANSITION', 'Only an arrived/)
+})
+
+test('actions per status', () => {
+  assert.deepEqual(['ASSIGNED', 'ACCEPTED', 'EN_ROUTE', 'ARRIVED', 'COMPLETED', 'CANCELLED', 'DECLINED', undefined].map((status) => F.driverActionsFor({ status })),
+    [['accept', 'enRoute', 'decline'], ['enRoute', 'decline'], ['arrive'], ['complete'], [], [], [], []])
+  assert.deepEqual(['ASSIGNED', 'EN_ROUTE', 'ARRIVED', 'COMPLETED', 'DECLINED'].map(F.stepIndex), [0, 2, 3, 4, -1])
+})
+
+test('completion input check: positive weight, sane leftover, nothing about capacity', () => {
+  assert.deepEqual(F.checkCompletion({ actual: '175', leftover: '' }), { ok: true, errors: {}, actual: 175, leftover: 0 })
+  assert.equal(F.checkCompletion({ actual: '', leftover: '0' }).ok, false)
+  assert.ok(F.checkCompletion({ actual: '0', leftover: '0' }).errors.actual)
+  assert.ok(F.checkCompletion({ actual: '-5', leftover: '0' }).errors.actual)
+  assert.ok(F.checkCompletion({ actual: 'abc', leftover: '0' }).errors.actual)
+  assert.ok(F.checkCompletion({ actual: '100001', leftover: '0' }).errors.actual)
+  assert.ok(F.checkCompletion({ actual: '10', leftover: '-1' }).errors.leftover)
+  assert.ok(F.checkCompletion({ actual: '10', leftover: '5001' }).errors.leftover)
+  assert.equal(F.checkCompletion({ actual: '99999', leftover: '5000' }).ok, true)      // 99,999 kg is the form's business only if the server accepts it
+})
+
+test('after "does not fit" the suggested split keeps the total the driver collected', () => {
+  assert.deepEqual(F.splitForCapacity({ actual: '200', leftover: '0' }, 120), { actual: 120, leftover: 80 })
+  assert.deepEqual(F.splitForCapacity({ actual: '150', leftover: '30' }, 120), { actual: 120, leftover: 60 })
+  assert.deepEqual(F.splitForCapacity({ actual: '100', leftover: '0' }, 0), { actual: 0, leftover: 100 })
+  assert.deepEqual(F.splitForCapacity({ actual: '10.1', leftover: '0.2' }, 5.05), { actual: 5.05, leftover: 5.25 })
+})
+
+test('help request kinds that need a kilogram figure (mirrors the DB constraint)', () => {
+  assert.deepEqual(['EXTRA_WASTE', 'TRUCK_FULL', 'BREAKDOWN', 'OTHER'].map(F.assistanceNeedsKg), [true, true, false, false])
+  assert.ok(readFileSync(new URL('../../../supabase/migrations/002_member2_fleet_dispatch.sql', import.meta.url), 'utf8').includes("kind not in ('EXTRA_WASTE', 'TRUCK_FULL') or estimated_extra_kg is not null"))
+})
+
+test('completion message tells the driver what happened, including leftovers and replays', () => {
+  const text = F.completionMessage({ actual_kg: 120, truck: { available_capacity_kg: 80 }, leftover_request_id: 'DR-5100', idempotent_replay: false })
+  assert.equal(text, 'Collection recorded: 120 kg added to your truck. 80 kg free now. The office was asked to arrange the leftover (DR-5100).')
+  assert.ok(F.completionMessage({ actual_kg: 120, idempotent_replay: true }).includes('nothing was added twice'))
+})
+
+test('simulator results are described in words', () => {
+  assert.equal(F.describeSimResult({ outcome: 'MOVED', remaining_m: 1500 }), 'moved toward its job, 1.5 km to go')
+  assert.equal(F.describeSimResult({ outcome: 'HEARTBEAT', accepted: false }), 'reported its position (position refused by the server)')
+  assert.equal(F.describeSimResult({ outcome: 'SOMETHING_NEW' }), 'something new')
+})
+
+// ---------------------------------------------------------------- geolocation helpers
+const fix = (timestamp) => ({ coords: { latitude: 12.97, longitude: 77.64, accuracy: 8 }, timestamp })
+
+test('a phone fix becomes the API body; a clock in the future is clamped, never sent as future', () => {
+  const now = Date.parse('2026-12-20T10:00:00Z')
+  assert.deepEqual(toGpsBody(fix(now - 5000), now), { latitude: 12.97, longitude: 77.64, recorded_at: '2026-12-20T09:59:55.000Z', source: 'DRIVER_PHONE' })
+  assert.equal(toGpsBody(fix(now + 3600_000), now).recorded_at, '2026-12-20T10:00:00.000Z')
+  assert.equal(toGpsBody(fix(undefined), now).recorded_at, '2026-12-20T10:00:00.000Z')
+})
+
+test('sending is throttled to one per ten seconds', () => {
+  assert.equal(shouldSend(null, 1000), true)
+  assert.equal(shouldSend(1000, 10999), false)
+  assert.equal(shouldSend(1000, 11000), true)
+})
+
+test('geolocation errors map to plain words and the right state', () => {
+  assert.equal(describeGeoError(1).status, 'denied')
+  assert.match(describeGeoError(1).text, /blocked/)
+  assert.deepEqual([2, 3, 99, undefined].map((c) => describeGeoError(c).status), ['unavailable', 'timeout', 'error', 'error'])
+})
+
+test('geolocation support check: needs the API and a secure page', () => {
+  assert.equal(geoSupport({ geolocation: {} }, true).ok, true)
+  assert.match(geoSupport({}, true).reason, /cannot share location/)
+  assert.match(geoSupport({ geolocation: {} }, false).reason, /https/)
+  assert.equal(geoSupport(undefined, true).ok, false)
+})
+
+test('a parked phone gets a keepalive well before the 120 s GPS freshness limit', () => {
+  assert.ok(KEEPALIVE_MS <= 60000, 'keepalive must leave room inside the 120 s freshness window')
+  assert.equal(needsKeepalive(1000, 1000 + KEEPALIVE_MS - 1), false)
+  assert.equal(needsKeepalive(1000, 1000 + KEEPALIVE_MS), true)
+  assert.equal(needsKeepalive(null, 5000), true, 'nothing sent yet (or the last send failed)')
+})
+
+test('the job being worked on is listed first, otherwise the server order is kept', () => {
+  const t = (id, status) => ({ id, status })
+  const sorted = F.tasksInWorkOrder([t('a', 'ASSIGNED'), t('b', 'ASSIGNED'), t('c', 'ARRIVED'), t('d', 'EN_ROUTE'), t('e', 'ACCEPTED')])
+  assert.deepEqual(sorted.map((x) => x.id), ['c', 'd', 'e', 'a', 'b'])
+  const input = [t('a', 'ASSIGNED')]
+  F.tasksInWorkOrder(input)
+  assert.equal(input.length, 1, 'does not mutate its input')
 })
