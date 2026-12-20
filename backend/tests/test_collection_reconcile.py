@@ -466,3 +466,22 @@ def test_the_truck_refresh_does_not_trust_an_answer_about_another_complaint(clie
     fleet.requests[rid_of(db, cid)].update(truck=NEW_TRUCK, source_id="00000000-0000-0000-0000-000000000099")
     assert callback(client, db, cid, "IN_PROGRESS").status_code == 200
     assert row(db, cid)["assigned_truck_id"] == OLD_TRUCK and not audit(db, "DISPATCH_TRUCK_RECONCILED")
+
+
+# ================================================================ a client that cannot read the status never vouches for a report
+@pytest.mark.parametrize("kind", ["no-get-status", "unexpected-error"])
+def test_a_dispatch_client_that_cannot_read_the_status_is_a_retryable_refusal_not_a_500(client, db, fleet, kind):
+    cid = reassigned(client, db, fleet)
+    fleet.start(rid_of(db, cid))
+    if kind == "no-get-status":
+        class Silent:                                                    # e.g. a recording stand-in with only the write calls
+            is_mock = False
+        app.dependency_overrides[get_dispatch_client] = lambda: Silent()
+    else:
+        def boom(request_id):
+            raise RuntimeError("socket exploded with a secret in its text")
+        fleet.get_status = boom
+    before = seen(db, cid)
+    response = callback(client, db, cid, "IN_PROGRESS")
+    assert response.status_code == 409 and response.json()["code"] == "FLEET_STATUS_UNAVAILABLE"
+    assert "secret" not in response.text and seen(db, cid) == before

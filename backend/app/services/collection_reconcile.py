@@ -60,13 +60,19 @@ def decide(dispatcher, complaint: dict, update_status: str, request_id: str) -> 
     generic = f"This complaint is {status} and has no approved truck, so a collection report cannot be applied"
     if getattr(dispatcher, "is_mock", True) or request_id.startswith("MOCK-"):
         return _refuse("not_assigned", generic)                       # the sample client knows nothing: never adopt on its word
+    unavailable = ("The fleet service could not be asked to confirm this collection, so the report was not applied. "
+                   "Try again later")
+    if not callable(getattr(dispatcher, "get_status", None)):
+        return _refuse("fleet_status_unavailable", unavailable, {"code": "NO_STATUS_READ"}, code="FLEET_STATUS_UNAVAILABLE")
     try:
         body = dispatcher.get_status(request_id)
         info = {**interpret_fleet_status(body), **interpret_fleet_identity(body)}
     except DispatchError as error:
-        return _refuse("fleet_status_unavailable",
-                       "The fleet service could not be asked to confirm this collection, so the report was not applied. Try again later",
+        return _refuse("fleet_status_unavailable", unavailable,
                        {"code": error.code, "kind": error.kind, "upstream_status": error.upstream_status}, code="FLEET_STATUS_UNAVAILABLE")
+    except Exception:                                                  # an odd client must never turn a retryable report into a 500
+        log.exception("unexpected error while reading the fleet status")
+        return _refuse("fleet_status_unavailable", unavailable, {"code": "UNEXPECTED"}, code="FLEET_STATUS_UNAVAILABLE")
 
     # 1. the fleet's request is the one the callback names, and it is THIS complaint's
     if info["request_id"] != request_id or info["source"] != "CITIZEN_COMPLAINT" or info["source_id"] != complaint["id"]:
