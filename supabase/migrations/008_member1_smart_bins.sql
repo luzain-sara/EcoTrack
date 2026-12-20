@@ -3,8 +3,9 @@
 -- Migration 008.   NOT APPLIED to any shared Supabase project.
 --
 -- NUMBERING (coordinate with Luzain before anything is applied): 005 = Member 3 dispatch sync, 006 = Member 2 cancel guard,
--- 007 = RESERVED for Member 2's Phase 6B (not pushed when this was written). 008 is the next free number. This file depends
--- ONLY on 001 (public.profiles and public.set_updated_at), so it can be applied before or after 002-007 in any order.
+-- 007 = Member 2's Phase 6B (007_member2_quote_guard_and_callback_recovery.sql, pushed on feature/truck-dispatch). 008 is the next free
+-- number. This file depends ONLY on 001 (public.profiles and public.set_updated_at), so it can be applied before or after 002-007
+-- in any order.
 --
 -- ADDITIVE ONLY: four new tables, their indexes, grants and one trigger. It edits no earlier migration, no existing table
 -- and no existing function. Re-runnable (everything is "if not exists" / guarded). All four tables are backend-only: the
