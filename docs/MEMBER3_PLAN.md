@@ -86,10 +86,10 @@ supabase/           migrations/ and tests/
 ### Tested locally (no real database)
 | What | How |
 |---|---|
-| API rules, permissions, lifecycle, uploads, incidents, notifications | `backend` → `pytest` (fake Supabase) — 262 tests (41 original + dispatch client, flow, cancellation, and 118 for the final corrections: pre-check, authoritative 409, eligibility reasons, reassignment, stale callbacks, run for both the pushed and the additive status shape) + 41 integration tests that run only once Member 2's `app.fleet` is merged (skipped here) |
+| API rules, permissions, lifecycle, uploads, incidents, notifications | `backend` → `pytest` (fake Supabase) — 266 tests (41 original + dispatch client, flow, cancellation, and 122 for the final corrections: pre-check, authoritative 409, eligibility reasons, reassignment, stale callbacks, run for both the pushed and the additive status shape) + 41 integration tests that run only once Member 2's `app.fleet` is merged (skipped here) |
 | Migration, sign-up trigger, Row Level Security, grants | `supabase/tests` → `npm test` (PGlite, stand-in for Supabase's auth/storage schemas) — 50 tests (22 for 001, 28 for migration 005 incl. the reassignment write) |
 | Every page renders; roles are blocked from other roles' pages | `frontend` → `npm test` — 61 tests (31 new: dispatch errors, single-flight, expired/no-truck/refused/reassigned states, cancellation banners, fleet checks); `npm run lint` clean; production build OK (with placeholder `VITE_SUPABASE_*`, otherwise Vite compiles an empty app) |
-| Scratch merge with `feature/truck-dispatch` @ `8f4dc7d` | throwaway worktree: backend 595, database 258, frontend 125 pass, lint and build clean (three stub signatures in her tests and the `package.json` merge conflict patched in the scratch copy only) |
+| Scratch merge with `feature/truck-dispatch` @ `8f4dc7d` | throwaway worktree: backend 599, database 258, frontend 125 pass (three-way trial incl. Vaishnavi's dashboard: see INTEGRATION_GUIDE), lint and build clean (three stub signatures in her tests and the `package.json` merge conflict patched in the scratch copy only) |
 
 ### Tested on the real shared Supabase project (2026-12-19)
 Run with `backend` → `python -m scripts.e2e_real_supabase` against a running backend (162 checks):
@@ -166,6 +166,12 @@ browser inserts are denied, and a Realtime `INSERT` on `notifications` reached t
 - [ ] GPS ("Use my current location") — needs a real device / permission prompt
 - [ ] Phone browsers (only a 390 px viewport was checked)
 - [ ] Supabase "Leaked password protection" is off (Pro plan only)
+
+### Three-way integration status (2026-12-20)
+- Luzain's Phase 6A (transactional guard, additive fields, scheduler, migration 006) is **not on `origin/feature/truck-dispatch`** (still `8f4dc7d`).
+- Vaishnavi's `feature/municipal-dashboard` (`7d78353`) is a frontend-only dashboard on sample data: no bin API, no login, no calls to our API.
+- Merged trial: no duplicate routes, migrations 001-005 apply in order, all local suites pass once her dashboard is lazy-loaded. No hosted test could be run (no connector permission, migrations unconfirmed).
+- Out-of-order `IN_PROGRESS` after `COLLECTED` is now acknowledged instead of retried.
 
 ### Needs teammates
 - [ ] Member 2: dispatch API per [API.md](API.md), then set `DISPATCH_API_URL`

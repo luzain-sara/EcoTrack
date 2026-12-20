@@ -566,3 +566,23 @@ def test_officers_only(client, db, fleet):
     assert client.post(f"/api/complaints/{cid}/dispatch/reconcile").status_code == 401
     assert client.post(f"/api/complaints/{cid}/dispatch/reconcile", headers={"X-Integration-Key": INTEGRATION_KEY}).status_code == 401
     assert status_of(db, cid) == "ASSIGNED"
+
+
+# ================================================================ late / repeated / out-of-order callbacks
+def test_a_late_in_progress_after_collected_is_acknowledged_and_ignored_not_retried_forever(client, db, fleet):
+    cid = assigned(client)
+    assert callback(client, db, cid, "IN_PROGRESS").status_code == 200
+    assert callback(client, db, cid, "COLLECTED").status_code == 200 and status_of(db, cid) == "RESOLVED"
+    late = callback(client, db, cid, "IN_PROGRESS")                        # a 409 here would be retried and parked by their sender
+    assert late.status_code == 200 and late.json() == {"status": "RESOLVED", "ignored": True}
+    assert status_of(db, cid) == "RESOLVED" and len(history(db, cid, "RESOLVED")) == 1
+    assert audit(db, "COLLECTION_STATUS_IGNORED")[-1]["details"]["reason"] == "superseded"
+    assert callback(client, db, cid, "COLLECTED").status_code == 200       # a repeat of the final report is still harmless
+    assert len(history(db, cid, "RESOLVED")) == 1 and len([n for n in notifications_for(db, cid) if n["title"] == "Complaint resolved"]) == 1
+
+
+def test_collected_without_a_prior_in_progress_and_repeated_reports_end_in_one_resolution(client, db, fleet):
+    cid = assigned(client)
+    for status in ("COLLECTED", "COLLECTED", "IN_PROGRESS", "COLLECTED"):
+        assert callback(client, db, cid, status).status_code == 200
+    assert status_of(db, cid) == "RESOLVED" and len(history(db, cid, "RESOLVED")) == 1 and len(history(db, cid, "IN_PROGRESS")) == 1

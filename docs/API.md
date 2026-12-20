@@ -233,6 +233,7 @@ Repeating a call is harmless. Callback replies once a complaint is being or has 
 | complaint `REJECTED`/`DUPLICATE` and the fleet confirmed the cancel | 200 `{"status":"CANCELLED","ignored":true}`, nothing changes |
 | complaint `REJECTED`/`DUPLICATE`, cancel never confirmed | 409 `COMPLAINT_CANCELLED` (Member 2 should keep retrying only until its cancel is applied) |
 | a cancellation is `PENDING` or unfinished | 409 `CANCELLATION_IN_PROGRESS` (retried by Member 2's sender) |
+| `IN_PROGRESS` report arrives after the complaint is already `RESOLVED` (out of order / crossed a retry) | 200 `{"status":"RESOLVED","ignored":true}`, audit `COLLECTION_STATUS_IGNORED` (`reason: superseded`). A 409 would be retried by Member 2's sender and finally parked as a failure |
 | complaint `SUBMITTED`/`UNDER_REVIEW`/`VERIFIED` (never approved, **or the truck was withdrawn**) | 409 `COMPLAINT_NOT_ASSIGNED`, audit `COLLECTION_STATUS_REFUSED`; never applied. Retried by their sender; accepted once a new truck is approved |
 
 A cancelled complaint never returns to `ASSIGNED`/`IN_PROGRESS`/`RESOLVED` through a callback.

@@ -241,10 +241,10 @@ def test_the_cancel_precheck_reads_their_real_status_route_and_stops_a_collectio
     approved_ok(sdb)
     client.post(f"/api/complaints/{cid}/dispatch/approve", headers=ADMIN)
     row["status"] = "IN_PROGRESS"                                                       # the driver is en route; the complaint has not heard yet
-    cancels = len([n for n, _ in sdb.calls if n == "fleet_cancel_request"])
+    cancels = len([n for n, _ in sdb.calls if n.startswith("fleet_cancel_request")])    # either RPC name
     response = client.post(f"/api/complaints/{cid}/verify", headers=ADMIN, json={"decision": "REJECTED", "note": "x"})
     assert response.status_code == 409 and response.json()["code"] == "REQUEST_IN_PROGRESS"
-    assert len([n for n, _ in sdb.calls if n == "fleet_cancel_request"]) == cancels      # their cancel was never called
+    assert len([n for n, _ in sdb.calls if n.startswith("fleet_cancel_request")]) == cancels      # their cancel was never called
     assert complaint_row(sdb, cid)["status"] == "ASSIGNED" and complaint_row(sdb, cid)["dispatch_cancel_status"] is None
 
 

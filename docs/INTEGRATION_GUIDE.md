@@ -276,6 +276,59 @@ signatures above and the `package.json` conflict patched in the scratch copy onl
 frontend 125 passed, lint clean, production build compiles with placeholder public values. Hosted contract checks were **not** re-run
 (no hosted deployment of the new code exists; nothing was applied to or run against the shared Supabase project).
 
+## Three-way integration trial (2026-12-20, after both teammates reported "pushed")
+
+**What is actually on the remote** (`git fetch --all`, nothing assumed):
+
+| Member | Branch | Commit | Contents |
+|---|---|---|---|
+| 3 (Rachana) | `rach-m3` | this branch | citizen portal, complaints, incidents, dispatch client, migrations 001 + 005 |
+| 2 (Luzain) | `feature/truck-dispatch` | `8f4dc7d` (unchanged since the previous round) | fleet, dispatch engine, dashboard, migrations 002-004 |
+| 1 (Vaishnavi) | `feature/municipal-dashboard` | `7d78353` (one commit on `main`) | **frontend only**: 16 files, one 186-line `App.jsx` dashboard with hard-coded sample data |
+
+**Luzain's Phase 6A is not on the remote.** `fleet_cancel_request_guarded`, `REQUEST_IN_PROGRESS`, `assignment_status`, the retry scheduler and the
+"973 tests" cannot be found on `origin/feature/truck-dispatch` (grep of the whole tree). Everything below about her code is therefore against `8f4dc7d`;
+her guard, the additive fields, the scheduler and migration 006 are still **mock-tested only** on our side. Her notes say she changed six RPC references and a docstring in
+`backend/tests/test_integration_member2_real_routes.py`; that file lives on **our** branch, so expect a merge conflict there when she pushes: keep her six
+renames. Our two tests added in that file now count `fleet_cancel_request*` by prefix, so they pass with either RPC name and need no change.
+
+**Vaishnavi's branch** is not an integration with us yet. There is no backend, no bin API (`GET /api/bins/{id}`), no `BIN_API_URL`/`BIN_API_KEY` use, no
+login, no call to `GET /api/admin/complaints`, no Supabase client. Her "Citizen Complaints" page is local React state over four invented complaints (`CMP-1024`...,
+statuses Open/In Progress/Resolved), which does not match our eight statuses and would bypass the official workflow if used as it is. Her bin ids (`IND-001`, `ULS-002`) are compatible
+with our free-text `complaints.bin_id` (upper-cased, up to 40 characters); the sample bin directory behind `BIN_API_URL` still has to exist for the complaint page to show a real bin.
+Needed from her: either a small API (`GET /api/bins/{bin_id}` -> `{bin_id, label, area, latitude, longitude, fill_level_percent, weight_kg, last_updated}`, header `X-Integration-Key`)
+or agreement that the bin card stays on our mock; and a decision that her dashboard becomes a page inside the shared app (below), not a second app.
+
+**Merge conflicts found** (scratch worktree = our commit + Luzain `8f4dc7d` + Vaishnavi `7d78353`; nothing pushed, no branch of theirs touched):
+
+| Files | Cause | Proposed resolution (used in the scratch copy) |
+|---|---|---|
+| `supabase/tests/package.json` (Luzain) | both changed the `test` script | one script listing all five test files: `migration dispatch_sync fleet fleet_ops fleet_engine` |
+| `frontend/package.json`, `package-lock.json`, `index.html`, `src/App.jsx`, `src/index.css`, `vite.config.js`, `README.md` (Vaishnavi) | add/add: both created the same frontend app | keep the shared shell (ours + Luzain's); her dashboard moves to `frontend/src/pages/municipal/MunicipalDashboard.jsx` with her CSS beside it, mounted at an admin-only `/municipal` route and a nav link; add her `lucide-react` and `recharts` dependencies |
+| Luzain's `approve(self, request_id)` test stubs (3 places) | our adapter passes `truck_id`, `recommendation_version` | she adds `truck_id=None, recommendation_version=None` (still needed) |
+
+**Cross-module problems the trial found**
+1. Her dashboard imports Leaflet at module load, which crashes server-side rendering: 90 of 125 frontend tests failed. Loading it with `React.lazy` + `Suspense` fixes that (125/125) and keeps its 508 kB out of the main bundle (main 795 kB instead of 1.3 MB).
+2. Her stylesheet is global and contains bare `table/thead/th/td` rules. No other page in our app or Luzain's has a table today, so nothing is restyled yet; scope them under her wrapper class before anyone adds one.
+3. Her `oxlint` reports unused imports (`Filter`, `Download`, `Phone`, `CalendarCheck`, `RefreshCw`): warnings only, exit 0.
+4. Her dashboard has no role check of its own; inside the shared app it sits behind `ProtectedRoute roles={['admin']}`. Verified: admin gets the route and nav link, citizen and driver are blocked, visitors are sent to login.
+
+**Backend startup and routes (merged app):** imports cleanly, 58 API operations, **no duplicate (method, path)**, disjoint prefixes
+(ours: `users complaints admin incidents notifications integrations bins`; Luzain's: `dispatch fleet driver`). `.env.example` merges without duplicate keys;
+the three secrets stay separate (`DISPATCH_API_KEY` ours to hers, `INTEGRATION_API_KEY` hers to ours, `FLEET_MEMBER1_KEY` for Member 1 to hers).
+Luzain's code has no scheduler in `8f4dc7d`: callbacks are retried by background tasks after driver actions and by `POST /api/dispatch/callbacks/retry`.
+
+**Migration order (verified on a throwaway PGlite Postgres, never on the shared project):** `001 -> 002 -> 003 -> 004 -> 005`, and also `001 -> 005 -> 002 -> 003 -> 004`; re-running
+005 afterwards is harmless. 005 only needs `complaints` (001). There is no 006 in any branch, so the order for Luzain's 006 cannot be checked; it must come after 003/004.
+Whether 005 or 006 are applied to `urhrlenxavrdiwkkrecv` could **not** be checked: the Supabase connector answers "no permission" for that project (same as before), so no hosted verification and no hosted workflow test was run.
+
+**Callback hardening found in this trial (our fix):** an `IN_PROGRESS` report that arrives after `COLLECTED` used to get a code-less 409, which her sender retries until it parks the callback as failing.
+It is now acknowledged (200 `ignored`, audited `superseded`). Repeated reports and `COLLECTED` without a prior `IN_PROGRESS` were already harmless (tests added).
+
+**Combined local results (scratch trial, Luzain `8f4dc7d` + Vaishnavi `7d78353` + ours):** backend 599 passed, database 258 passed, frontend 125 passed
+(+4 scratch-only route/role checks), lint exit 0, production build compiles (placeholder public values). **These are local, in-process and mock-database tests; none of them is a hosted integration test.**
+Phase 6 (the 16-step workflow on the shared project) was **not run**: it needs migrations 005/006 confirmed on the shared project, Luzain's guard on the remote, and Member 1's API.
+
 ## Joint checklist before the final demo
 - [ ] `git fetch --all`; compare table names in the Supabase schema with the migration (query in
       [SUPABASE_SETUP.md](SUPABASE_SETUP.md) step 2).
@@ -285,5 +338,7 @@ frontend 125 passed, lint clean, production build compiles with placeholder publ
 - [ ] Run `python backend/scripts/e2e_real_supabase.py` after merging: it should still print 162 PASS (its dispatch steps need migration 005 applied).
 - [ ] Run `cd supabase/tests && npm test` after any new migration (50 tests here incl. migration 005; 258 merged with Member 2's).
 - [ ] Apply migration 005 (agreed with Member 2), then a real two-service run: recommend, approve, reject -> `/cancel` -> callback ignored.
+- [ ] Vaishnavi: bin API (or confirm the mock stays) and her dashboard mounted as `/municipal` inside the shared app (lazy-loaded); scope her global `table` CSS.
+- [ ] Luzain: push Phase 6A (guard, additive fields, scheduler, migration 006); keep her six `fleet_cancel_request_guarded` renames in `test_integration_member2_real_routes.py`.
 - [ ] Real run of the final corrections once her guard and fields are pushed: driver EN_ROUTE -> reject answers 409 `REQUEST_IN_PROGRESS` and the truck keeps going; fleet admin cancels an assignment -> *Check fleet status* returns the complaint to Verified -> *Request a new truck* -> approve -> callbacks resume.
 - [ ] Merging into `main` happens only after all three members agree.

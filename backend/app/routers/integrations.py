@@ -67,6 +67,12 @@ def collection_status(update: CollectionStatusUpdate, db=Depends(get_db)):
             "code": "COMPLAINT_NOT_ASSIGNED"})
 
     target = "IN_PROGRESS" if update.status == "IN_PROGRESS" else "RESOLVED"
+    if target == "IN_PROGRESS" and complaint["status"] == "RESOLVED":
+        # An older report arriving after COLLECTED (out of order / a retry that crossed the final one). The complaint is
+        # already past it, so acknowledge: a 409 would be retried by the sender and finally parked as a failure.
+        events.audit(db, None, "COLLECTION_STATUS_IGNORED", "complaint", complaint["id"],
+                     {**details, "reason": "superseded", "complaint_status": complaint["status"]})
+        return {"status": "RESOLVED", "ignored": True}
     if complaint["status"] == target:
         return {"status": target}  # repeated call: nothing to do
     # A driver may report COLLECTED without reporting IN_PROGRESS first
