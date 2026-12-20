@@ -32,6 +32,8 @@ PARAMS: dict[str, tuple[str, ...]] = {
     "fleet_ack_callback": ("p_request", "p_sent", "p_delivered"),
     "fleet_save_recommendation": ("p_request", "p_snapshot", "p_truck_code", "p_quote"),
     "fleet_callback_giveup": ("p_request", "p_sent", "p_code"),
+    "fleet_approve_quoted": ("p_request", "p_truck_code", "p_expected_version", "p_actor", "p_actor_kind", "p_asserted_by",
+                             "p_stale_s", "p_max_active"),
 }
 
 # business code (from the SQL functions) -> HTTP status. Anything unlisted is a 500 (and a test fails).
@@ -40,7 +42,7 @@ CODE_STATUS: dict[str, int] = {
     "VALIDATION_ERROR": 422, "INVALID_COORDINATES": 422, "TIMESTAMP_IN_FUTURE": 422, "NOT_A_DRIVER": 422,
     "APPROVAL_VIA_SOURCE_REQUIRED": 403,
     "DUPLICATE_TRUCK": 409, "ALREADY_ASSIGNED": 409, "REQUEST_NOT_APPROVABLE": 409, "TRUCK_NOT_ELIGIBLE": 409,
-    "INSUFFICIENT_CAPACITY": 409, "INVALID_TRANSITION": 409, "LOAD_EXCEEDS_CAPACITY": 409,
+    "INSUFFICIENT_CAPACITY": 409, "NO_RECOMMENDATION": 409, "STALE_RECOMMENDATION": 409, "INVALID_TRANSITION": 409, "LOAD_EXCEEDS_CAPACITY": 409,
     "CAPACITY_BELOW_COMMITMENTS": 409, "DRIVER_ALREADY_ASSIGNED": 409, "TRUCK_HAS_ACTIVE_ASSIGNMENTS": 409,
     "REQUEST_ALREADY_COLLECTED": 409, "TRY_AGAIN": 409, "CONFLICT": 409,
 }

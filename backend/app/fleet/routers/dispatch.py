@@ -170,28 +170,20 @@ def get_request(request_id: str, caller: Caller = Depends(caller_dep), db=Depend
 @router.post("/requests/{request_id}/approve")
 def approve_request(request_id: str, body: ApproveBody | None = Body(None), caller: Caller = Depends(caller_dep),
                     db=Depends(get_db)):
-    """Member 3 calls this with NO body. Without an explicit truck it uses the truck that was quoted
-    (none exists until the Phase 3 recommendation engine), otherwise 409 NO_RECOMMENDATION."""
+    """Member 3 calls this with NO body: the truck QUOTED to them is reserved (resolved in SQL under the request
+    lock), otherwise 409 NO_RECOMMENDATION. An explicit truck_id lets staff pick a listed alternative."""
     row = _scoped_request(db, caller, request_id)
     body = body or ApproveBody()
-    code = body.truck_id
-    if code is None:
-        if not row.get("quoted_truck_id"):
-            raise FleetError(409, "NO_RECOMMENDATION", "No truck has been recommended for this request yet")
-        trucks = db.table("fleet_trucks").select("truck_code").eq("id", row["quoted_truck_id"]).execute().data or []
-        if not trucks:
-            raise FleetError(409, "NO_RECOMMENDATION", "The recommended truck no longer exists")
-        code = trucks[0]["truck_code"]
-    if body.recommendation_version is not None and body.recommendation_version != row.get("recommendation_version", 0):
-        raise FleetError(409, "STALE_RECOMMENDATION", "The recommendation changed after it was shown; review it again",
-                         {"current_version": row.get("recommendation_version", 0)})
     actor, actor_kind = _actor(caller)
     settings = get_fleet_settings()
     asserted = body.approved_by or ('dispatcher' if caller.user else caller.integration.scope)   # no personal names
+    # Which truck (the quote when none is named) and the recommendation-version check are decided INSIDE the
+    # database transaction, under the request's row lock: no read-then-approve race on the quote.
     result = rpc.call(
-        db, "fleet_approve_assignment", request=row["id"], truck_code=code, actor=actor, actor_kind=actor_kind,
-        asserted_by=asserted, stale_s=settings.gps_stale_after_seconds, max_active=settings.max_active_assignments)
-    return {"request_id": row["public_id"], "status": result["request"]["status"], "truck_id": code,
+        db, "fleet_approve_quoted", request=row["id"], truck_code=body.truck_id,
+        expected_version=body.recommendation_version, actor=actor, actor_kind=actor_kind, asserted_by=asserted,
+        stale_s=settings.gps_stale_after_seconds, max_active=settings.max_active_assignments)
+    return {"request_id": row["public_id"], "status": result["request"]["status"], "truck_id": result["truck"]["truck_id"],
             "assignment_id": result["assignment"]["id"], "reserved_kg": result["assignment"]["reserved_kg"],
             "idempotent_replay": bool(result.get("idempotent_replay"))}
 

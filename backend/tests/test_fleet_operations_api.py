@@ -137,7 +137,7 @@ def test_member3_create_payload_is_accepted_and_no_eligible_truck_is_an_explicit
     assert sent["p_source"] == "CITIZEN_COMPLAINT" and sent["p_source_id"] == "complaint-1"
     assert sent["p_estimated_kg"] == 200 and sent["p_estimated_kg_source"] == "CATEGORY_DEFAULT"
     assert sent["p_actor_kind"] == "INTEGRATION"
-    assert not any(n == "fleet_approve_assignment" for n, _ in sdb.calls)            # creating never reserves
+    assert not any(n == "fleet_approve_quoted" for n, _ in sdb.calls)            # creating never reserves
 
 
 def test_a_provided_estimate_is_used_and_labelled(client, sdb):
@@ -196,28 +196,30 @@ def put_request(sdb, source="CITIZEN_COMPLAINT", **kw):
 
 def test_approve_without_a_body_and_without_a_recommendation_is_refused_cleanly(client, sdb):
     put_request(sdb)
+    sdb.script("fleet_approve_quoted", {"ok": False, "code": "NO_RECOMMENDATION", "message": "No truck has been recommended for this request yet"})
     response = client.post("/api/dispatch/requests/DR-5001/approve", headers=key(M3_KEY))
     assert response.status_code == 409 and response.json()["code"] == "NO_RECOMMENDATION"
-    assert sdb.calls == []
+    assert sdb.last("fleet_approve_quoted")["p_truck_code"] is None          # the database decides, under the lock
 
 
 def test_approve_without_a_body_uses_the_quoted_truck(client, sdb):
     truck_id = str(uuid.uuid4())
     sdb.rows("fleet_trucks").append({"id": truck_id, "truck_code": "TR-002"})
     req = put_request(sdb, quoted_truck_id=truck_id)
-    sdb.script("fleet_approve_assignment", {"ok": True, "idempotent_replay": False, "request": {"status": "ASSIGNED"},
-                                            "assignment": {"id": A_UUID, "reserved_kg": 50}})
+    sdb.script("fleet_approve_quoted", {"ok": True, "idempotent_replay": False, "request": {"status": "ASSIGNED"},
+                                            "truck": {"truck_id": "TR-002"}, "assignment": {"id": A_UUID, "reserved_kg": 50}})
     response = client.post("/api/dispatch/requests/DR-5001/approve", headers=key(M3_KEY))
     assert response.status_code == 200, response.text
     assert response.json()["truck_id"] == "TR-002" and response.json()["reserved_kg"] == 50
-    sent = sdb.last("fleet_approve_assignment")
-    assert (sent["p_request"], sent["p_truck_code"]) == (req["id"], "TR-002")
+    sent = sdb.last("fleet_approve_quoted")
+    # the quote is NEVER resolved in Python (that was a read-then-approve race): the SQL reads it under the row lock
+    assert (sent["p_request"], sent["p_truck_code"], sent["p_expected_version"]) == (req["id"], None, None)
     assert (sent["p_actor"], sent["p_actor_kind"], sent["p_asserted_by"]) == (None, "INTEGRATION", "complaints")
 
 
 def test_approval_failures_map_to_http_errors_with_details(client, sdb):
     put_request(sdb)
-    sdb.script("fleet_approve_assignment", {"ok": False, "code": "TRUCK_NOT_ELIGIBLE", "message": "not eligible",
+    sdb.script("fleet_approve_quoted", {"ok": False, "code": "TRUCK_NOT_ELIGIBLE", "message": "not eligible",
                                             "extra": {"reasons": [{"code": "GPS_NOT_FRESH", "message": "x"}]}})
     response = client.post("/api/dispatch/requests/DR-5001/approve", json={"truck_id": "TR-001"}, headers=key(M3_KEY))
     assert response.status_code == 409 and response.json()["code"] == "TRUCK_NOT_ELIGIBLE"
@@ -226,10 +228,10 @@ def test_approval_failures_map_to_http_errors_with_details(client, sdb):
 
 def test_an_admin_clicking_approve_on_a_complaint_is_left_to_the_database_rule(client, sdb):
     put_request(sdb)
-    sdb.script("fleet_approve_assignment", {"ok": False, "code": "APPROVAL_VIA_SOURCE_REQUIRED", "message": "use the complaint page"})
+    sdb.script("fleet_approve_quoted", {"ok": False, "code": "APPROVAL_VIA_SOURCE_REQUIRED", "message": "use the complaint page"})
     response = client.post("/api/dispatch/requests/DR-5001/approve", json={"truck_id": "TR-001"}, headers=auth("admin"))
     assert response.status_code == 403 and response.json()["code"] == "APPROVAL_VIA_SOURCE_REQUIRED"
-    assert sdb.last("fleet_approve_assignment")["p_actor_kind"] == "USER"
+    assert sdb.last("fleet_approve_quoted")["p_actor_kind"] == "USER"
 
 
 def test_a_key_cannot_reach_another_sources_requests(client, sdb):

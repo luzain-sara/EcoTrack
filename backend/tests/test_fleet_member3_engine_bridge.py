@@ -40,8 +40,8 @@ def flow(client, sdb, monkeypatch):
             return response.json()
 
         def approve(self, request_id):          # body-less, exactly like their HttpDispatchClient
-            sdb.script("fleet_approve_assignment", {"ok": True, "idempotent_replay": False, "request": {"status": "ASSIGNED"},
-                                                    "assignment": {"id": str(uuid.uuid4()), "reserved_kg": 180}})
+            sdb.script("fleet_approve_quoted", {"ok": True, "idempotent_replay": False, "request": {"status": "ASSIGNED"},
+                                                    "truck": {"truck_id": "TR-002"}, "assignment": {"id": str(uuid.uuid4()), "reserved_kg": 180}})
             response = client.post(f"/api/dispatch/requests/{request_id}/approve", headers=key(M3_KEY))
             assert response.status_code == 200, response.text
             return response.json()
@@ -67,8 +67,8 @@ def test_their_real_body_less_approve_reserves_exactly_the_quoted_truck_and_assi
     client.post(f"/api/complaints/{flow['cid']}/dispatch", headers=auth("admin"))
     approved = client.post(f"/api/complaints/{flow['cid']}/dispatch/approve", headers=auth("admin"))
     assert approved.status_code == 200, approved.text
-    assert sdb.last("fleet_approve_assignment")["p_truck_code"] == "TR-002"
-    assert sdb.last("fleet_approve_assignment")["p_actor_kind"] == "INTEGRATION"
+    assert sdb.last("fleet_approve_quoted")["p_truck_code"] is None          # body-less: the DB reserves the quoted truck
+    assert sdb.last("fleet_approve_quoted")["p_actor_kind"] == "INTEGRATION"
     assert client.get(f"/api/complaints/{flow['cid']}", headers=auth("asha")).json()["status"] == "ASSIGNED"
 
 
@@ -81,7 +81,7 @@ def test_a_failed_approval_is_a_visible_409_on_their_side_and_leaves_the_complai
         is_mock = False
 
         def approve(self, request_id):
-            sdb.script("fleet_approve_assignment", {"ok": False, "code": "INSUFFICIENT_CAPACITY", "message": "no room", "extra": {}})
+            sdb.script("fleet_approve_quoted", {"ok": False, "code": "INSUFFICIENT_CAPACITY", "message": "no room", "extra": {}})
             response = client.post(f"/api/dispatch/requests/{request_id}/approve", headers=key(M3_KEY))
             assert response.status_code == 409 and response.json()["code"] == "INSUFFICIENT_CAPACITY"
             raise RuntimeError("upstream refused")          # what their HttpDispatchClient does for non-2xx
@@ -149,13 +149,13 @@ def test_an_additional_collection_child_never_disturbs_the_parent_assignment(cli
     refreshed = client.post("/api/dispatch/requests/DR-5002/recommendation", headers=auth("admin"))
     assert refreshed.status_code == 200 and refreshed.json()["recommended_truck"]["truck_id"] in {"TR-001", "TR-002", "TR-003"}
     assert sdb.last("fleet_save_recommendation")["p_quote"] is False and state["quoted"] is None
-    sdb.script("fleet_approve_assignment", {"ok": True, "idempotent_replay": False, "request": {"status": "ASSIGNED"},
-                                            "assignment": {"id": "child-a", "reserved_kg": 40}})
+    sdb.script("fleet_approve_quoted", {"ok": True, "idempotent_replay": False, "request": {"status": "ASSIGNED"},
+                                            "truck": {"truck_id": "TR-002"}, "assignment": {"id": "child-a", "reserved_kg": 40}})
     approved = client.post("/api/dispatch/requests/DR-5002/approve", headers=auth("admin"), json={"truck_id": "TR-003"})
-    assert approved.status_code == 200 and sdb.last("fleet_approve_assignment")["p_request"] == child["id"]
-    assert sdb.last("fleet_approve_assignment")["p_truck_code"] == "TR-003"
+    assert approved.status_code == 200 and sdb.last("fleet_approve_quoted")["p_request"] == child["id"]
+    assert sdb.last("fleet_approve_quoted")["p_truck_code"] == "TR-003"
     # nothing in this flow touched the parent
     assert [a for a in sdb.rows("fleet_assignments") if a["id"] == "parent-a"][0] == {"id": "parent-a", "request_id": parent["id"], "truck_id": "t-TR-003",
                                                 "status": "ACCEPTED", "reserved_kg": 180}
-    assert all(p["p_request"] != parent["id"] for n, p in sdb.calls if n in ("fleet_approve_assignment", "fleet_cancel_request", "fleet_cancel_assignment"))
+    assert all(p["p_request"] != parent["id"] for n, p in sdb.calls if n in ("fleet_approve_quoted", "fleet_cancel_request", "fleet_cancel_assignment"))
     assert not [n for n, _ in sdb.calls if n in ("fleet_cancel_assignment", "fleet_cancel_request")]

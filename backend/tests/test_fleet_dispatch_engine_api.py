@@ -225,25 +225,25 @@ def put_quoted(sdb, truck_code="TR-002", version=1, **kw):
 
 def test_a_body_less_approve_reserves_only_the_quoted_truck(client, sdb):
     row = put_quoted(sdb)
-    sdb.script("fleet_approve_assignment", {"ok": True, "idempotent_replay": False, "request": {"status": "ASSIGNED"},
-                                            "assignment": {"id": "a1", "reserved_kg": 180}})
+    sdb.script("fleet_approve_quoted", {"ok": True, "idempotent_replay": False, "request": {"status": "ASSIGNED"},
+                                            "truck": {"truck_id": "TR-002"}, "assignment": {"id": "a1", "reserved_kg": 180}})
     assert client.post("/api/dispatch/requests/DR-5001/approve", headers=key(M3_KEY)).status_code == 200
-    assert sdb.last("fleet_approve_assignment")["p_truck_code"] == "TR-002"
+    assert sdb.last("fleet_approve_quoted")["p_truck_code"] is None          # resolved in SQL under the request lock
 
 
 def test_capacity_changed_before_approval_is_a_409_and_no_other_truck_is_substituted(client, sdb):
     put_quoted(sdb)
     sdb.rows("fleet_trucks").append({"id": "t-TR-003", "truck_code": "TR-003"})          # a perfectly good alternative exists
-    sdb.script("fleet_approve_assignment", {"ok": False, "code": "INSUFFICIENT_CAPACITY", "message": "The truck does not have enough free capacity",
+    sdb.script("fleet_approve_quoted", {"ok": False, "code": "INSUFFICIENT_CAPACITY", "message": "The truck does not have enough free capacity",
                                             "extra": {"available_kg": 20, "required_kg": 180}})
     r = client.post("/api/dispatch/requests/DR-5001/approve", headers=key(M3_KEY))
     assert r.status_code == 409 and r.json()["code"] == "INSUFFICIENT_CAPACITY" and r.json()["extra"]["available_kg"] == 20
-    assert [p["p_truck_code"] for n, p in sdb.calls if n == "fleet_approve_assignment"] == ["TR-002"]   # exactly one attempt, the quote
+    assert [p["p_truck_code"] for n, p in sdb.calls if n == "fleet_approve_quoted"] == [None]   # exactly one attempt; no retry on another truck
 
 
 def test_an_ineligible_quoted_truck_returns_the_failing_codes(client, sdb):
     put_quoted(sdb)
-    sdb.script("fleet_approve_assignment", {"ok": False, "code": "TRUCK_NOT_ELIGIBLE", "message": "not eligible",
+    sdb.script("fleet_approve_quoted", {"ok": False, "code": "TRUCK_NOT_ELIGIBLE", "message": "not eligible",
                                             "extra": {"reasons": [{"code": "GPS_NOT_FRESH", "message": "No recent GPS position"}]}})
     r = client.post("/api/dispatch/requests/DR-5001/approve", headers=key(M3_KEY))
     assert r.status_code == 409 and r.json()["extra"]["reasons"][0]["code"] == "GPS_NOT_FRESH"
@@ -251,22 +251,24 @@ def test_an_ineligible_quoted_truck_returns_the_failing_codes(client, sdb):
 
 def test_approving_a_stale_recommendation_version_is_refused_before_any_reservation(client, sdb):
     put_quoted(sdb, version=3)
+    sdb.script("fleet_approve_quoted", {"ok": False, "code": "STALE_RECOMMENDATION", "message": "changed", "extra": {"current_version": 3}})
     r = client.post("/api/dispatch/requests/DR-5001/approve", headers=key(M3_KEY), json={"recommendation_version": 2})
     assert r.status_code == 409 and r.json()["code"] == "STALE_RECOMMENDATION" and r.json()["extra"]["current_version"] == 3
-    assert not [n for n, _ in sdb.calls if n == "fleet_approve_assignment"]
+    assert sdb.last("fleet_approve_quoted")["p_expected_version"] == 2          # compared in SQL, under the lock
 
 
 def test_approving_the_current_recommendation_version_goes_through(client, sdb):
     put_quoted(sdb, version=3)
-    sdb.script("fleet_approve_assignment", {"ok": True, "idempotent_replay": False, "request": {"status": "ASSIGNED"},
-                                            "assignment": {"id": "a1", "reserved_kg": 180}})
+    sdb.script("fleet_approve_quoted", {"ok": True, "idempotent_replay": False, "request": {"status": "ASSIGNED"},
+                                            "truck": {"truck_id": "TR-002"}, "assignment": {"id": "a1", "reserved_kg": 180}})
     assert client.post("/api/dispatch/requests/DR-5001/approve", headers=key(M3_KEY), json={"recommendation_version": 3}).status_code == 200
+    assert sdb.last("fleet_approve_quoted")["p_expected_version"] == 3
 
 
 def test_duplicate_approve_is_an_idempotent_replay(client, sdb):
     put_quoted(sdb)
-    sdb.script("fleet_approve_assignment", {"ok": True, "idempotent_replay": True, "request": {"status": "ASSIGNED"},
-                                            "assignment": {"id": "a1", "reserved_kg": 180}})
+    sdb.script("fleet_approve_quoted", {"ok": True, "idempotent_replay": True, "request": {"status": "ASSIGNED"},
+                                            "truck": {"truck_id": "TR-002"}, "assignment": {"id": "a1", "reserved_kg": 180}})
     r = client.post("/api/dispatch/requests/DR-5001/approve", headers=key(M3_KEY))
     assert r.status_code == 200 and r.json()["idempotent_replay"] is True
 
@@ -283,7 +285,7 @@ def test_cancelling_an_assignment_attaches_a_fresh_suggestion_but_reserves_nothi
     assert r.status_code == 200 and r.json()["released_kg"] == 180
     suggestion = r.json()["reassignment_suggestion"]
     assert suggestion["recommended_truck"]["truck_id"] == "TR-002" and suggestion["status"] == "PENDING_APPROVAL"
-    assert not [n for n, _ in sdb.calls if n == "fleet_approve_assignment"]      # a NEW approval is still required
+    assert not [n for n, _ in sdb.calls if n == "fleet_approve_quoted"]      # a NEW approval is still required
 
 
 def test_a_failing_suggestion_never_undoes_the_cancellation(client, sdb):

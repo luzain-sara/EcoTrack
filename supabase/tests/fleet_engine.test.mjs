@@ -16,11 +16,12 @@ const AUTO_GRANTS = `
   alter default privileges in schema public grant all on tables to anon, authenticated, service_role;
   alter default privileges in schema public grant execute on functions to anon, authenticated;`
 const T2 = 'f1ee7000-0000-4000-8000-000000000002'
+const T3 = 'f1ee7000-0000-4000-8000-000000000003'
 const REQ_PRIMARY = 'f1ee7000-0000-4000-8000-000000000104'
 
 for (const [label, setup] of [['with automatic grants', AUTO_GRANTS], ['without automatic grants', '']]) {
   describe(`dispatch engine ${label}`, () => {
-    let db, drv, citizen
+    let db, drv, drv2, citizen
     const rows = async (sql, p) => (await db.query(sql, p)).rows
     const one = async (sql, p) => (await rows(sql, p))[0]
     async function tx(fn) {
@@ -42,13 +43,13 @@ for (const [label, setup] of [['with automatic grants', AUTO_GRANTS], ['without 
         const id = (await one(`insert into auth.users (email) values ($1) returning id`, [email])).id
         await db.query('update public.profiles set role = $2 where id = $1', [id, role]); return id
       }
-      drv = await mk('d@x.com', 'driver'); citizen = await mk('c@x.com', 'citizen')
+      drv = await mk('d@x.com', 'driver'); drv2 = await mk('d2@x.com', 'driver'); citizen = await mk('c@x.com', 'citizen')
     })
     after(() => db.close())
 
     test('migration 004 can be applied twice and leaves the privilege rule intact', async () => {
       await db.exec(m004); await db.exec(m004)
-      for (const fn of ['fleet_save_recommendation', 'fleet_callback_giveup'])
+      for (const fn of ['fleet_save_recommendation', 'fleet_callback_giveup', 'fleet_approve_quoted'])
         assert.equal((await rows(`select 1 from pg_proc where proname = $1`, [fn])).length, 1, `${fn} must exist exactly once`)
     })
 
@@ -56,7 +57,8 @@ for (const [label, setup] of [['with automatic grants', AUTO_GRANTS], ['without 
       for (const role of ['anon', 'authenticated']) {
         await db.exec(`set local role ${role}`)
         for (const sql of [`select public.fleet_save_recommendation('${REQ_PRIMARY}'::uuid, '{}'::jsonb, null, false)`,
-                           `select public.fleet_callback_giveup('${REQ_PRIMARY}'::uuid, 'COLLECTED', 'x')`])
+                           `select public.fleet_callback_giveup('${REQ_PRIMARY}'::uuid, 'COLLECTED', 'x')`,
+                           `select public.fleet_approve_quoted('${REQ_PRIMARY}'::uuid, null, null, null, 'USER', 'x', 120, 3)`])
         {
           await db.exec('savepoint s')
           await assert.rejects(() => db.query(sql), /permission denied/i, `${role}: ${sql}`)
@@ -154,6 +156,76 @@ for (const [label, setup] of [['with automatic grants', AUTO_GRANTS], ['without 
       await db.query(`update public.fleet_collection_requests set callback_pending = 'COLLECTED', callback_attempts = 0 where id = $1`, [id])
       assert.equal((await request(id)).callback_attempts, 0)
       assert.equal((await call('fleet_callback_giveup', id, 'BOGUS', 'x')).code, 'VALIDATION_ERROR')
+    }))
+
+    // ------------------------------------------------------------ fleet_approve_quoted: the quote is resolved UNDER the lock
+    const readyTrucks = async () => {
+      await db.query('update public.fleet_trucks set driver_id = $1, last_gps_at = now() where id = $2', [drv, T2])
+      await db.query('update public.fleet_trucks set driver_id = $1, last_gps_at = now() where id = $2', [drv2, T3])
+    }
+    const approveQuoted = (req, code, version, kind = 'USER') => call('fleet_approve_quoted', req, code, version, null, kind, 'test', 120, 3)
+
+    test('a body-less approval reserves the CURRENT quote, never an older one (the read-then-approve race)', () => tx(async () => {
+      await readyTrucks()
+      await call('fleet_save_recommendation', REQ_PRIMARY, '{}', 'TR-002', true)       // version 1: TR-002
+      await call('fleet_save_recommendation', REQ_PRIMARY, '{}', 'TR-003', true)       // another key caller re-quotes: version 2
+      const r = await approveQuoted(REQ_PRIMARY, null, null)
+      assert.equal(r.ok, true, JSON.stringify(r))
+      assert.equal(r.truck.truck_id, 'TR-003', 'the truck quoted when the approval ran, not the stale one')
+      assert.equal((await one('select reserved_kg::float r from public.fleet_trucks where id = $1', [T2])).r, 100, 'TR-002 untouched')
+      assert.deepEqual(await invariants(), [])
+    }))
+
+    test('an approval carrying an older recommendation_version is refused and reserves nothing', () => tx(async () => {
+      await readyTrucks()
+      await call('fleet_save_recommendation', REQ_PRIMARY, '{}', 'TR-002', true)
+      await call('fleet_save_recommendation', REQ_PRIMARY, '{}', 'TR-003', true)
+      const before = await fleetState()
+      const r = await approveQuoted(REQ_PRIMARY, 'TR-002', 1)
+      assert.equal(r.ok, false); assert.equal(r.code, 'STALE_RECOMMENDATION'); assert.equal(r.extra.current_version, 2)
+      assert.equal(await fleetState(), before)
+      const ok = await approveQuoted(REQ_PRIMARY, 'TR-003', 2)
+      assert.equal(ok.ok, true, JSON.stringify(ok))
+    }))
+
+    test('no quote: NO_RECOMMENDATION, nothing changes, and no other truck is tried', () => tx(async () => {
+      await readyTrucks()
+      const before = await fleetState()
+      const r = await approveQuoted(REQ_PRIMARY, null, null)
+      assert.equal(r.ok, false); assert.equal(r.code, 'NO_RECOMMENDATION')
+      assert.equal(await fleetState(), before)
+    }))
+
+    test('the quoted truck lost its capacity: 409 INSUFFICIENT_CAPACITY, still no substitution', () => tx(async () => {
+      await readyTrucks()
+      await call('fleet_save_recommendation', REQ_PRIMARY, '{}', 'TR-002', true)
+      await db.query('update public.fleet_trucks set current_load_kg = 400 where id = $1', [T2])
+      const before = await fleetState()
+      const r = await approveQuoted(REQ_PRIMARY, null, null)
+      assert.equal(r.ok, false); assert.equal(r.code, 'INSUFFICIENT_CAPACITY')
+      assert.equal(await fleetState(), before)
+    }))
+
+    test('replaying the same approval is idempotent; an explicit different truck is ALREADY_ASSIGNED', () => tx(async () => {
+      await readyTrucks()
+      await call('fleet_save_recommendation', REQ_PRIMARY, '{}', 'TR-002', true)
+      const a = await approveQuoted(REQ_PRIMARY, null, 1)
+      const b = await approveQuoted(REQ_PRIMARY, null, 1)
+      assert.equal(a.ok && b.ok, true); assert.equal(b.idempotent_replay, true); assert.equal(b.assignment.id, a.assignment.id)
+      assert.equal((await approveQuoted(REQ_PRIMARY, 'TR-003', null)).code, 'ALREADY_ASSIGNED')
+      assert.equal((await one('select reserved_kg::float r from public.fleet_trucks where id = $1', [T2])).r, 280)
+    }))
+
+    test('the first approval of a complaint still has to come through its source key (BR-15)', () => tx(async () => {
+      await readyTrucks()
+      const id = await complaint('aq-1')
+      await call('fleet_save_recommendation', id, '{}', 'TR-003', true)
+      assert.equal((await approveQuoted(id, null, null, 'USER')).code, 'APPROVAL_VIA_SOURCE_REQUIRED')
+      assert.equal((await approveQuoted(id, null, null, 'INTEGRATION')).ok, true)
+    }))
+
+    test('unknown request: REQUEST_NOT_FOUND', () => tx(async () => {
+      assert.equal((await approveQuoted('00000000-0000-4000-8000-000000000000', null, null)).code, 'REQUEST_NOT_FOUND')
     }))
 
     // ------------------------------------------------------------ shared eligibility vectors vs fleet_approve_assignment
