@@ -8,7 +8,7 @@ Contract (Member 2's docs/member2/API_CONTRACT.md; summary in docs/API.md):
   POST {url}/api/dispatch/requests                       create / refresh (idempotent per source_id)
   POST {url}/api/dispatch/requests/{id}/approve          {truck_id?, recommendation_version?}
   POST {url}/api/dispatch/requests/{id}/cancel           {reason}
-  GET  {url}/api/dispatch/requests/{id}                  status (used to reconcile)
+  GET  {url}/api/dispatch/requests/{id}                  status (cancel pre-check, reconcile)
 Auth: header X-Integration-Key = DISPATCH_API_KEY (never INTEGRATION_API_KEY, which is the key
 Member 2 uses when calling US).
 
@@ -64,6 +64,8 @@ BUSINESS_MESSAGES = {
     "TRUCK_NOT_FOUND": "The recommended truck is not known to the dispatch service any more. Request a new recommendation.",
     "ALREADY_ASSIGNED": "The dispatch service has already assigned this request to a different truck. Ask the fleet team before doing anything else; do not request another truck.",
     "REQUEST_ALREADY_COLLECTED": "The fleet team has already collected this waste, so it cannot be cancelled. The complaint will be resolved when the collection is reported.",
+    "REQUEST_IN_PROGRESS": "The truck is already on its way to this collection (or at the site), so it cannot be cancelled from the complaint portal. "
+                           "The complaint has not been changed. If the collection really must stop, ask the fleet team to cancel the assignment.",
     "REQUEST_NOT_FOUND": "The dispatch service does not know this request.",
     "TRY_AGAIN": "The dispatch service was busy. Please try again.",
     "CONFLICT": "The dispatch service was busy. Please try again.",
@@ -118,6 +120,44 @@ def clean_text(value, limit: int = 200) -> str:
     return text[:limit]
 
 
+# Our wording for the documented eligibility codes (TRUCK_NOT_ELIGIBLE, and the rejected[] reasons of a
+# recommendation). Upstream free text is NEVER copied into these: only the code decides the sentence.
+ELIGIBILITY_PHRASES = {
+    "TRUCK_NOT_ACTIVE": "the truck is not on duty",
+    "GPS_NOT_FRESH": "the truck has no recent GPS position",
+    "NO_DRIVER": "the truck has no driver linked",
+    "WASTE_TYPE_MISMATCH": "the truck is not suited to this type of waste",
+    "TOO_MANY_ASSIGNMENTS": "the truck already has the maximum number of jobs",
+    "INSUFFICIENT_CAPACITY": "the truck has too little free capacity",
+    "EXCEEDS_MAX_CAPACITY": "the job is bigger than the truck can ever carry",
+    "ALREADY_ASSIGNED_TO_REQUEST": "the truck is already assigned to this request",
+}
+
+
+def clean_reasons(value) -> list[dict]:
+    """TRUCK_NOT_ELIGIBLE `extra.reasons` -> [{"code", "message"}], at most 10, no duplicates.
+
+    Accepts the agreed shape (a list of {code, message} objects) and the older list of bare code strings.
+    Anything else (not a list, an item that is neither, a code that is not code-shaped) is skipped, so a
+    malformed answer degrades to "no detail" and never raises or prints [object Object]. The `message` is
+    ALWAYS ours: for a known code our sentence, for an unknown code a neutral one naming only the code.
+    """
+    if not isinstance(value, list):
+        return []
+    out, seen = [], set()
+    for item in value:
+        code = item.get("code") if isinstance(item, dict) else item
+        if not (isinstance(code, str) and _CODE.match(code)) or code in seen:
+            continue
+        seen.add(code)
+        phrase = ELIGIBILITY_PHRASES.get(code)
+        message = (phrase[0].upper() + phrase[1:] + ".") if phrase else f"Not eligible ({code})."
+        out.append({"code": code, "message": message})
+        if len(out) == 10:
+            break
+    return out
+
+
 def _safe_extra(extra) -> dict:
     if not isinstance(extra, dict):
         return {}
@@ -125,13 +165,18 @@ def _safe_extra(extra) -> dict:
     for key, value in extra.items():
         if key in _SAFE_EXTRA_KEYS and isinstance(value, (int, float, str)) and not isinstance(value, bool):
             out[key] = value if not isinstance(value, str) else clean_text(value, 40)
-        elif key == "reasons" and isinstance(value, list):     # TRUCK_NOT_ELIGIBLE: failing rule codes
-            out["reasons"] = [v for v in value if isinstance(v, str) and _CODE.match(v)][:10]
+        elif key == "reasons":                                     # TRUCK_NOT_ELIGIBLE: why the truck is out
+            reasons = clean_reasons(value)
+            if reasons:
+                out["reasons"] = reasons
     return out
 
 
 def _business_message(code: str, detail, extra: dict) -> str:
     template = BUSINESS_MESSAGES.get(code)
+    if code == "TRUCK_NOT_ELIGIBLE" and extra.get("reasons"):
+        why = "; ".join(r["message"].rstrip(".")[:1].lower() + r["message"].rstrip(".")[1:] for r in extra["reasons"])
+        return f"The recommended truck can no longer take this job: {why}. Request a new recommendation."
     if template:
         needs = ""
         if "required_kg" in extra and "available_kg" in extra:
@@ -238,6 +283,47 @@ def interpret_recommendation(result: dict) -> dict:
         out["outcome"] = "UNAVAILABLE"
         out["message"] = "The dispatch service has not produced a truck recommendation yet. Try again in a moment."
     return out
+
+
+# ---------------------------------------------------------------- reading the fleet's own status
+REQUEST_STATUSES = frozenset({"OPEN", "PENDING_APPROVAL", "NO_TRUCK_AVAILABLE", "ASSIGNED", "IN_PROGRESS", "COLLECTED", "CANCELLED"})
+ASSIGNMENT_STATUSES = frozenset({"ASSIGNED", "ACCEPTED", "EN_ROUTE", "ARRIVED", "COMPLETED", "CANCELLED", "DECLINED"})
+# The truck is on its way or at the site: Member 2 refuses a source-key cancel (409 REQUEST_IN_PROGRESS).
+UNDERWAY_ASSIGNMENT_STATUSES = frozenset({"EN_ROUTE", "ARRIVED"})
+# The request has no active truck and is waiting for a (new) recommendation / approval.
+AWAITING_REQUEST_STATUSES = frozenset({"OPEN", "PENDING_APPROVAL", "NO_TRUCK_AVAILABLE"})
+_TRUCK_CODE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+
+
+def _enum(value, allowed) -> str | None:
+    return value if isinstance(value, str) and value in allowed else None
+
+
+def interpret_fleet_status(body) -> dict:
+    """Reduce Member 2's GET /requests/{id} answer to the few facts we act on. Never raises.
+
+    Reads the additive fields (`assignment_status`, `truck_id`, `cancelled_at`, top level) and falls back to the
+    nested `assignment` object, and finally to the request `status` alone (what Member 2's pushed code
+    returns today; Member 2's SQL sets the request to IN_PROGRESS when the driver goes en route). Values
+    outside the documented sets are dropped, so a surprise from upstream can neither crash us nor reach an
+    official.
+    """
+    body = body if isinstance(body, dict) else {}
+    nested = body.get("assignment") if isinstance(body.get("assignment"), dict) else {}
+    request_status = _enum(body.get("status"), REQUEST_STATUSES)
+    assignment_status = _enum(body.get("assignment_status"), ASSIGNMENT_STATUSES) or _enum(nested.get("status"), ASSIGNMENT_STATUSES)
+    truck = body.get("truck_id") if body.get("truck_id") is not None else nested.get("truck_id")
+    truck = truck if isinstance(truck, str) and _TRUCK_CODE.match(truck) else None
+    cancelled_at = body.get("cancelled_at")
+    cancelled_at = cancelled_at[:40] if isinstance(cancelled_at, str) and cancelled_at.strip() else None
+    return {
+        "request_status": request_status,
+        "assignment_status": assignment_status,
+        "truck_id": truck,
+        "cancelled_at": cancelled_at,
+        "underway": assignment_status in UNDERWAY_ASSIGNMENT_STATUSES or request_status == "IN_PROGRESS",
+        "awaiting": request_status in AWAITING_REQUEST_STATUSES,
+    }
 
 
 # ---------------------------------------------------------------- clients

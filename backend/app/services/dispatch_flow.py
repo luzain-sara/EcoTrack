@@ -20,6 +20,20 @@ Member 2 has confirmed the cancel:  claim (PENDING) -> call cancel -> CONFIRMED 
     retries them) - so a callback cannot revive a complaint that is being cancelled.
   * Retrying is the same action again; Member 2's cancel is idempotent. `reconcile` reads their
     status to resolve a PENDING marker without guessing.
+  * A collection that is already under way cannot be cancelled from here. The complaint's own status can
+    lag behind the fleet's (the callback may be late), so before asking for the cancel we READ the fleet
+    status (pre-check): EN_ROUTE / ARRIVED -> refuse, call nothing, change nothing. The pre-check is only
+    advice for the officer; the truck can move between the read and the cancel, so Member 2's own answer
+    (409 REQUEST_IN_PROGRESS, enforced in their transaction) stays authoritative and is handled the same
+    way. Fleet administrators cancel an assignment from the fleet dashboard; we never bypass that.
+
+REASSIGNMENT. The fleet team can withdraw a truck after we approved it (assignment cancelled -> the request
+returns to OPEN, see API_CONTRACT: "a new approval is still required"). Nothing is pushed to us when that
+happens, so `reconcile` detects it by reading the status. An ASSIGNED complaint whose request is awaiting a
+truck again (OPEN / PENDING_APPROVAL / NO_TRUCK_AVAILABLE) goes back to VERIFIED with the stale truck and
+recommendation cleared; the officer then asks for a fresh recommendation (same request id, so no duplicate)
+and approves it. Only ASSIGNED is reverted: once a collection is IN_PROGRESS the agreed contract has no
+way back (open question C6), so a mismatch there is reported, never "fixed".
 """
 import logging
 
@@ -27,7 +41,8 @@ from fastapi import HTTPException
 
 from app.services import complaints as service
 from app.services import dispatch_state, events
-from app.services.dispatch import CONTRACT, BUSINESS, DispatchError, interpret_recommendation
+from app.services.dispatch import (BUSINESS, BUSINESS_MESSAGES, CONTRACT, DispatchError, interpret_fleet_status,
+                                   interpret_recommendation)
 
 log = logging.getLogger("dispatch.flow")
 
@@ -158,6 +173,43 @@ def approve(db, dispatcher, complaint: dict, actor_id: str) -> None:
 
 
 # ------------------------------------------------------------------ cancel
+def _in_progress_error(info: dict | None = None) -> DispatchError:
+    status = (info or {}).get("assignment_status") or (info or {}).get("request_status")
+    return DispatchError(BUSINESS, "REQUEST_IN_PROGRESS", BUSINESS_MESSAGES["REQUEST_IN_PROGRESS"], upstream_status=409,
+                         extra={"status": status} if status else {})
+
+
+def precheck_cancellation(db, dispatcher, complaint: dict, actor_id: str, decision: str) -> dict | None:
+    """Read the fleet's status BEFORE asking for a cancel. Refuses (nothing changed, nothing called) while the
+    truck is EN_ROUTE / ARRIVED. A failed read fails closed like a failed cancel. Advice only: see the module doc."""
+    request_id = complaint["dispatch_request_id"]
+    try:
+        info = interpret_fleet_status(dispatcher.get_status(request_id))
+    except DispatchError as error:
+        if error.code == "REQUEST_NOT_FOUND" and request_id.startswith("MOCK-"):
+            return None                                     # a sample request from before Member 2 was connected
+        _audit(db, actor_id, "DISPATCH_CANCEL_PRECHECK", complaint,
+               {"request_id": request_id, "decision": decision, "outcome": "FAILED", "code": error.code,
+                "kind": error.kind, "upstream_status": error.upstream_status})
+        _note(db, complaint, actor_id, f"Cancelling dispatch request {request_id} was not attempted: the fleet status could not be "
+                                       f"read ({error.code}). The complaint is unchanged.")
+        raise
+    if info["underway"]:
+        if complaint.get("dispatch_cancel_status") == "PENDING":
+            # an earlier attempt was left unconfirmed; a truck that is under way proves it did NOT take effect.
+            # Leaving the marker would block the collection reports this complaint is about to receive.
+            db.table("complaints").update({"dispatch_cancel_status": None, "dispatch_cancel_error": None}
+                                          ).eq("id", complaint["id"]).eq("status", complaint["status"]).execute()
+        _audit(db, actor_id, "DISPATCH_CANCEL_REFUSED", complaint,
+               {"request_id": request_id, "decision": decision, "source": "precheck", "request_status": info["request_status"],
+                "assignment_status": info["assignment_status"]})
+        _note(db, complaint, actor_id, f"Cancelling dispatch request {request_id} was refused before it was sent: the fleet shows the "
+                                       "collection under way. The complaint is unchanged.")
+        raise _in_progress_error(info)
+    return info
+
+
+# ------------------------------------------------------------------ cancel
 def cancel_upstream(db, dispatcher, complaint: dict, actor_id: str, decision: str) -> None:
     """Have Member 2 cancel this complaint's request. Returns only when it is confirmed (or there is
     nothing to cancel). Raises DispatchError otherwise, leaving the complaint's status untouched."""
@@ -169,6 +221,8 @@ def cancel_upstream(db, dispatcher, complaint: dict, actor_id: str, decision: st
                                  "005_member3_dispatch_sync.sql, which has not been applied yet. Nothing was changed.")
     if complaint.get("dispatch_cancel_status") == "CONFIRMED":
         return                                              # confirmed earlier; only the status change is left
+
+    precheck_cancellation(db, dispatcher, complaint, actor_id, decision)
 
     attempt = (complaint.get("dispatch_cancel_attempts") or 0) + 1
     claimed = (db.table("complaints").update({"dispatch_cancel_status": "PENDING", "dispatch_cancel_attempts": attempt,
@@ -188,11 +242,14 @@ def cancel_upstream(db, dispatcher, complaint: dict, actor_id: str, decision: st
                 {"dispatch_cancel_status": "PENDING", "dispatch_cancel_error": error.code} if error.uncertain
                 else {"dispatch_cancel_status": None, "dispatch_cancel_error": None}
             ).eq("id", complaint["id"]).execute()
+            refused = error.kind == BUSINESS and error.code == "REQUEST_IN_PROGRESS"
             _audit(db, actor_id, "DISPATCH_CANCEL_ATTEMPT", complaint,
                    {"request_id": request_id, "attempt": attempt, "decision": decision,
-                    "outcome": "UNCERTAIN" if error.uncertain else "FAILED", "code": error.code,
+                    "outcome": "UNCERTAIN" if error.uncertain else ("REFUSED" if refused else "FAILED"), "code": error.code,
                     "kind": error.kind, "upstream_status": error.upstream_status})
             _note(db, complaint, actor_id, (
+                f"Cancelling dispatch request {request_id} was refused by the fleet service: the collection is already under way. "
+                "The complaint is unchanged." if refused else
                 f"Cancelling dispatch request {request_id} was not confirmed ({error.code}); the complaint is unchanged."
                 + (" The fleet service may have cancelled it: use Check fleet status." if error.uncertain else "")))
             raise
@@ -211,17 +268,55 @@ def cancel_upstream(db, dispatcher, complaint: dict, actor_id: str, decision: st
 
 
 # ------------------------------------------------------------------ reconcile
+REASSIGNED_CITIZEN_NOTE = "The truck first arranged for this collection has been replaced. A new truck is being arranged."
+REASSIGNED_OFFICER_MESSAGE = ("The fleet team withdrew the truck that was assigned to this request, so it is waiting for a new truck. "
+                              "The complaint is back to Verified and the old truck and recommendation were cleared. "
+                              "Request a new truck recommendation, then approve it.")
+
+
+def withdraw_assignment(db, complaint: dict, actor_id: str, info: dict) -> bool:
+    """ASSIGNED -> VERIFIED after the fleet took the truck back. All-or-nothing conditional update: if the complaint
+    changed meanwhile (a callback moved it on, someone started a cancellation) nothing is touched and False is
+    returned. The request id is KEPT, so asking again reuses the same fleet request (no duplicate).
+    Not reachable through the public status table on purpose: officers cannot move an assigned complaint back."""
+    request_id, previous_truck = complaint["dispatch_request_id"], complaint.get("assigned_truck_id")
+    values = {"status": "VERIFIED", "assigned_truck_id": None, "assigned_truck_info": None, "assigned_at": None,
+              "dispatch_meta": dispatch_state.reassigned_meta(complaint.get("dispatch_meta"), REASSIGNED_OFFICER_MESSAGE, previous_truck)}
+    changed = (db.table("complaints").update(values).eq("id", complaint["id"]).eq("status", "ASSIGNED")
+               .eq("dispatch_request_id", request_id).is_("dispatch_cancel_status", "null").execute().data)
+    if not changed:
+        return False
+    for step in (
+        lambda: events.add_complaint_history(db, complaint["id"], old_status="ASSIGNED", new_status="VERIFIED",
+                                             note=REASSIGNED_CITIZEN_NOTE, changed_by=actor_id),
+        lambda: events.notify(db, complaint["citizen_id"], "Truck being reassigned",
+                              f"Complaint {complaint['tracking_id']}: {REASSIGNED_CITIZEN_NOTE}", f"/complaints/{complaint['id']}"),
+        lambda: _note(db, complaint, actor_id, f"The fleet service returned request {request_id} to {info['request_status']}; "
+                                               f"truck {previous_truck or 'unknown'} is no longer assigned."),
+    ):
+        try:
+            step()
+        except Exception:
+            log.exception("could not write a record of the reassignment")      # the update above already happened
+    _audit(db, actor_id, "DISPATCH_ASSIGNMENT_WITHDRAWN", complaint,
+           {"request_id": request_id, "upstream_status": info["request_status"], "assignment_status": info["assignment_status"],
+            "previous_truck_id": previous_truck, "fleet_truck_id": info["truck_id"], "cancelled_at": info["cancelled_at"]})
+    return True
+
+
 def reconcile(db, dispatcher, complaint: dict, actor_id: str) -> dict:
-    """Compare with Member 2's own record and settle a PENDING cancellation. Returns a small report."""
+    """Compare with Member 2's own record: settle a PENDING cancellation and detect a withdrawn truck.
+    Returns a small report. Changes a complaint only in the two ways described in the module doc."""
     request_id = complaint.get("dispatch_request_id")
     if not request_id:
         raise HTTPException(409, "This complaint was never sent to the dispatch service")
     if not service.has_dispatch_sync_columns(complaint):
         raise HTTPException(503, "Checking the fleet status needs database migration 005_member3_dispatch_sync.sql.")
-    upstream = dispatcher.get_status(request_id).get("status")
-    upstream = upstream if isinstance(upstream, str) else None
+    info = interpret_fleet_status(dispatcher.get_status(request_id))
+    upstream = info["request_status"]
     marker, status = complaint.get("dispatch_cancel_status"), complaint["status"]
-    report = {"upstream_status": upstream, "consistent": True, "message": "The fleet service and this complaint agree."}
+    report = {"upstream_status": upstream, "assignment_status": info["assignment_status"], "consistent": True,
+              "reassigned": False, "message": "The fleet service and this complaint agree."}
 
     if upstream == "CANCELLED":
         if marker == "PENDING":
@@ -234,14 +329,25 @@ def reconcile(db, dispatcher, complaint: dict, actor_id: str) -> dict:
     else:
         if marker == "PENDING":
             db.table("complaints").update({"dispatch_cancel_status": None, "dispatch_cancel_error": None}).eq("id", complaint["id"]).eq("status", status).execute()
+            marker = None
             report["message"] = (f"The fleet service shows the request as {upstream or 'unknown'}, so the cancellation did not take effect. "
                                  "You can try to reject or mark duplicate again.")
-        elif upstream == "COLLECTED" and status in {"VERIFIED", "ASSIGNED", "IN_PROGRESS"}:
+        if upstream == "COLLECTED" and status in {"VERIFIED", "ASSIGNED", "IN_PROGRESS"}:
             report |= {"consistent": False, "message": "The fleet service says the waste was collected, but the complaint is not resolved. "
                        "Ask the fleet team to resend the collection report."}
+        elif info["awaiting"] and status == "ASSIGNED" and marker is None and not dispatcher.is_mock:
+            # (the built-in sample client is stateless: it must never be read as "the fleet took the truck back")
+            if withdraw_assignment(db, complaint, actor_id, info):
+                report |= {"consistent": True, "reassigned": True, "message": REASSIGNED_OFFICER_MESSAGE}
+            else:
+                report |= {"consistent": False, "message": "The complaint was changed by someone else while it was being checked. Reload and check again."}
+        elif info["awaiting"] and status == "IN_PROGRESS" and not dispatcher.is_mock:
+            report |= {"consistent": False, "message": "The complaint is marked in progress, but the fleet service shows the request as waiting for a truck "
+                       f"({upstream.replace('_', ' ').lower()}). Ask the fleet team what happened; this page does not change a collection that was started."}
         elif upstream in {"ASSIGNED", "IN_PROGRESS"} and status == "VERIFIED":
             report |= {"consistent": False, "message": f"The fleet service shows this request as {upstream.replace('_', ' ').lower()}, but you have not approved it here. "
-                       "Press Approve dispatch to confirm; repeating it is safe."}
+                       "Press the request button for a recommendation (it shows the truck the fleet assigned), then Approve dispatch to confirm; repeating it is safe."}
     _audit(db, actor_id, "DISPATCH_RECONCILED", complaint,
-           {"request_id": request_id, "upstream_status": upstream, "cancel_marker": marker, "consistent": report["consistent"]})
+           {"request_id": request_id, "upstream_status": upstream, "assignment_status": info["assignment_status"],
+            "cancel_marker": complaint.get("dispatch_cancel_status"), "consistent": report["consistent"], "reassigned": report["reassigned"]})
     return report

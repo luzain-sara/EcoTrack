@@ -56,6 +56,16 @@ def collection_status(update: CollectionStatusUpdate, db=Depends(get_db)):
         return JSONResponse(status_code=409, content={
             "detail": "A cancellation of this dispatch request is unfinished; try again later", "code": "CANCELLATION_IN_PROGRESS"})
 
+    if complaint["status"] in {"SUBMITTED", "UNDER_REVIEW", "VERIFIED"}:
+        # Not assigned (yet, or any more: the fleet may have withdrawn the truck and the complaint went back to
+        # VERIFIED). A report from an old assignment must never put the complaint back on a truck nobody approved.
+        # 409 is what the sender retries with backoff: if a new truck is approved the report is then accepted.
+        events.audit(db, None, "COLLECTION_STATUS_REFUSED", "complaint", complaint["id"],
+                     {**details, "reason": "not_assigned", "complaint_status": complaint["status"]})
+        return JSONResponse(status_code=409, content={
+            "detail": f"This complaint is {complaint['status']} and has no approved truck, so a collection report cannot be applied",
+            "code": "COMPLAINT_NOT_ASSIGNED"})
+
     target = "IN_PROGRESS" if update.status == "IN_PROGRESS" else "RESOLVED"
     if complaint["status"] == target:
         return {"status": target}  # repeated call: nothing to do

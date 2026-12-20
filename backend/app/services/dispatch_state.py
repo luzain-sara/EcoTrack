@@ -1,7 +1,7 @@
 """Pure helpers (no database, no network) for what we know about a complaint's dispatch.
 
 `complaints.dispatch_meta` (migration 005) is what we remember about the recommendation we hold:
-  {"outcome": "RECOMMENDED" | "NO_TRUCK_AVAILABLE" | "UNAVAILABLE" | "INVALIDATED" | "EXPIRED",
+  {"outcome": "RECOMMENDED" | "NO_TRUCK_AVAILABLE" | "UNAVAILABLE" | "INVALIDATED" | "EXPIRED" | "REASSIGNED",
    "recommendation_version": int | None, "recommended_at": iso, "message": str | None,
    "rejected": [{"truck_id", "reasons": [{"code", "message"}]}], "upstream_status": str | None}
 """
@@ -57,6 +57,14 @@ def invalidated_meta(previous: dict | None, outcome: str, message: str, now: dat
             "invalidated_at": (now or utc_now()).isoformat()}
 
 
+def reassigned_meta(previous: dict | None, message: str, previous_truck_id: str | None, now: datetime | None = None) -> dict:
+    """The fleet team withdrew the truck we had approved. Nothing of the old recommendation stays usable:
+    no version (so it can never be sent again), no recommended_at (so it cannot look fresh)."""
+    kept = {k: v for k, v in (previous or {}).items() if k not in {"recommended_at", "invalidated_at"}}
+    return {**kept, "outcome": "REASSIGNED", "recommendation_version": None, "message": message,
+            "rejected": [], "previous_truck_id": previous_truck_id, "reassigned_at": (now or utc_now()).isoformat()}
+
+
 def cancellation_view(complaint: dict) -> dict | None:
     status = complaint.get("dispatch_cancel_status")
     if not status:
@@ -81,5 +89,6 @@ def dispatch_view(complaint: dict, now: datetime | None = None) -> dict:
         view["recommended_at"] = meta.get("recommended_at")
         view["expires_at"] = (expires_at(meta).isoformat() if expires_at(meta) else None)
         view["expired"] = bool(truck) and not view["approved"] and is_expired(meta, now)
+        view["reassigned_at"] = meta.get("reassigned_at") if meta.get("outcome") == "REASSIGNED" else None
         view["cancellation"] = cancellation_view(complaint)
     return view

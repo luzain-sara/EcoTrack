@@ -6,6 +6,13 @@ and replays for the same truck, cancel releases reserved capacity exactly once a
 collected request cannot be cancelled. Errors are built with the REAL error-interpretation code in
 app.services.dispatch from the same JSON bodies Member 2 documents, so the mapping is exercised.
 
+Also modelled, from what Member 2 has AGREED BUT NOT YET PUSHED (so everything below is mock-tested only):
+  * a source-key cancel of a request whose truck is EN_ROUTE / ARRIVED -> 409 REQUEST_IN_PROGRESS  (guard_in_progress)
+  * additive status fields `truck_id`, `assignment_status`, `cancelled_at`                          (additive_fields)
+  * a fleet ADMIN cancelling an assignment: the request returns to OPEN, the capacity is released and a new
+    approval is needed (this part IS in their pushed contract, section 4).
+With additive_fields=False the status answer is exactly what their pushed code returns today (request status only).
+
 What it cannot show: that Member 2's real service behaves like this. That is covered separately by
 tests/integration_member2/ (run against their actual routes) and still needs a real deployment.
 """
@@ -24,6 +31,11 @@ def timeout() -> DispatchError:
     return dispatch._failure(dispatch.TIMEOUT, write=True)
 
 
+def read_timeout() -> DispatchError:
+    """A timeout on a READ (GET status): the real client reports it as not uncertain, because nothing could have changed."""
+    return dispatch._failure(dispatch.TIMEOUT, write=False)
+
+
 def unreachable() -> DispatchError:
     return dispatch._failure(dispatch.NETWORK, write=True)
 
@@ -38,7 +50,9 @@ NEEDS_KG = 180
 class FakeFleet:
     is_mock = False
 
-    def __init__(self, trucks: dict[str, int] | None = None):
+    def __init__(self, trucks: dict[str, int] | None = None, *, guard_in_progress: bool = True, additive_fields: bool = True):
+        self.guard_in_progress = guard_in_progress
+        self.additive_fields = additive_fields
         self.free = dict(trucks or {"TR-001": 50, "TR-002": 200, "TR-003": 300})    # free capacity per truck, kg
         self.requests: dict[str, dict] = {}
         self.calls: list[tuple[str, dict]] = []
@@ -62,6 +76,24 @@ class FakeFleet:
 
     def start(self, request_id):          # a driver sets en-route
         self.requests[request_id]["status"] = "IN_PROGRESS"
+        self.requests[request_id]["assignment_status"] = "EN_ROUTE"
+
+    def arrive(self, request_id):         # ... and arrives at the site
+        self.requests[request_id]["assignment_status"] = "ARRIVED"
+
+    def admin_cancel_assignment(self, request_id, *, then="OPEN"):
+        """A fleet administrator cancels the assignment from THEIR dashboard: capacity is released, the request
+        returns to OPEN (or `then`) and needs a new approval. The complaint side hears nothing."""
+        req = self.requests[request_id]
+        assert req["status"] in {"ASSIGNED", "IN_PROGRESS"}, req["status"]
+        self.free[req["truck"]] += req["reserved"]
+        req.update(status=then, truck=None, reserved=0, assignment_status="CANCELLED", cancelled_at="2026-12-20T10:00:00Z")
+
+    def admin_approve(self, request_id, truck):
+        """Their dashboard re-approves (allowed after a cancelled assignment). The complaint side hears nothing."""
+        req = self.requests[request_id]
+        self.free[truck] -= NEEDS_KG
+        req.update(status="ASSIGNED", truck=truck, reserved=NEEDS_KG, assignment_status="ASSIGNED", cancelled_at=None)
 
     def collect(self, request_id):        # a driver completes: capacity stays used (it is now load)
         self.requests[request_id]["status"] = "COLLECTED"
@@ -109,7 +141,8 @@ class FakeFleet:
         if existing is None:
             self._seq += 1
             existing = {"request_id": f"DR-{self._seq}", "source_id": payload["source_id"], "status": "OPEN",
-                        "truck": None, "reserved": 0, "version": 0}
+                        "truck": None, "reserved": 0, "version": 0,
+                        "assignment_status": None, "cancelled_at": None}
             self.requests[existing["request_id"]] = existing
         elif existing["status"] == "CANCELLED":
             existing["status"] = "OPEN"                       # re-opened with the SAME id
@@ -153,7 +186,7 @@ class FakeFleet:
         if self.free.get(code, 0) < NEEDS_KG:
             raise refusal(409, "INSUFFICIENT_CAPACITY", "no room", {"available_kg": self.free.get(code, 0), "required_kg": NEEDS_KG})
         self.free[code] -= NEEDS_KG
-        req.update(status="ASSIGNED", truck=code, reserved=NEEDS_KG)
+        req.update(status="ASSIGNED", truck=code, reserved=NEEDS_KG, assignment_status="ASSIGNED", cancelled_at=None)
         return {"request_id": request_id, "status": "ASSIGNED", "idempotent_replay": False}
 
     def _cancel(self, request_id):
@@ -162,6 +195,8 @@ class FakeFleet:
             raise refusal(409, "REQUEST_ALREADY_COLLECTED")
         if req["status"] == "CANCELLED":
             return {"request_id": request_id, "status": "CANCELLED", "released_kg": 0}
+        if self.guard_in_progress and req["status"] == "IN_PROGRESS":
+            raise refusal(409, "REQUEST_IN_PROGRESS", "The driver is already en route", {"status": req["assignment_status"]})
         released = 0
         if req["status"] in {"ASSIGNED", "IN_PROGRESS"}:
             self.free[req["truck"]] += req["reserved"]
@@ -171,4 +206,7 @@ class FakeFleet:
 
     def _status(self, request_id):
         req = self._get(request_id)
-        return {"request_id": request_id, "status": req["status"], "source_id": req["source_id"]}
+        out = {"request_id": request_id, "status": req["status"], "source_id": req["source_id"]}
+        if self.additive_fields:
+            out |= {"truck_id": req["truck"], "assignment_status": req["assignment_status"], "cancelled_at": req["cancelled_at"]}
+        return out

@@ -285,3 +285,85 @@ test('citizens never see dispatch or cancellation details', () => {
     () => renderPage('/complaints/c1', citizen))
   for (const secret of ['DR-5001', 'Check fleet status', 'cancel', 'dispatch service']) assert.ok(!html.toLowerCase().includes(secret.toLowerCase()), secret)
 })
+
+// ---- final integration corrections: cancellation safety, eligibility reasons, reassignment ----
+const reassigned = { request_id: 'DR-5001', approved: false, truck: null, outcome: 'REASSIGNED', expired: false, rejected: [], cancellation: null,
+  message: 'The fleet team withdrew the truck that was assigned to this request, so it is waiting for a new truck. The complaint is back to Verified.',
+  reassigned_at: '2026-12-20T10:00:00+00:00' }
+
+test('a refused cancellation shows the fleet\'s reason as plain words and keeps its code', async () => {
+  const { dispatchProblem } = await entry()
+  const problem = dispatchProblem(apiError(409, {
+    detail: 'The truck is already on its way to this collection (or at the site), so it cannot be cancelled from the complaint portal. The complaint has not been changed.',
+    code: 'REQUEST_IN_PROGRESS', kind: 'BUSINESS', retryable: false, outcome_uncertain: false, extra: { status: 'EN_ROUTE' } }))
+  assert.equal(problem.code, 'REQUEST_IN_PROGRESS')
+  assert.ok(problem.message.includes('already on its way') && problem.message.includes('has not been changed'))
+  assert.equal(problem.uncertain, false)
+  assert.equal(problem.retryable, false)
+  assert.equal(problem.fromDispatch, true)
+})
+
+test('structured eligibility reasons never render as [object Object]', async () => {
+  const { dispatchProblem } = await entry()
+  const problem = dispatchProblem(apiError(409, {
+    detail: 'The recommended truck can no longer take this job: the truck has no recent GPS position; the truck has no driver linked. Request a new recommendation.',
+    code: 'TRUCK_NOT_ELIGIBLE', kind: 'BUSINESS', retryable: false, outcome_uncertain: false,
+    extra: { reasons: [{ code: 'GPS_NOT_FRESH', message: 'The truck has no recent GPS position.' }, { code: 'NO_DRIVER', message: 'The truck has no driver linked.' }] } }))
+  assert.ok(problem.message.includes('no recent GPS position') && problem.message.includes('no driver linked'))
+  assert.ok(!problem.message.includes('[object Object]'))
+})
+
+test('the reject warning says an under-way collection cannot be cancelled from here', async () => {
+  const { REJECT_WARNING } = await entry()
+  assert.ok(REJECT_WARNING.includes('already on its way'))
+})
+
+test('an assigned complaint can be compared with the fleet at any time', () => {
+  const html = page(detail({ status: 'ASSIGNED' }, { request_id: 'DR-5001', approved: true, truck, outcome: 'RECOMMENDED', expired: false, rejected: [], cancellation: null }))
+  assert.ok(html.includes('Check fleet status'))
+})
+
+test('the manual fleet check is only offered while a truck request is live', async () => {
+  const { canCheckFleet } = await entry()
+  const live = { request_id: 'DR-5001', cancellation: null }
+  for (const status of ['VERIFIED', 'ASSIGNED', 'IN_PROGRESS']) assert.equal(canCheckFleet({ status, dispatch: live }), true, status)
+  for (const status of ['RESOLVED', 'REJECTED', 'DUPLICATE', 'SUBMITTED']) assert.equal(canCheckFleet({ status, dispatch: live }), false, status)
+  assert.equal(canCheckFleet({ status: 'ASSIGNED', dispatch: null }), false)
+  assert.equal(canCheckFleet({ status: 'ASSIGNED', dispatch: { request_id: 'DR-5001', cancellation: { status: 'PENDING' } } }), false)
+})
+
+test('only an assigned complaint with a truck request is checked automatically, and a quiet check shows only what it found', async () => {
+  const { shouldAutoCheck, autoCheckFoundSomething } = await entry()
+  assert.equal(shouldAutoCheck({ status: 'ASSIGNED', dispatch: { request_id: 'DR-5001', cancellation: null } }), true)
+  for (const c of [{ status: 'VERIFIED', dispatch: { request_id: 'DR-5001' } }, { status: 'IN_PROGRESS', dispatch: { request_id: 'DR-5001' } },
+    { status: 'ASSIGNED', dispatch: null }, { status: 'ASSIGNED', dispatch: { request_id: 'DR-5001', cancellation: { status: 'PENDING' } } }, null]) {
+    assert.equal(shouldAutoCheck(c), false, JSON.stringify(c))
+  }
+  const before = { status: 'ASSIGNED' }
+  assert.equal(autoCheckFoundSomething(before, { status: 'ASSIGNED', dispatch: { reconciliation: { consistent: true } } }), false)
+  assert.equal(autoCheckFoundSomething(before, { status: 'VERIFIED', dispatch: { reconciliation: { consistent: true, reassigned: true } } }), true)
+  assert.equal(autoCheckFoundSomething(before, { status: 'ASSIGNED', dispatch: { reconciliation: { consistent: false } } }), true)
+  assert.equal(autoCheckFoundSomething(before, undefined), false)
+})
+
+test('after the fleet withdraws a truck the official sees why, no stale truck, no Approve, and can ask for a new one', () => {
+  const html = page(detail({}, reassigned))
+  assert.ok(html.includes('The fleet team withdrew the truck') && html.includes('Request a new truck'))
+  assert.ok(!html.includes('Approve dispatch') && !html.includes('KA-01-TR-002') && !html.includes('Recommended truck') && !html.includes('Dispatched truck'))
+  assert.ok(!html.includes('Request a new recommendation'), 'there is no truck to refresh: the only action is to ask for a new one')
+})
+
+test('the check that found a withdrawn truck says so in a success banner, not a warning', () => {
+  const html = page(detail({}, { ...reassigned, reconciliation: { upstream_status: 'OPEN', consistent: true, reassigned: true, message: 'Back to Verified; request a new truck.' } }))
+  assert.ok(html.includes('Back to Verified; request a new truck.'))
+})
+
+test('a fresh recommendation after reassignment is approvable again', () => {
+  const html = page(detail())
+  assert.ok(html.includes('Approve dispatch') && html.includes('KA-01-TR-002'))
+})
+
+test('the citizen sees a verified complaint after reassignment: no truck and no fleet detail', () => {
+  const html = withLoad({ data: { ...detail({}, null), collection: null } }, () => renderPage('/complaints/c1', citizen))
+  for (const secret of ['KA-01-TR-002', 'DR-5001', 'withdrew', 'Check fleet status', 'REASSIGNED']) assert.ok(!html.includes(secret), secret)
+})
