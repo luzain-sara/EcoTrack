@@ -70,9 +70,12 @@ def validate(body: dict, bin_row: dict, *, now: datetime, tolerance_seconds: int
 
     rated = float(bin_row["rated_kg"]) if bin_row.get("rated_kg") is not None else None
     weight = _number(body.get("weight_kg"), "weight_kg", errors, low=0, high=1000)
-    if weight is not None and rated is not None and weight > rated:
+    # weight_kg is the NET waste weight (the empty bin and platform are tared out). The load cell itself carries net + tare, and THAT is
+    # what its rating limits, so a reading is a sensor fault when the gross load would exceed the rating.
+    tare = float(bin_row.get("tare_kg") or 0)
+    if weight is not None and rated is not None and weight + tare > rated:
         errors.append({"field": "weight_kg", "code": "WEIGHT_ABOVE_RATING",
-                       "message": f"weight_kg {weight:g} is above this bin's load cell rating of {rated:g} kg (a sensor fault, not a heavy bin)"})
+                       "message": f"weight_kg {weight:g} plus the {tare:g} kg tare is above this bin's load cell rating of {rated:g} kg (a sensor fault, not a heavy bin)"})
     fill = _number(body.get("fill_level_percent"), "fill_level_percent", errors, low=0, high=100, integer=True)
     distance = _number(body.get("distance_cm"), "distance_cm", errors, low=MIN_DISTANCE_CM, high=MAX_DISTANCE_CM)
     if all(body.get(f) is None for f in ("weight_kg", "fill_level_percent", "distance_cm")) and not errors:

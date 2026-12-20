@@ -73,13 +73,15 @@ def register_bin(body: BinCreate, admin: CurrentUser = Depends(require_admin), d
     if db.table("smart_bins").select("id").eq("bin_id", body.bin_id).limit(1).execute().data:
         raise BinError(409, "BIN_EXISTS", f"A bin with id {body.bin_id} is already registered")
     values = {k: v for k, v in body.model_dump().items() if v is not None}
-    row = {"warning_percent": 75, "critical_percent": 90, "clear_percent": 70, "report_interval_seconds": 30, "tare_kg": 0, **values}
+    row = {"warning_percent": 75, "critical_percent": 90, "clear_percent": 70, "report_interval_seconds": 30, "tare_kg": 0,
+           "collect_fill_percent": 90, "collect_weight_percent": 90, "rearm_fill_percent": 70, "rearm_weight_percent": 70, **values}
     row.setdefault("offline_after_seconds", max(90, 3 * row["report_interval_seconds"]))
     problem = check_consistent({"empty_distance_cm": None, "full_distance_cm": None, **row})
     if problem:
         raise BinError(422, "INVALID_CONFIGURATION", problem)
     row |= {"is_active": True, "level_state": None, "weight_alarm": False, "created_by": admin.id, "last_reading_at": None,
-            "last_received_at": None, "last_fill_percent": None, "last_weight_kg": None, "last_distance_cm": None}
+            "last_received_at": None, "last_fill_percent": None, "last_weight_kg": None, "last_distance_cm": None,
+            "last_weight_at": None, "last_fill_at": None}
     created = db.table("smart_bins").insert(row).execute().data[0]
     _admin_audit(db, admin, "SMART_BIN_REGISTERED", created, {"label": created["label"]})
     return monitor.view(created, clock.now(), 0)

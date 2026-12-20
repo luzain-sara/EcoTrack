@@ -3,6 +3,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 
 from app.smartbins import alerts, clock
+from app.smartbins import collection as rules
 from app.smartbins.domain import display_status, is_online
 from app.smartbins.errors import BinError
 from app.smartbins.domain import normalise_bin_id
@@ -50,6 +51,11 @@ def view(bin_row: dict, now: datetime, open_alerts: int | None = None) -> dict:
                        "clear_percent": bin_row["clear_percent"]},
         "report_interval_seconds": bin_row["report_interval_seconds"], "offline_after_seconds": bin_row["offline_after_seconds"],
         "is_active": bin_row["is_active"], "has_data": received is not None,
+        # collection (dispatch) configuration and the two signals as percentages, each usable only while fresh
+        "collection_thresholds": {"collect_fill_percent": bin_row.get("collect_fill_percent", 90), "collect_weight_percent": bin_row.get("collect_weight_percent", 90),
+                                  "rearm_fill_percent": bin_row.get("rearm_fill_percent", 70), "rearm_weight_percent": bin_row.get("rearm_weight_percent", 70)},
+        "warnings": rules.config_warnings(bin_row),
+        "utilization": rules.utilisation(bin_row, now) | {"signals_disagree": rules.disagreement(bin_row, now, get_bin_settings().bin_signal_disagree_points)},
     }
     if open_alerts is not None:
         out["open_alerts"] = open_alerts

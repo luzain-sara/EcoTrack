@@ -20,6 +20,25 @@ class BinSettings(BaseSettings):
     # Collection detection in analytics: a fall of at least this many percentage points between readings.
     bin_collection_drop_points: int = 40
 
+    # ---- SMART_BIN dispatch hand-off to Member 2's fleet service (migration 009). DISABLED unless BIN_FLEET_URL is set. ----
+    # The integration key is Member 2's own FLEET_MEMBER1_KEY (the same variable name, so one value serves both sides). It is
+    # read here, used only by the backend, and never returned by any route or written to a log, a cycle row or the firmware.
+    bin_fleet_url: str = ""                          # base URL of the fleet service, e.g. https://fleet.example.com. EMPTY = DISABLED
+    fleet_member1_key: str = ""                      # sent as X-Integration-Key; Member 2 scopes it to SMART_BIN requests only
+    bin_dispatch_timeout_seconds: float = 10.0       # one HTTP call to the fleet (connect and read)
+    bin_dispatch_max_attempts: int = 8               # sends per cycle, then it is parked as FAILED for an official
+    bin_dispatch_backoff_base_seconds: int = 30      # retry delay after attempt n: base * 2**(n-1), capped
+    bin_dispatch_backoff_max_seconds: int = 900
+    bin_dispatch_claim_seconds: int = 60             # lease on a cycle being sent; always longer than the HTTP timeout
+    bin_dispatch_pass_seconds: int = 60              # background pass interval (never below 15; 0 switches the scheduler off)
+    bin_dispatch_poll_seconds: int = 60              # how often an ACTIVE cycle's fleet request is read
+    bin_dispatch_poll_max_backoff_seconds: int = 900
+    bin_dispatch_batch: int = 25                     # cycles handled per pass
+    # Collection triggering (per-bin thresholds live in smart_bins; these are the cross-bin rules).
+    bin_still_full_grace_seconds: int = 600          # after a collection, a bin still reading full this long later is flagged
+    bin_signal_disagree_points: int = 40             # weight % and fill % further apart than this are shown as a disagreement
+    bin_max_estimate_kg: float = 2000.0              # Member 2's limit for estimated_quantity_kg
+
 
 @lru_cache
 def get_bin_settings() -> BinSettings:

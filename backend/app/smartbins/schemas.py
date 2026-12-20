@@ -24,6 +24,11 @@ class BinFields(_Strict):
     clear_percent: int | None = Field(None, ge=1, le=100)
     report_interval_seconds: int | None = Field(None, ge=5, le=3600)
     offline_after_seconds: int | None = Field(None, ge=15, le=86400)
+    # collection (dispatch) thresholds: a signal at/over `collect_*` starts a request; it must fall below `rearm_*` before another can start
+    collect_fill_percent: int | None = Field(None, ge=2, le=100)
+    collect_weight_percent: int | None = Field(None, ge=2, le=100)
+    rearm_fill_percent: int | None = Field(None, ge=1, le=99)
+    rearm_weight_percent: int | None = Field(None, ge=1, le=99)
 
 
 class BinCreate(BinFields):
@@ -69,4 +74,10 @@ def check_consistent(merged: dict) -> str | None:
         return "empty_distance_cm must be greater than full_distance_cm"
     if merged["offline_after_seconds"] < merged["report_interval_seconds"]:
         return "offline_after_seconds must be at least report_interval_seconds"
+    if merged.get("rated_kg") is not None and float(merged.get("tare_kg") or 0) >= float(merged["rated_kg"]):
+        return "tare_kg must be below the load cell's rated_kg"
+    for kind in ("fill", "weight"):
+        collect, rearm = merged.get(f"collect_{kind}_percent", 90), merged.get(f"rearm_{kind}_percent", 70)
+        if not (1 <= rearm < collect <= 100):
+            return f"rearm_{kind}_percent must be below collect_{kind}_percent"
     return None

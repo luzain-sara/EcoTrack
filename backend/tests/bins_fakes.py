@@ -22,7 +22,33 @@ UNIQUE = {
     "smart_bin_devices": [(("key_hash",), None)],
     "smart_bin_readings": [(("bin_id", "measured_at"), lambda r: r.get("measured_at") is not None)],
     "smart_bin_alerts": [(("bin_id", "alert_type"), lambda r: r["status"] == "OPEN")],
+    # migration 009: one OPEN cycle per bin, a unique number and key, one cycle per fleet request
+    "smart_bin_collection_cycles": [(("bin_id",), lambda r: r.get("closed_at") is None), (("bin_id", "cycle_no"), None), (("cycle_key",), None),
+                                    (("fleet_request_id",), lambda r: r.get("fleet_request_id") is not None)],
 }
+
+# the lifecycle edges the guard trigger of migration 009 allows
+CYCLE_EDGES = {"AWAITING_WEIGHT": {"PENDING_SEND", "CANCELLED"}, "PENDING_SEND": {"ACTIVE", "FAILED", "CANCELLED"},
+               "FAILED": {"PENDING_SEND", "CANCELLED"}, "ACTIVE": {"COLLECTED", "CANCELLED"}, "COLLECTED": set(), "CANCELLED": set()}
+
+
+def _check_violation(message):
+    return APIError({"message": message, "code": "23514", "details": "", "hint": ""})
+
+
+def cycle_guard(old: dict, new: dict):
+    """Python mirror of public.smart_bin_cycle_guard() (migration 009; the real trigger is proven in supabase/tests/smart_bin_dispatch.test.mjs)."""
+    for column in ("bin_id", "cycle_no", "cycle_key", "triggered_at"):
+        if new.get(column) != old.get(column):
+            raise _check_violation("a collection cycle keeps its bin, number and key")
+    if old.get("payload") is not None and any(new.get(c) != old.get(c) for c in ("payload", "payload_frozen_at", "estimated_kg")):
+        raise _check_violation("the request payload of a cycle is frozen once set")
+    if old.get("fleet_request_id") is not None and new.get("fleet_request_id") != old.get("fleet_request_id"):
+        raise _check_violation("a cycle keeps its fleet request id")
+    if new["state"] != old["state"] and new["state"] not in CYCLE_EDGES[old["state"]]:
+        raise _check_violation(f"a collection cycle cannot go from {old['state']} to {new['state']}")
+    if old.get("closed_at") is not None and any(new.get(c) != old.get(c) for c in ("closed_at", "collected_at", "cancelled_at")):
+        raise _check_violation("a closed collection cycle cannot be changed")
 
 
 class _BinsQuery(_Query):
@@ -58,6 +84,14 @@ class _BinsQuery(_Query):
             for row in matched:
                 rows.remove(row)
             return SimpleNamespace(data=matched, count=None)
+        if self.action == "update" and self.table_name == "smart_bin_collection_cycles":
+            matched = [row for row in rows if all(test(row) for test in self.filters)]
+            staged = [(row, {**row, **self.payload}) for row in matched]
+            for row, new in staged:
+                cycle_guard(row, new)
+                if new.get("fleet_request_id") is not None and any(o is not row and o.get("fleet_request_id") == new["fleet_request_id"] for o in rows):
+                    raise APIError({"message": "duplicate key value violates unique constraint (fleet_request_id)", "code": "23505", "details": "", "hint": ""})
+            return super().execute()
         return super().execute()
 
 

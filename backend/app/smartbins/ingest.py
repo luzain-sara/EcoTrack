@@ -12,7 +12,7 @@ from datetime import datetime
 
 from postgrest.exceptions import APIError
 
-from app.smartbins import alerts, clock
+from app.smartbins import alerts, clock, cycles
 from app.smartbins.domain import fill_from_distance, next_level, weight_alarm
 from app.smartbins.settings import get_bin_settings
 from app.smartbins.validation import Reading
@@ -42,7 +42,21 @@ def accept(db, bin_row: dict, device_id: str | None, reading: Reading, received_
         except Exception:
             log.exception("could not remove the reading after a failed update")
         raise
+    outcome["collection"] = _evaluate_collection(db, bin_row, outcome, received_at)
     return {"status": "accepted", "bin_id": bin_row["bin_id"], "received_at": clock.iso(received_at), **outcome}
+
+
+def _evaluate_collection(db, bin_row: dict, outcome: dict, received_at: datetime) -> str | None:
+    """Open, complete or re-arm the bin's collection cycle from the state the reading just produced. It touches only the database (never the
+    fleet service) and can never fail the reading: the reading is already stored and its alerts are already raised."""
+    if outcome.get("late") or outcome.get("contended"):
+        return None
+    try:
+        result = cycles.on_reading(db, bin_row["id"], received_at)
+        return result["action"] if result else None
+    except Exception:
+        log.exception("collection evaluation failed for %s; the reading was kept", bin_row["bin_id"])
+        return "error"
 
 
 def _apply(db, bin_row: dict, reading: Reading, received_at: datetime) -> dict:
@@ -62,7 +76,8 @@ def _apply(db, bin_row: dict, reading: Reading, received_at: datetime) -> dict:
             fill = fill_from_distance(reading.distance_cm, bin_state.get("empty_distance_cm"), bin_state.get("full_distance_cm"))
         level = next_level(previous_level, fill if latest else None, bin_state["warning_percent"], bin_state["critical_percent"],
                            bin_state["clear_percent"])
-        alarm = (weight_alarm(previous_alarm, reading.weight_kg, bin_state.get("rated_kg"), cfg.bin_weight_alarm_fraction,
+        gross = None if reading.weight_kg is None else reading.weight_kg + float(bin_state.get("tare_kg") or 0)   # what the load cell actually carries
+        alarm = (weight_alarm(previous_alarm, gross, bin_state.get("rated_kg"), cfg.bin_weight_alarm_fraction,
                               cfg.bin_weight_clear_fraction) if latest else previous_alarm)
 
         changes = {"last_received_at": clock.iso(received_at)}
@@ -71,6 +86,10 @@ def _apply(db, bin_row: dict, reading: Reading, received_at: datetime) -> dict:
             for column, value in (("last_fill_percent", fill), ("last_weight_kg", reading.weight_kg), ("last_distance_cm", reading.distance_cm)):
                 if value is not None:
                     changes[column] = value
+            if reading.weight_kg is not None:
+                changes["last_weight_at"] = clock.iso(effective)           # per-signal freshness: collection decisions use only fresh values
+            if fill is not None:
+                changes["last_fill_at"] = clock.iso(effective)
             if level is not None:
                 changes["level_state"] = level
             changes["weight_alarm"] = alarm
@@ -94,7 +113,7 @@ def _apply(db, bin_row: dict, reading: Reading, received_at: datetime) -> dict:
     if latest and alarm != previous_alarm:
         if alarm:
             created = alerts.open_alert(db, merged, "WEIGHT_NEAR_RATING", "WARNING",
-                                        f"{bin_state['label']}: the load is at {reading.weight_kg:g} kg, close to the load cell's {float(bin_state['rated_kg']):g} kg rating. "
+                                        f"{bin_state['label']}: the load on the cell is {gross:g} kg, close to its {float(bin_state['rated_kg']):g} kg rating. "
                                         "Check the sensor and the bin; this is not a fill level",
                                         weight=reading.weight_kg, opened_at=received_at)
             opened += ["WEIGHT_NEAR_RATING"] if created else []
