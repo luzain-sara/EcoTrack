@@ -32,7 +32,7 @@ before(async () => {
   })
   ;({ renderPageAsync } = await import(pathToFileURL(`${outDir}/entry.mjs`)))
 })
-afterEach(() => { delete globalThis.__FLEET_SNAPSHOT; delete globalThis.__useLoadOverride })
+afterEach(() => { delete globalThis.__FLEET_SNAPSHOT; delete globalThis.__useLoadOverride; delete globalThis.__BINS_SNAPSHOT; delete globalThis.__BINS_ANALYTICS })
 
 const person = (role, officer = false) => ({
   id: 'u1', full_name: 'Test Person', role, is_incident_officer: officer,
@@ -273,7 +273,7 @@ test('Collection History with no completed job says so', async () => {
 test('Overview takes the active-truck count from the fleet service and labels the rest as demonstration data', async () => {
   const html = await page('overview')
   assert.ok(html.includes('<span>Active trucks</span><strong>3</strong>') && html.includes('Live · fleet service'))
-  assert.ok(html.includes('DEMO DATA · Bins, trends and zones') && html.includes('LIVE · Active trucks (fleet service)'))
+  assert.ok(html.includes('DEMO DATA · Bins, alerts and zones: smart bin service unreachable, demonstration bins') && html.includes('LIVE · Active trucks (fleet service)'))
   assert.ok(html.includes('IND-002'))
 })
 
@@ -309,4 +309,152 @@ test('Settings starts from the logged-in admin and says preferences are session-
 test('the sidebar shows the logged-in admin, not a hard-coded name', async () => {
   const html = await page('overview')
   assert.ok(html.includes('<strong>Test Person</strong>') && html.includes('class="avatar">TP<'))
+})
+
+// ---------------------------------------------------------------- Member 1's backend: real bins, alerts and analytics
+const bin = (id, o = {}) => ({
+  bin_id: id, label: `Lamp post ${id}`, area: 'Indiranagar', address: '100 Feet Road', latitude: 12.97, longitude: 77.64, capacity_kg: 40, rated_kg: 10, tare_kg: 1,
+  fill_level_percent: 40, weight_kg: 6.5, distance_cm: 30, last_updated: '2026-12-20T09:59:30+00:00', seconds_since_last_reading: 20, level_state: 'NORMAL',
+  online: true, stale: false, status: 'NORMAL', weight_alarm: false, has_data: true, report_interval_seconds: 30, offline_after_seconds: 90, is_active: true, open_alerts: 0, ...o,
+})
+const BINS = {
+  total: 5, items: [
+    bin('IND-101'),
+    bin('IND-102', { fill_level_percent: 78, weight_kg: 8.1, status: 'WARNING', open_alerts: 1 }),
+    bin('ULS-201', { area: 'Ulsoor', fill_level_percent: 96, weight_kg: 9.4, status: 'CRITICAL', open_alerts: 1 }),
+    bin('ULS-202', { area: 'Ulsoor', fill_level_percent: 55, weight_kg: 5, online: false, stale: true, status: 'OFFLINE', seconds_since_last_reading: 7200, open_alerts: 1 }),
+    bin('DML-301', { area: 'Domlur', fill_level_percent: null, weight_kg: null, online: false, has_data: false, status: 'NO_DATA', seconds_since_last_reading: null, latitude: null, longitude: null }),
+  ],
+}
+const ALERTS = {
+  total: 3, items: [
+    { id: 'al-1', bin_id: 'ULS-201', bin_label: 'Lamp post ULS-201', area: 'Ulsoor', alert_type: 'FILL_CRITICAL', severity: 'CRITICAL', status: 'OPEN', message: 'Fill level 96% (critical at 90%)', fill_level_percent: 96, weight_kg: 9.4, opened_at: '2026-12-20T09:50:00+00:00' },
+    { id: 'al-2', bin_id: 'IND-102', bin_label: 'Lamp post IND-102', area: 'Indiranagar', alert_type: 'FILL_WARNING', severity: 'WARNING', status: 'OPEN', message: 'Fill level 78% (warning at 75%)', fill_level_percent: 78, weight_kg: 8.1, opened_at: '2026-12-20T09:00:00+00:00' },
+    { id: 'al-3', bin_id: 'ULS-202', bin_label: 'Lamp post ULS-202', area: 'Ulsoor', alert_type: 'OFFLINE', severity: 'WARNING', status: 'OPEN', message: 'No reading for 2 h', fill_level_percent: 55, weight_kg: 5, opened_at: '2026-12-20T07:00:00+00:00' },
+  ],
+}
+const RESOLVED = { total: 1, items: [{ id: 'al-0', bin_id: 'IND-101', bin_label: 'Lamp post IND-101', area: 'Indiranagar', alert_type: 'FILL_WARNING', severity: 'WARNING', status: 'RESOLVED', message: 'Fill level 80%', fill_level_percent: 80, weight_kg: 7, opened_at: '2026-12-19T09:00:00+00:00', resolved_at: '2026-12-19T12:00:00+00:00', resolution: 'MANUAL' }] }
+const ANALYTICS = {
+  window_days: 7, sampled: false,
+  summary: { bins_total: 5, bins_online: 3, bins_offline: 1, bins_no_data: 1, critical: 1, warning: 1, normal: 1, open_alerts: 3, average_fill_percent: 71.3, collections_detected: 4 },
+  bins: [{ bin_id: 'IND-101', readings: 100, availability_percent: 90, alerts_opened: 2 }, { bin_id: 'ULS-201', readings: 50, availability_percent: 70, alerts_opened: 1 }, { bin_id: 'DML-301', readings: 0, availability_percent: 0, alerts_opened: 0 }],
+  daily: [{ date: '2026-12-19', readings: 120, average_fill_percent: 61.5, max_fill_percent: 92 }, { date: '2026-12-20', readings: 30, average_fill_percent: 70, max_fill_percent: 96 }],
+}
+const withBins = (extra = {}) => { globalThis.__BINS_SNAPSHOT = { bins: BINS, alerts: ALERTS, resolved: RESOLVED, ...extra } }
+const binPage = (name, snapshot) => { withBins(snapshot); return page(name) }
+
+test('Smart Bins lists the registered bins from the bin service and none of the demonstration ones', async () => {
+  const html = await binPage('smart-bins')
+  for (const id of ['IND-101', 'IND-102', 'ULS-201', 'ULS-202', 'DML-301']) assert.ok(html.includes(id), id)
+  for (const demo of ['IND-002', 'ULS-001', 'DML-001', 'illustrative', 'Simulated']) assert.ok(!html.includes(demo), `still shows ${demo}`)
+  assert.ok(html.includes('LIVE · Bins and sensors (smart bin service)') && !html.includes('DEMO DATA · Bins and sensors'))
+  assert.ok(html.includes('Showing 5 of 5 registered bins'))
+})
+
+test('Smart Bins shows weight over capacity, the fill bar and an honest state for offline and never-reported bins', async () => {
+  const html = await binPage('smart-bins')
+  assert.ok(html.includes('6.5 / 40 kg') && html.includes('<strong>78%</strong>') && html.includes('<strong>96%</strong>'))
+  assert.ok(html.includes('status-badge warning') && html.includes('status-badge critical') && html.includes('status-badge offline'))
+  assert.ok(html.includes('status-badge no-data') && html.includes('Never reported'), 'a bin with no reading is "No data", not "Normal"')
+  assert.ok(html.includes('fill-stale'), 'the offline bin shows its last fill greyed')
+  assert.ok(html.includes('2 h ago') && html.includes('20 s ago'))
+  assert.ok(!/NaN|>undefined<|>null<|undefined kg|null%/.test(html))
+})
+
+test('Smart Bins counts come from the real bins (offline and no-data are not counted as normal)', async () => {
+  const html = await binPage('smart-bins')
+  assert.ok(html.includes('<span>Offline bins</span><strong>2</strong>'), 'one offline plus one never reported')
+  assert.ok(html.includes('Sensor silent (last reading greyed) or never reported'))
+  assert.ok(/<h2>1<\/h2><p class="stat-note">Operating safely/.test(html), 'exactly one normal bin (IND-101)')
+})
+
+test('Overview figures are computed from the real bins and alerts, with no invented totals', async () => {
+  const html = await binPage('overview')
+  assert.ok(html.includes('Registered in the smart bin service') && !html.includes('Across 3 demonstration zones'))
+  assert.ok(html.includes('<span>Active alerts</span><strong>3</strong>'))
+  assert.ok(html.includes('<span>Waste monitored</span><strong>24 <small>kg</small></strong>'), 'only bins reporting now: 6.5 + 8.1 + 9.4; the offline bin is excluded')
+  assert.ok(html.includes('Showing 5 of 5 registered bins'))
+  assert.ok(!html.includes('2,480') && !html.includes('105'))
+  assert.ok(html.includes('LIVE · Bins, alerts and zones (smart bin service)'))
+})
+
+test('the Collection Alerts nav badge and the notification popover use the real open-alert count', async () => {
+  const html = await binPage('overview')
+  assert.ok(html.includes('<span class="nav-count">3</span>'))
+  assert.ok(!html.includes('2 critical bins need collection attention.'))
+})
+
+test('Collection Alerts shows the real open alerts with a Resolve button, and the resolved ones disabled', async () => {
+  const html = await binPage('alerts')
+  assert.ok(html.includes('Fill level 96% (critical at 90%)') && html.includes('No reading for 2 h') && /Opened \d+ (min|h|d) ago/.test(html), 'opening time is shown relative to now')
+  for (const id of ['ULS-201', 'IND-102', 'ULS-202']) assert.ok(html.includes(`<strong>${id}</strong>`), id)
+  assert.equal((html.match(/Resolve alert/g) || []).length, 3, 'one Resolve button per open alert')
+  assert.ok(/<button class="action-button" disabled="">[^]*?Resolved<\/button>/.test(html), 'the resolved record is kept, with a disabled button')
+  assert.ok(html.includes('Latest resolved, kept on record'))
+  assert.ok(!html.includes('ALT-201') && !html.includes('session-only'))
+  assert.ok(html.includes('LIVE · Alerts from the smart bin service; Resolve is saved'))
+  assert.ok(!html.includes('status-badge sensor-fault'))
+})
+
+test('an offline alert is labelled Offline and a weight-near-rating alert is a sensor fault, not a fill level', async () => {
+  const weird = { total: 1, items: [{ ...ALERTS.items[0], id: 'al-9', alert_type: 'WEIGHT_NEAR_RATING', severity: 'WARNING', message: 'Weight 9.2 kg is near the 10 kg rating' }] }
+  const html = await binPage('alerts', { alerts: weird })
+  assert.ok(html.includes('status-badge sensor-fault') && html.includes('Weight 9.2 kg is near the 10 kg rating'))
+  assert.ok((await binPage('alerts')).includes('status-badge offline'))
+})
+
+test('with no open alerts the page says so', async () => {
+  const html = await binPage('alerts', { alerts: { total: 0, items: [] }, resolved: { total: 0, items: [] } })
+  assert.ok(html.includes('No open alerts. Bins are within their limits.'))
+})
+
+test('the City Map receives the real bins (the map itself skips a bin with no coordinates)', async () => {
+  const html = await binPage('city-map')
+  assert.ok(html.includes('[bin map: 5 bins]'))
+  assert.ok(html.includes('Offline / no data') && html.includes('Registered bin locations'))
+})
+
+test('Analytics (live) reads the bin analytics: summary, daily fill history, availability and a LIVE tag', async () => {
+  globalThis.__BINS_ANALYTICS = ANALYTICS
+  const html = await binPage('analytics')
+  assert.ok(html.includes('<h2>71.3%</h2>') && html.includes('<h2>3 / 5</h2>') && html.includes('Fill level history'))
+  assert.ok(html.includes('Sensor availability') && html.includes('80%'), 'two reporting bins at 90% and 70%')
+  assert.ok(html.includes('LIVE · Fill history and bin figures (smart bin service)'))
+})
+
+test('Analytics (live) with no readings yet says so instead of drawing an empty chart', async () => {
+  const html = await binPage('analytics')
+  assert.ok(html.includes('No readings in this period yet.'))
+})
+
+test('while the bin service is unreachable the dashboard says so and shows labelled demonstration bins, never a mix', async () => {
+  globalThis.__BINS_SNAPSHOT = { errors: { bins: 'Network Error' } }
+  const html = await page('smart-bins')
+  assert.ok(html.includes('DEMO DATA · Bins and sensors: smart bin service unreachable, demonstration bins'))
+  assert.ok(html.includes('The smart bin service could not be reached') && html.includes('Network Error'))
+  assert.ok(html.includes('IND-002') && !html.includes('IND-101'))
+})
+
+test('the first poll shows a loading state, not demonstration bins', async () => {
+  globalThis.__BINS_SNAPSHOT = { loading: true, errors: {} }
+  const html = await page('smart-bins')
+  assert.ok(html.includes('Loading bins') && !html.includes('IND-002'))
+})
+
+test('a failing alerts list does not hide the bins (they stay live)', async () => {
+  const html = await binPage('smart-bins', { alerts: undefined, resolved: undefined, errors: { alerts: 'boom' } })
+  assert.ok(html.includes('IND-101') && html.includes('LIVE · Bins and sensors'))
+})
+
+test('no registered bins yet: an empty, honest page that points at the setup guide', async () => {
+  const html = await binPage('smart-bins', { bins: { total: 0, items: [] }, alerts: { total: 0, items: [] }, resolved: { total: 0, items: [] } })
+  assert.ok(html.includes('No bins are registered yet.') && html.includes('docs/SMART_BIN_BACKEND.md'))
+  assert.ok(!html.includes('IND-002'))
+})
+
+test('the live pages never leak a credential-looking value', async () => {
+  for (const name of ['overview', 'smart-bins', 'city-map', 'alerts', 'analytics']) {
+    const html = await binPage(name)
+    assert.ok(!/bdk_|X-Device-Key|X-Integration-Key|service_role/i.test(html), name)
+  }
 })

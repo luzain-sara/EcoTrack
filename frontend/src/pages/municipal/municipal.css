@@ -405,6 +405,7 @@
   .normal-dot{background:#269b69}
   .warning-dot{background:#d49a3d}
   .critical-dot{background:#d65b4b}
+  .offline-dot{background:#8a968f}
   .analytics-chart{height:360px;padding:12px 22px 24px}
   .performance-list{display:grid;gap:18px;padding:8px 22px 22px}
   .performance-list div{display:flex;justify-content:space-between;gap:12px;color:#718078}
@@ -476,6 +477,9 @@
   .status-badge.rejected, .status-badge.declined { background: #fff0ed; color: #c45d4f; }
   .status-badge.live { background: #e8f5ed; color: #258153; }
   .status-badge.stale { background: #fff5e5; color: #b27c2f; }
+  .status-badge.no-data { background: #eef2f0; color: #69776f; font-style: italic; }
+  .status-badge.sensor-fault { background: #fff0ed; color: #c45d4f; }
+  .fill-progress.fill-stale { background: #b9c3bd; }
   .status-badge.no-gps { background: #eef2f0; color: #69776f; }
 
   @media (max-width: 760px) {

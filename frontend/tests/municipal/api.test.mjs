@@ -115,3 +115,106 @@ test('history statistics count today by the local calendar day and open jobs by 
   ], now)
   assert.deepEqual([s.recorded, s.wasteKg, s.today, s.open], [2, 14.5, 1, 2])
 })
+
+// ---------------------------------------------------------------- Member 1's smart bin backend
+const BIN = { bin_id: 'IND-101', label: 'Lamp post', area: 'Indiranagar', latitude: 12.97, longitude: 77.64, capacity_kg: 40, rated_kg: 10, fill_level_percent: 40, weight_kg: 6.5,
+  seconds_since_last_reading: 20, online: true, stale: false, status: 'NORMAL', has_data: true, weight_alarm: false, open_alerts: 0, report_interval_seconds: 30 }
+
+test('the bin poll reads the bin list, the open alerts and the latest resolved ones (three GETs, admin token)', async () => {
+  respond = (c) => ({ data: c.url === '/smart-bins' ? { items: [BIN], total: 1 } : { items: [], total: 0 } })
+  const snapshot = await m.loadSmartBins()
+  assert.deepEqual(calls.map((c) => [c.method, c.url, c.params?.status, c.params?.limit, c.auth]),
+    [['get', '/smart-bins', undefined, undefined, 'Bearer test-admin-token'], ['get', '/smart-bins/alerts', 'OPEN', 200, 'Bearer test-admin-token'], ['get', '/smart-bins/alerts', 'RESOLVED', 20, 'Bearer test-admin-token']])
+  assert.deepEqual(Object.keys(snapshot).sort(), ['alerts', 'bins', 'errors', 'resolved'])
+  assert.deepEqual(snapshot.errors, {})
+  assert.ok(calls.every((c) => c.method === 'get'), 'polling never writes')
+})
+
+test('a failing alert list does not hide the bins, and each failure keeps its own message', async () => {
+  respond = (c) => c.url === '/smart-bins/alerts' ? { status: 503, data: { detail: 'Smart bin tables are missing: apply migration 008', code: 'MIGRATION_REQUIRED' } } : { data: { items: [BIN], total: 1 } }
+  const snapshot = await m.loadSmartBins()
+  assert.ok(snapshot.bins && !snapshot.alerts && !snapshot.resolved)
+  assert.match(snapshot.errors.alerts, /migration 008/)
+  assert.ok(!snapshot.errors.bins)
+})
+
+test('a 403 (a non-admin token) or an unreachable service is reported, never turned into bins', async () => {
+  respond = () => ({ status: 403, data: { detail: 'Administrator access required' } })
+  const snapshot = await m.loadSmartBins()
+  assert.ok(!snapshot.bins)
+  assert.match(snapshot.errors.bins, /Administrator access required/)
+})
+
+test('Resolve sends one POST to the alert, with the admin token, and an optional note', async () => {
+  respond = () => ({ data: { id: 'al-1', status: 'RESOLVED' } })
+  await m.resolveAlert('al-1')
+  await m.resolveAlert('al-2', 'emptied by crew')
+  assert.deepEqual(calls.map((c) => [c.method, c.url, c.auth]), [['post', '/smart-bins/alerts/al-1/resolve', 'Bearer test-admin-token'], ['post', '/smart-bins/alerts/al-2/resolve', 'Bearer test-admin-token']])
+  assert.ok(!calls.some((c) => /device|key|secret/i.test(JSON.stringify(c))))
+})
+
+test('a failed Resolve rejects with the server message (the dashboard shows it, the alert stays open)', async () => {
+  respond = () => ({ status: 404, data: { detail: 'Alert not found', code: 'ALERT_NOT_FOUND' } })
+  await assert.rejects(m.resolveAlert('nope'), (error) => error.response.status === 404)
+})
+
+test('an alert id is escaped in the URL', async () => {
+  respond = () => ({ data: {} })
+  await m.resolveAlert('a/b?c')
+  assert.equal(calls[0].url, '/smart-bins/alerts/a%2Fb%3Fc/resolve')
+})
+
+test('analytics asks for the chosen period only', async () => {
+  respond = () => ({ data: { daily: [] } })
+  await m.binsApi.analytics(30)
+  assert.deepEqual([calls[0].url, calls[0].params], ['/smart-bins/analytics', { days: 30 }])
+})
+
+test('bin rows: states, offline and never-reported bins, units, and no invented numbers', () => {
+  const rows = m.binRows([
+    BIN,
+    { ...BIN, bin_id: 'B2', status: 'OFFLINE', online: false, stale: true, seconds_since_last_reading: 7200, weight_kg: 5.123456 },
+    { ...BIN, bin_id: 'B3', status: 'NO_DATA', online: false, has_data: false, fill_level_percent: null, weight_kg: null, seconds_since_last_reading: null, area: null, latitude: null, longitude: null },
+    { ...BIN, bin_id: 'B4', status: 'CRITICAL', weight_alarm: true, open_alerts: 2 },
+  ])
+  assert.deepEqual(rows.map((r) => r.status), ['Normal', 'Offline', 'No data', 'Critical'])
+  assert.deepEqual(rows.map((r) => r.time), ['20 s ago', '2 h ago', 'never', '20 s ago'])
+  assert.equal(rows[1].weight, 5.12)
+  assert.deepEqual([rows[2].fill, rows[2].weight, rows[2].online, rows[2].hasData, rows[2].area, rows[2].lat], [null, null, false, false, '—', null])
+  assert.deepEqual([rows[3].weightAlarm, rows[3].openAlerts], [true, 2])
+  assert.equal(m.statusWord('SOMETHING_NEW'), 'No data', 'an unknown state is never shown as healthy')
+})
+
+test('bin statistics count every state, and the monitored weight ignores bins that are not reporting', () => {
+  const rows = m.binRows([BIN, { ...BIN, bin_id: 'B2', status: 'WARNING', weight_kg: 3.5, open_alerts: 1 }, { ...BIN, bin_id: 'B3', status: 'OFFLINE', online: false, weight_kg: 9 }, { ...BIN, bin_id: 'B4', status: 'NO_DATA', online: false, weight_kg: null }])
+  assert.deepEqual(m.binStats(rows), { total: 4, normal: 1, warning: 1, critical: 0, offline: 1, noData: 1, online: 2, openAlerts: 1 })
+  assert.equal(m.monitoredKg(rows), 10)
+  assert.deepEqual(m.areaCounts(rows), [{ area: 'Indiranagar', bins: 4 }])
+})
+
+test('alert rows: type decides the label, resolved alerts are marked, unknown severities stay a warning', () => {
+  const base = { id: 'x', bin_id: 'B1', bin_label: 'Lamp', area: 'Ulsoor', status: 'OPEN', message: 'msg', opened_at: '2026-12-20T09:00:00+00:00' }
+  const now = Date.parse('2026-12-20T09:30:00Z')
+  const rows = m.alertRows([
+    { ...base, alert_type: 'FILL_CRITICAL', severity: 'CRITICAL' }, { ...base, alert_type: 'FILL_WARNING', severity: 'WARNING' }, { ...base, alert_type: 'OFFLINE', severity: 'WARNING' },
+    { ...base, alert_type: 'WEIGHT_NEAR_RATING', severity: 'WARNING' }, { ...base, alert_type: 'FILL_WARNING', severity: 'ODD' }, { ...base, alert_type: 'FILL_WARNING', severity: 'WARNING', status: 'RESOLVED' },
+  ], now)
+  assert.deepEqual(rows.map((r) => r.level), ['Critical', 'Warning', 'Offline', 'Sensor fault', 'Warning', 'Warning'])
+  assert.deepEqual(rows.map((r) => r.resolved), [false, false, false, false, false, true])
+  assert.equal(rows[0].time, '30 min ago')
+  assert.equal(rows[0].area, 'Ulsoor · Lamp')
+})
+
+test('analytics helpers: daily series and availability only over bins that have reported', () => {
+  const analytics = { daily: [{ date: '2026-12-19', readings: 10, average_fill_percent: 50, max_fill_percent: 80 }], bins: [{ readings: 10, availability_percent: 90 }, { readings: 5, availability_percent: 70 }, { readings: 0, availability_percent: 0 }] }
+  assert.deepEqual(m.dailySeries(analytics), [{ day: '19 Dec', average: 50, peak: 80, readings: 10 }])
+  assert.equal(m.availabilityPct(analytics), 80)
+  assert.equal(m.availabilityPct({ bins: [] }), null)
+  assert.deepEqual(m.dailySeries(null), [])
+})
+
+test('relative times', () => {
+  assert.deepEqual([5, 45, 300, 7200, 400000].map(m.ago), ['just now', '45 s ago', '5 min ago', '2 h ago', '5 d ago'])
+  assert.equal(m.ago(null), 'never')
+  assert.equal(m.ago(Number.NaN), 'never')
+})
