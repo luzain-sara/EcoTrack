@@ -9,8 +9,9 @@ from app.auth import CurrentUser, require_admin
 from app.config import get_settings
 from app.db import get_db
 from app.schemas import CollectionStatusUpdate
-from app.services import bins, events
+from app.services import bins, collection_reconcile, events
 from app.services import complaints as service
+from app.services.dispatch import get_dispatch_client
 
 router = APIRouter(tags=["integrations"])
 
@@ -24,7 +25,7 @@ def require_integration_key(x_integration_key: str = Header("")) -> None:
 
 
 @router.post("/integrations/collection-status", dependencies=[Depends(require_integration_key)])
-def collection_status(update: CollectionStatusUpdate, db=Depends(get_db)):
+def collection_status(update: CollectionStatusUpdate, db=Depends(get_db), dispatcher=Depends(get_dispatch_client)):
     """Member 2 calls this when a driver starts or finishes a collection."""
     try:
         complaint_id = UUID(update.source_id)
@@ -56,15 +57,32 @@ def collection_status(update: CollectionStatusUpdate, db=Depends(get_db)):
         return JSONResponse(status_code=409, content={
             "detail": "A cancellation of this dispatch request is unfinished; try again later", "code": "CANCELLATION_IN_PROGRESS"})
 
-    if complaint["status"] in {"SUBMITTED", "UNDER_REVIEW", "VERIFIED"}:
-        # Not assigned (yet, or any more: the fleet may have withdrawn the truck and the complaint went back to
-        # VERIFIED). A report from an old assignment must never put the complaint back on a truck nobody approved.
-        # 409 is what the sender retries with backoff: if a new truck is approved the report is then accepted.
+    if complaint["status"] == "VERIFIED":
+        # Back in VERIFIED: the fleet may have withdrawn the truck we approved. A report from the OLD assignment must never
+        # put the complaint back on a truck nobody approved, but a report for a truck the fleet itself assigned afterwards is
+        # real. Only the fleet's own answer can tell the two apart (services/collection_reconcile.py).
+        decision = collection_reconcile.decide(dispatcher, complaint, update.status, update.request_id)
+        extra = {**details, "complaint_status": complaint["status"], "reason": decision.reason}
+        if decision.kind == "ignore":
+            events.audit(db, None, "COLLECTION_STATUS_IGNORED", "complaint", complaint["id"], extra)
+            return {"status": "RESOLVED" if decision.info.get("request_status") == "COLLECTED" else "IN_PROGRESS", "ignored": True}
+        if decision.kind == "refuse":
+            events.audit(db, None, "COLLECTION_STATUS_REFUSED", "complaint", complaint["id"],
+                         {**extra, **{k: v for k, v in decision.info.items() if k in {"code", "kind", "upstream_status"}}})
+            return JSONResponse(status_code=409, content={"detail": decision.detail, "code": decision.code})
+        collection_reconcile.adopt(db, complaint, decision.target, decision.info,
+                                   update.notes if decision.target == "RESOLVED" else None)
+        events.audit(db, None, "COLLECTION_STATUS_RECEIVED", "complaint", complaint["id"],
+                     {"status": update.status, "request_id": update.request_id, "reconciled": True})
+        return {"status": decision.target}
+    if complaint["status"] in {"SUBMITTED", "UNDER_REVIEW"}:
         events.audit(db, None, "COLLECTION_STATUS_REFUSED", "complaint", complaint["id"],
                      {**details, "reason": "not_assigned", "complaint_status": complaint["status"]})
         return JSONResponse(status_code=409, content={
             "detail": f"This complaint is {complaint['status']} and has no approved truck, so a collection report cannot be applied",
             "code": "COMPLAINT_NOT_ASSIGNED"})
+    # ASSIGNED / IN_PROGRESS: the fleet may have swapped the truck since we stored it; show the truck that is really coming
+    collection_reconcile.refresh_truck(db, dispatcher, complaint)
 
     target = "IN_PROGRESS" if update.status == "IN_PROGRESS" else "RESOLVED"
     if target == "IN_PROGRESS" and complaint["status"] == "RESOLVED":

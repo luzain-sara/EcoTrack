@@ -92,8 +92,21 @@ We never choose the truck.
 - The body is strict: any field other than `source_id`, `request_id`, `status`, `notes` → 422;
   `status` other than `IN_PROGRESS` / `COLLECTED` → 422; `notes` ≤ 1000 characters.
 - The complaint must already be `ASSIGNED` (an official approved your recommendation). A callback for a
-  complaint that is still `VERIFIED` is refused with 409. `COLLECTED` on an `ASSIGNED` complaint is
-  accepted and steps through `IN_PROGRESS` itself.
+  complaint that was never approved (`SUBMITTED` / `UNDER_REVIEW`) is refused with 409. `COLLECTED` on an
+  `ASSIGNED` complaint is accepted and steps through `IN_PROGRESS` itself.
+- **A complaint that is `VERIFIED` again** (you withdrew its truck, we moved it back, and your officer then assigned
+  another truck on the SAME request): we do not trust the callback, we read `GET /api/dispatch/requests/{id}` and apply it only
+  when that answer shows the same request for THIS complaint (`request_id`, `source: CITIZEN_COMPLAINT`, `source_id`), not
+  `CANCELLED`, the assignment not `CANCELLED`/`DECLINED`, and the state at least as far as the report (`IN_PROGRESS` needs the
+  request `IN_PROGRESS`, `COLLECTED` needs `COLLECTED` and an assignment that is `COMPLETED` or absent). It is then applied
+  as the normal chain `VERIFIED → ASSIGNED → IN_PROGRESS [→ RESOLVED]` (history rows and citizen notifications for each
+  step), with the truck your answer names. The complaint id and request id never change and no second request is created.
+  Replies: 200 `{"status": ...}` when applied; 200 `{"ignored": true}` for an `IN_PROGRESS` report the request has already
+  moved past (the `COLLECTED` one still resolves it); 409 `COLLECTION_NOT_CONFIRMED` (your state is not that far yet),
+  409 `COMPLAINT_NOT_ASSIGNED` (still awaiting a truck / cancelled / superseded), 409 `REQUEST_MISMATCH` (your answer is for
+  another request or complaint), 409 `FLEET_STATUS_UNAVAILABLE` (we could not read your status; nothing changed). Every 409 is
+  retryable: send the same body again later (your retry, or a requeue of a parked callback) and it is accepted once your state
+  confirms it. `VERIFIED → RESOLVED` is still not a legal complaint move; a report we cannot confirm resolves nothing.
 - `category` in the request we send you is one of `OVERFLOWING_BIN`, `UNCOLLECTED_GARBAGE`,
   `MISSED_COLLECTION`, `ILLEGAL_DUMPING`, `ROAD_DUMPING`, `HAZARDOUS_WASTE`, `OTHER`; `priority` is
   `LOW`, `MEDIUM` or `HIGH`. Do not reject values you do not recognise.
