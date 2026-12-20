@@ -6,6 +6,13 @@ Prepared 2026-12-20 by Member 3 (Rachana) **for Vaishnavi (Member 1) to confirm*
 tracking and dispatch. Member 3 owns citizen complaints, incident reports and notifications. Nothing here implements Member 1's backend,
 touches a teammate's branch, applies a migration or sends a request anywhere. Everything below marked *proposed* needs Vaishnavi's answer.
 
+> **Update, branch `feature/member1-backend`:** the backend that this document proposed now exists as a **proposal for Vaishnavi to review**
+> (endpoint `POST /api/telemetry/readings`, header `X-Device-Key`, per-bin hashed and revocable keys, thresholds 75/90 with hysteresis
+> to 70, offline after 3 x the interval, weight limited by the bin's own `rated_kg`, transition-based persistent alerts). Contract,
+> migration 008, setup and limits: [SMART_BIN_BACKEND.md](SMART_BIN_BACKEND.md). The firmware's `interval` setting, key checks and
+> URL checks were added to match it. Statuses below are unchanged: **nothing is confirmed by Vaishnavi, applied to a hosted
+> database, compiled or tested on hardware.** Section 6's questions still stand: the implementation is one possible answer to each, for Vaishnavi to accept or change.
+
 ## 1. Status of each statement
 
 | Statement | Status |

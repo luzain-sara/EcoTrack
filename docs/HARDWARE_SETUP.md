@@ -18,7 +18,7 @@ Read this table before trusting anything else in this document.
 | `hardware/tests/test_bin_math.cpp` | **Written, NOT run** | PC unit test of the arithmetic; the expected numbers were calculated independently in Python |
 | Telemetry example `telemetry.h` | **Proposed example, off by default, NOT compiled** | not connected to any endpoint |
 | Physical behaviour (readings, calibration, mounting, noise, range) | **NOT tested** | nothing has been assembled |
-| Telemetry contract | **Proposed** | Vaishnavi has not confirmed it |
+| Telemetry contract | **Proposed, now implemented in the backend (unreviewed)** | `feature/member1-backend` implements it ([SMART_BIN_BACKEND.md](SMART_BIN_BACKEND.md)) and a test checks the firmware sources against the server; Vaishnavi has not confirmed it, and nothing has been run end to end with a device |
 
 Nothing in this repository claims the firmware works until a Verify, an upload and the checklist in section 9 have been done on real hardware.
 When they are, change the table above and note the Arduino core and library versions used.

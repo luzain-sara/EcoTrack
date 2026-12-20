@@ -131,10 +131,10 @@ test('the bin poll reads the bin list, the open alerts and the latest resolved o
 })
 
 test('a failing alert list does not hide the bins, and each failure keeps its own message', async () => {
-  respond = (c) => c.url === '/smart-bins/alerts' ? { status: 503, data: { detail: 'Smart bin tables are missing: apply migration 008', code: 'MIGRATION_REQUIRED' } } : { data: { items: [BIN], total: 1 } }
+  respond = (c) => c.url === '/smart-bins/alerts' ? { status: 502, data: { detail: 'The database service returned an error' } } : { data: { items: [BIN], total: 1 } }
   const snapshot = await m.loadSmartBins()
   assert.ok(snapshot.bins && !snapshot.alerts && !snapshot.resolved)
-  assert.match(snapshot.errors.alerts, /migration 008/)
+  assert.match(snapshot.errors.alerts, /database service returned an error/)
   assert.ok(!snapshot.errors.bins)
 })
 

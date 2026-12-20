@@ -3,6 +3,9 @@
 Member 1's dashboard (Vaishnavi, `feature/municipal-dashboard` @ `7d78353`) mounted in the shared app by Member 3
 while she was unavailable. Her branch is untouched. This is a **local integration branch, not pushed, not merged**.
 
+> On branch `feature/member1-backend` the bin sections are connected to the real bin backend (table below, and
+> [SMART_BIN_BACKEND.md](SMART_BIN_BACKEND.md)); "Not done" and "Remaining for Vaishnavi" describe the state of the integration branch without it.
+
 ## What was done
 - Route `/municipal`, **admin only** (`ProtectedRoute roles={['admin']}`), inside the shared `Layout` (header, bell, profile,
   log out and role navigation are unchanged; admins get one extra link, "Municipal"). `Layout` gives this one route the full
@@ -24,7 +27,7 @@ while she was unavailable. Her branch is untouched. This is a **local integratio
 | Overview | "Active trucks" is real (trucks in ACTIVE status); everything else demo |
 | Analytics | Charts demo; the "Complaint resolution" and "Fleet availability" rows are real (tagged LIVE) |
 | Settings | Name and email start from the login; preferences are session-only |
-| Smart Bins, City Map, Collection Alerts | **Demo** (no bin API exists: sensor ingestion is not built) |
+| Smart Bins, City Map, Collection Alerts, Overview bin figures, Analytics fill history | **Real on `feature/member1-backend`**: `GET /api/smart-bins`, `/alerts?status=OPEN` and `RESOLVED` (polled every 15 s), `POST /api/smart-bins/alerts/{id}/resolve` (saved), `GET /api/smart-bins/analytics?days=` (see [SMART_BIN_BACKEND.md](SMART_BIN_BACKEND.md)). If the bin service is unreachable the page shows the labelled demonstration bins with the error, and never mixes real and demo bins. **On this integration branch (`integration/municipal-dashboard`) they are still demo.** |
 
 Every section shows a LIVE / DEMO DATA / UNAVAILABLE label. The dashboard only reads; it never calls a fleet write endpoint.
 

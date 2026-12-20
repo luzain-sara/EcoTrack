@@ -249,3 +249,5 @@ A cancelled complaint never returns to `ASSIGNED`/`IN_PROGRESS`/`RESOLVED` throu
 - **Bins (proposed):** `GET {BIN_API_URL}/api/bins/{bin_id}` (our key: `BIN_API_KEY`) →
   `{bin_id, label, area, latitude, longitude, fill_level_percent, weight_kg, last_updated}`.
   While `BIN_API_URL` is empty, sample bins `BIN-001`–`BIN-003` are used, labelled `MOCK DATA`.
+- **Provider side (proposal, branch `feature/member1-backend`):** device telemetry `POST /api/telemetry/readings`, admin
+  `/api/smart-bins/...`, and the separate bin service that serves `GET /api/bins/{bin_id}`: see [SMART_BIN_BACKEND.md](SMART_BIN_BACKEND.md).

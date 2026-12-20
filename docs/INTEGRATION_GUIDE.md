@@ -149,6 +149,8 @@ municipal dashboard.
   can also set it.
 - Any error or timeout simply hides the bin card. The complaint page still loads.
 - Until `BIN_API_URL` is set, sample bins `BIN-001` to `BIN-003` appear labelled `MOCK DATA`.
+- A proposal for the provider side (a separate service, because our admin `GET /api/bins/{bin_id}` has the same path) is on branch
+  `feature/member1-backend`: see [SMART_BIN_BACKEND.md](SMART_BIN_BACKEND.md). It is not merged and not confirmed by Member 1.
 
 ### Complaints (Member 1 consumes)
 - **Easiest:** mount our pages `frontend/src/pages/admin/ComplaintReview.jsx` and
