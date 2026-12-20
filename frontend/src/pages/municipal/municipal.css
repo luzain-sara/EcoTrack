@@ -492,11 +492,12 @@
   .collection-stats div { padding: 10px 12px; border: 1px solid #e6ece8; border-radius: 10px; background: #fafcfb; }
   .collection-stats span { display: block; font-size: 10px; color: #69776f; }
   .collection-stats strong { font-size: 18px; }
-  .collection-details { max-width: 340px; font-size: 11px; line-height: 1.45; }
+  .collection-details { width: 280px; max-width: 280px; font-size: 11px; line-height: 1.45; white-space: normal; overflow-wrap: anywhere; }
   .collection-details .still-full { display: block; margin-top: 4px; color: #c45d4f; }
-  .collection-actions { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+  .collection-actions { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; min-width: 132px; }
+  .collection-actions .action-button, .collection-actions .link-button { white-space: nowrap; }
   .collection-actions input { width: 150px; padding: 6px 8px; border: 1px solid #dbe4de; border-radius: 8px; font: inherit; font-size: 11px; }
-  .rearm-confirm { display: flex; gap: 6px; align-items: flex-start; max-width: 230px; font-size: 11px; line-height: 1.4; color: #3d4a43; }
+  .rearm-confirm { white-space: normal; display: flex; gap: 6px; align-items: flex-start; max-width: 230px; font-size: 11px; line-height: 1.4; color: #3d4a43; }
   .collection-actions .rearm-confirm input { width: auto; padding: 0; margin-top: 2px; }
   .link-button { border: 0; background: transparent; padding: 0; font: inherit; font-size: 11px; font-weight: 700; color: #9c3f33; text-decoration: underline; cursor: pointer; }
   .collection-form { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; margin-top: 14px; padding-top: 14px; border-top: 1px solid #e6ece8; }

@@ -161,7 +161,7 @@ function CollectionPanel({ snapshot, refreshAll, binIds }) {
     <div className="table-wrap"><table><thead><tr><th>BIN</th><th>QUANTITY</th><th>PROGRESS</th><th>FLEET REQUEST</th><th>TRUCK</th><th>DETAILS</th><th>ACTIONS</th></tr></thead><tbody>
       {rows.map(r => <tr key={r.key}>
         <td><strong className="bin-id">{r.binId}</strong><span className="location-sub">{r.cycleKey}</span></td>
-        <td>{r.kg} kg<span className="location-sub">measured net weight</span></td>
+        <td>{r.kg == null ? <>no weight yet<span className="location-sub">nothing is sent without a measured weight</span></> : <>{r.kg} kg<span className="location-sub">measured net weight</span></>}</td>
         <td><span className={`stage-chip ${r.tone}`}>{r.stageLabel}</span>{r.waiting && <span className="location-sub">waiting for a truck</span>}</td>
         <td>{r.fleetId || '—'}</td>
         <td>{r.truck || '—'}{r.assignment && <span className="location-sub">{r.assignment.toLowerCase().replaceAll('_', ' ')}</span>}{r.reassignments > 0 && <span className="location-sub">reassigned {r.reassignments}×</span>}</td>

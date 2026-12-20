@@ -484,6 +484,13 @@ test('Smart Bins shows the open collection requests: quantity, request id, progr
   assert.ok(!/NaN|>undefined<|>null<|undefined kg|null%/.test(html))
 })
 
+test('a request still waiting for a weight shows no quantity instead of an empty "kg"', async () => {
+  const waiting = cycle('ULS-201', { state: 'AWAITING_WEIGHT', stage: 'AWAITING_WEIGHT', stage_label: 'Waiting for a weight reading', estimated_quantity_kg: null, estimate_source: null, waiting_for_truck: false, fleet: { request_id: null } })
+  const html = await collectionPage(COLLECTIONS([waiting]))
+  assert.ok(html.includes('no weight yet') && html.includes('nothing is sent without a measured weight'))
+  assert.ok(!/<td>\s*kg/.test(html) && !html.includes('null kg') && !html.includes('undefined kg'))
+})
+
 test('the bins table gets a collection column only when the bins are live', async () => {
   const html = await collectionPage(COLLECTIONS([cycle('IND-102')]))
   assert.ok(html.includes('<th>COLLECTION</th>') && html.includes('No open request'))

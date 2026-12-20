@@ -336,4 +336,4 @@ Status after the verification of `711c653` against her `b0c2ec1`: a fix that is 
 ### 11.13 What is not verified
 
 LOCAL: the rules, the sender, the poller and the lifecycle against a fake that mirrors Member 2's verified behaviour, her real routes driven in-process, the SQL in PGlite, the dashboard in a render harness. **Not done**: migrations 008 and 009 on any Supabase project,
-a real two-service run, real concurrency across connections, any browser run of the new panel, any hardware. See [HOSTED_VERIFICATION_CHECKLIST.md](HOSTED_VERIFICATION_CHECKLIST.md).
+a real two-service run, real concurrency across connections, a browser run of the panel against the real backend, any flashed hardware. The panel itself was exercised in Chrome (2026-12-20) against **controlled fake API answers** (every stage, retry, cancel with a reason, a refused cancel, the re-arm confirmation, a manual request, integration off, a failed load, 390 px width); that found and fixed an empty "kg" for a request waiting for a weight and a Details column spilling under the Actions column. See [HOSTED_VERIFICATION_CHECKLIST.md](HOSTED_VERIFICATION_CHECKLIST.md).
