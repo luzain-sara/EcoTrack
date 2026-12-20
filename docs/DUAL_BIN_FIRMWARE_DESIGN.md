@@ -1,6 +1,6 @@
 # Two bins on one ESP32: feasibility and design (NOT built, NOT decided)
 
-**Status: APPROVED by Luzain and WRITTEN (not compiled, not tested on hardware).** The team approved building the two-bin variant (relayed by Rachana, 2026-12-20). It lives in the **separate folder**
+**Status: APPROVED by Luzain and WRITTEN, COMPILED 2026-12-20 (arduino-cli 1.6.1, esp32:esp32 4.0.0, HX711 0.7.0), NOT flashed or tested on hardware.** The team approved building the two-bin variant (relayed by Rachana, 2026-12-20). It lives in the **separate folder**
 `hardware/esp32_dual_bin/`. **One bin remains the default configuration**, and the single-bin firmware in `hardware/esp32_sensor_test/` is **unchanged** (a test pins its files byte for byte), so a rollback is just flashing the old sketch.
 The sections below are the original design; section 13 records what was built and where it differs. Nothing here was compiled, wired, measured or run on a board; GPIO suitability is argued from the ESP32 DevKit V1 pin roles and must be checked on the real board and its datasheet.
 

@@ -14,10 +14,10 @@ Read this table before trusting anything else in this document.
 | Load cell capacity (5 kg or 10 kg) | **Undecided** | decided when the part is bought. The firmware supports both; nothing in this repository may assume which (section 4.3) |
 | GPIO assignments, voltage divider, power plan | **Proposed, reviewed on paper** | checked by reasoning against the usual datasheet values of these parts; **not measured**. Confirm against the datasheets of the modules you actually receive |
 | Load cell wire colours | **Unconfirmed** | the load cell manufacturer's diagram always wins (section 3.4) |
-| Firmware `hardware/esp32_sensor_test/` | **Written, NOT compiled** | no C++ compiler, `arduino-cli` or Arduino IDE was available where it was written, and downloading one was blocked. Only a mechanical check was done (brackets balanced, every constant used is defined). **First action when you open it in the Arduino IDE: press Verify and fix whatever it reports** |
-| `hardware/tests/test_bin_math.cpp` | **Written, NOT run** | PC unit test of the arithmetic; the expected numbers were calculated independently in Python |
-| Telemetry example `telemetry.h` | **Proposed example, off by default, NOT compiled** | not connected to any endpoint |
-| Dual-bin firmware `hardware/esp32_dual_bin/` (section 12) | **Written, NOT compiled, NOT run on a board** | approved by Luzain; the single-bin sketch is unchanged; its contract tests pass against the backend code, which proves agreement on paper only |
+| Firmware `hardware/esp32_sensor_test/` | **Compiled (2026-12-20), NOT flashed, NOT run** | `arduino-cli compile --fqbn esp32:esp32:esp32` succeeded with arduino-cli 1.6.1, board package esp32:esp32 4.0.0, library HX711 0.7.0 (bogde): 349242 bytes (26 % of flash), 24876 bytes of RAM (7 %), no warnings. Compiling proves the syntax and the library calls, nothing about the sensors |
+| `hardware/tests/test_bin_math.cpp` | **Compiled and run, passes** (zig c++ 0.17.1, C++11 and C++17) | PC unit test of the arithmetic; the expected numbers were calculated independently in Python |
+| Telemetry example `telemetry.h` | **Proposed example, off by default; compiles** | not connected to any endpoint |
+| Dual-bin firmware `hardware/esp32_dual_bin/` (section 12) | **Compiled (default build and telemetry-enabled dry-run build), NOT flashed, NOT run on a board** | approved by Luzain; the single-bin sketch is unchanged; its contract tests pass against the backend code, which proves agreement on paper only |
 | Physical behaviour (readings, calibration, mounting, noise, range) | **NOT tested** | nothing has been assembled |
 | Telemetry contract | **Proposed, now implemented in the backend (unreviewed)** | `feature/member1-backend` implements it ([SMART_BIN_BACKEND.md](SMART_BIN_BACKEND.md)) and a test checks the firmware sources against the server; Vaishnavi has not confirmed it, and nothing has been run end to end with a device |
 
@@ -357,15 +357,15 @@ Copy this list into your notes and tick it as you go. Nothing is ticked yet beca
 ## 12. Two bins on one ESP32 (dual-bin firmware `hardware/esp32_dual_bin/`)
 
 Luzain approved building the two-bin variant (design: [DUAL_BIN_FIRMWARE_DESIGN.md](DUAL_BIN_FIRMWARE_DESIGN.md)). **One bin stays the default**; the single-bin sketch in
-`hardware/esp32_sensor_test/` is **unchanged** (a test pins its files byte for byte), so a rollback is just flashing it again. Everything in this section is **written, not compiled
-and not physically tested**; the status table in section 1 applies to it as well.
+`hardware/esp32_sensor_test/` is **unchanged** (a test pins its files byte for byte), so a rollback is just flashing it again. Everything in this section is **compiled but not
+physically tested**; the status table in section 1 applies to it as well.
 
 ### 12.1 Status of the dual-bin pieces
 
 | Item | Status |
 |---|---|
-| `hardware/esp32_dual_bin/` sketch, `dual_core.h`, `telemetry.h`, `config.h` | **Written, NOT compiled** (no compiler or Arduino tooling on the machine that wrote them) |
-| `hardware/tests/test_dual_core.cpp` (PC unit test of the decisions) | **Written, NOT run** |
+| `hardware/esp32_dual_bin/` sketch, `dual_core.h`, `telemetry.h`, `config.h` | **Compiled 2026-12-20** (arduino-cli 1.6.1, board package esp32:esp32 4.0.0, library HX711 0.7.0 (bogde)). Default build: 352478 bytes (26 % of flash), 24924 bytes of RAM (7 %), no warnings. With `ENABLE_TELEMETRY 1` (dry run, placeholder `secrets.h` copied from the example): 1008682 bytes (76 %), 55796 bytes of RAM (17 %), no warnings. The default binary contains no `bdk_`, no URL and no Wi-Fi call. **Not flashed, not run** |
+| `hardware/tests/test_dual_core.cpp` (PC unit test of the decisions) | **Compiled and run, all checks pass** (zig c++ 0.17.1, `-std=c++11` and `-std=c++17`, `-Wall -Wextra`, no warnings; a deliberately broken ping guard makes it fail) |
 | `backend/tests/test_smartbins_dual_firmware.py` | **Runs and passes.** It reads the firmware sources, runs a Python mirror of the decision rules and feeds the result to the real backend code (fake database). It proves the two sides agree on paper; it does not prove the firmware compiles |
 | GPIO 27, 34, 35, 16 for bin B | **Proposed**; confirm on the actual board (a compile-time check already refuses duplicate, strapping, flash and serial pins and output on an input-only pin) |
 | Wiring, dividers, mounting, power, crosstalk, timing | **NOT tested**; nothing has been assembled |
@@ -429,12 +429,12 @@ Each bin's load cell is **5 kg or 10 kg and they may differ**. Enter each rating
 arduino-cli core update-index
 arduino-cli core install esp32:esp32
 arduino-cli lib install HX711
-arduino-cli compile --fqbn esp32:esp32:esp32 hardware/esp32_dual_bin          # PENDING: not run
+arduino-cli compile --fqbn esp32:esp32:esp32 hardware/esp32_dual_bin          # compiled OK 2026-12-20 (copy secrets.example.h to secrets.h first if the folder has none)
 arduino-cli upload  --fqbn esp32:esp32:esp32 -p COM3 hardware/esp32_dual_bin   # your port; PENDING
 ```
 
 Optional PC check of the decision code (any C++11 compiler): `g++ -std=c++11 -Wall -Wextra -o test_dual_core hardware/tests/test_dual_core.cpp && ./test_dual_core` (**PENDING, not run**).
-Record the esp32 core and HX711 library versions here when it has been compiled. Telemetry additionally needs `secrets.h` copied from `secrets.example.h`, with **two different** device keys (one per bin); see [HARDWARE_INTEGRATION.md](HARDWARE_INTEGRATION.md) section 8.
+Compiled with arduino-cli 1.6.1, board package esp32:esp32 4.0.0, library HX711 0.7.0 (bogde). The core was installed from `https://espressif.github.io/arduino-esp32/package_esp32_index.json` (`arduino-cli core update-index --additional-urls ...`). Telemetry additionally needs `secrets.h` copied from `secrets.example.h`, with **two different** device keys (one per bin); see [HARDWARE_INTEGRATION.md](HARDWARE_INTEGRATION.md) section 8.
 
 ### 12.7 Serial commands, calibration and saved data (per bin)
 

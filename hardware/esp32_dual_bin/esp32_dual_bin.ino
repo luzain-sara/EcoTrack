@@ -17,7 +17,7 @@
 
   STATUS (keep this honest):
     - Written 2026-12-20 before the hardware arrived and before a compiler was available.
-    - NOT compiled, NOT physically tested. See docs/HARDWARE_SETUP.md ("Two bins on one ESP32") for exactly what has and has not been checked.
+    - compiled (arduino-cli 1.6.1, board package esp32:esp32 4.0.0, library HX711 0.7.0 (bogde)), NOT flashed, NOT physically tested. See docs/HARDWARE_SETUP.md ("Two bins on one ESP32") for exactly what has and has not been checked.
 
   Serial monitor: 115200 baud, line ending "Newline". Type `help`. Every command names its bin: `a tare`, `b cal 2.0`, `all show`.
 */
@@ -500,7 +500,7 @@ void setup() {
   delay(400);
   Serial.println();
   Serial.println("EcoTrack smart bins - DUAL BIN sketch " FIRMWARE_VERSION);
-  Serial.println("STATUS: not compiled or physically tested yet. Bins " BIN_ID_A " (A) and " BIN_ID_B " (B). Type `help` for commands.");
+  Serial.println("STATUS: compiled but not physically tested yet. Bins " BIN_ID_A " (A) and " BIN_ID_B " (B). Type `help` for commands.");
   for (int i = 0; i < NUM_BINS; i++) {
     initChannel(i);
     Channel& c = ch[i];

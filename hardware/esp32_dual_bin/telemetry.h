@@ -1,6 +1,6 @@
 // telemetry.h (DUAL BIN) - OPTIONAL Wi-Fi + HTTP sender, compiled only when ENABLE_TELEMETRY is 1 in config.h.
 // STATUS: written against the Member 1 backend contract (POST /api/telemetry/readings, header X-Device-Key; docs/SMART_BIN_BACKEND.md).
-// NOT compiled and NOT run on a real board. It is NOT connected to anything until you do these on purpose:
+// Compiled with ENABLE_TELEMETRY 1 and TELEMETRY_DRY_RUN 1 (placeholder secrets), but NOT run on a real board. It is NOT connected to anything until you do these on purpose:
 //   * put YOUR backend's URL and TWO device keys (one issued for bin A, one for bin B) in secrets.h (see secrets.example.h);
 //   * with TELEMETRY_DRY_RUN = 1 (default) it prints what it WOULD send and never calls the HTTP client;
 //   * it refuses to send to a placeholder URL, with a placeholder or shared key, with something that looks like a Supabase/JWT key,
@@ -95,7 +95,7 @@ static void submit(int bin, const char* payload) {
   queue_[bin].push(payload, millis());
 }
 
-static uint8_t pending(int bin) { return (uint8_t)queue_[bin].count; }
+__attribute__((unused)) static uint8_t pending(int bin) { return (uint8_t)queue_[bin].count; }
 
 static void reportOutcome(int bin, dualbin::SendOutcome outcome, int code) {
   switch (outcome) {

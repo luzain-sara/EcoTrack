@@ -1,6 +1,6 @@
 """The DUAL-BIN ESP32 sketch (hardware/esp32_dual_bin) and the backend must agree.
 
-No C++ compiler or Arduino tooling is available on this machine, so the firmware was NOT compiled and NOT run. These tests therefore do two
+These tests are pure Python: they do not compile anything (the compile and the C++ host test are separate steps, see docs/HARDWARE_SETUP.md section 12). They do two
 things, and nothing more:
   * READ the firmware sources and pin down the rules that matter (pins, ids, keys, namespaces, the per-signal usability rules, the payload format,
     the ping guard, what is retried) so a later edit cannot change them silently;
@@ -475,7 +475,7 @@ def test_the_sketch_never_names_another_servers_secret():
 def test_the_host_test_exists_covers_the_new_rules_and_says_it_has_not_been_run():
     for needle in ("PingGuard", "weight-only", "fill-only", "PayloadQueue", "classifyHttp", "parseCommand", "ONE_BIN_ONLY", "NEEDS_BIN", "settleWeight", "keysProblem"):
         assert needle in HOST_TEST, needle
-    assert "NOT been compiled or run" in HOST_TEST
+    assert "compiled and run" in HOST_TEST and "all checks passed" in HOST_TEST
 
 
 def test_the_firmware_documents_that_it_is_not_compiled_or_tested():

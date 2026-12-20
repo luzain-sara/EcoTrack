@@ -1,5 +1,5 @@
 // config.h (DUAL BIN) - every value you may need to change lives here (or is saved from the serial monitor, per bin).
-// STATUS: hardware-test configuration for ONE ESP32 reading TWO bins. NOT compiled and NOT yet run on real hardware.
+// STATUS: hardware-test configuration for ONE ESP32 reading TWO bins. COMPILED for esp32:esp32:esp32 (2026-12-20, arduino-cli 1.6.1, board package esp32:esp32 4.0.0, library HX711 0.7.0 (bogde)) but NOT flashed and NOT yet run on real hardware.
 // The single-bin sketch in ../esp32_sensor_test/ is untouched; flash it again to go back to one bin.
 #pragma once
 #include <stdint.h>

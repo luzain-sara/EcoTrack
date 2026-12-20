@@ -1,7 +1,7 @@
 // Host-side unit test for esp32_dual_bin/dual_core.h (no ESP32, no Arduino needed).
 // Build and run on a PC with any C++11 compiler, from the repository root:
 //   g++ -std=c++11 -Wall -Wextra -o test_dual_core hardware/tests/test_dual_core.cpp && ./test_dual_core
-// STATUS: written 2026-12-20 on a machine without a C++ compiler, so it has NOT been compiled or run yet.
+// STATUS: compiled and run 2026-12-20 with zig c++ 0.17.1 (-std=c++11 and -std=c++17, -Wall -Wextra, no warnings): all checks passed. Host test only: it says nothing about real sensors.
 // The same behaviours are mirrored and checked against the real backend in backend/tests/test_smartbins_dual_firmware.py.
 #include <cstdio>
 #include <cstdlib>

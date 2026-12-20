@@ -80,7 +80,7 @@ These are **LOCAL** results. They do not prove the hosted project or a device.
 
 ## 6. Tools needed to compile and upload the ESP32 firmware
 
-None of this has been done: the firmware has never been compiled, uploaded or run. Full wiring and procedure are in
+The firmware has been compiled (see HARDWARE_SETUP.md section 1) but never uploaded or run. Full wiring and procedure are in
 [HARDWARE_SETUP.md](HARDWARE_SETUP.md) sections 3, 6 and 7.
 
 | Need | Detail |

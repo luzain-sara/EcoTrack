@@ -20,7 +20,7 @@ timestamps added by 009). Both are LOCAL-tested only: nothing was applied to the
 | Migration 009 (additive; collection cycles and thresholds) | `supabase/migrations/009_member1_smart_bin_dispatch.sql`, tests `supabase/tests/smart_bin_dispatch.test.mjs`. **Not applied anywhere** |
 | Collection and dispatch code | `backend/app/smartbins/{collection,cycles,dispatcher,fleet_client,collection_routes}.py` (section 11) |
 | Firmware (one bin) | `hardware/esp32_sensor_test/` (see section 9) |
-| Firmware (two bins, one ESP32) | `hardware/esp32_dual_bin/` ([HARDWARE_SETUP.md](HARDWARE_SETUP.md) section 12; not compiled) |
+| Firmware (two bins, one ESP32) | `hardware/esp32_dual_bin/` ([HARDWARE_SETUP.md](HARDWARE_SETUP.md) section 12; compiled, not flashed or run) |
 | Tests | `backend/tests/test_smartbins_*.py`, `frontend/tests/municipal/`, `supabase/tests/smart_bins.test.mjs` |
 
 ## 1. Architecture
@@ -192,7 +192,7 @@ Device behaviour on errors: a `4xx` other than 408/429 drops the reading with a 
   her agreed order) before any of this works against the shared project; until then the bin endpoints answer
   `502 The database service returned an error` (the main app's generic upstream-error answer; nothing smart-bin-specific is added to it)
   and the dashboard shows its labelled demonstration bins with the error.
-* **Not tested on hardware.** Firmware not compiled; sensor ranges, calibration and the Wi-Fi/TLS path are unproven.
+* **Not tested on hardware.** The firmware compiles (and its host tests pass) but was never flashed; sensor ranges, calibration and the Wi-Fi/TLS path are unproven.
 * **Vaishnavi's review**: the endpoint name and header, thresholds (75/90/70), the 3 x interval offline rule, weight rule and
   the alert model are proposals.
 * **Automatic dispatch exists now (section 11), switched off by default** (`BIN_FLEET_URL` empty). It has been exercised only against a fake of Member 2's

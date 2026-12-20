@@ -9,7 +9,7 @@ and API), [HOSTED_VERIFICATION_CHECKLIST.md](HOSTED_VERIFICATION_CHECKLIST.md), 
 |---|---|---|
 | **LOCAL** | automated tests on a developer machine with fake Supabase clients, mocked HTTP and an in-memory Postgres (PGlite) | done, numbers below |
 | **HOSTED** | run against the shared Supabase project and deployed services | **NOT DONE** for anything in this document; Luzain coordinates it |
-| **HARDWARE** | run on a real ESP32 with real sensors | **NOT DONE**; the firmware has never been compiled or uploaded |
+| **HARDWARE** | run on a real ESP32 with real sensors | **NOT DONE**; the firmware compiles (2026-12-20) but has never been uploaded or run |
 
 A green LOCAL result proves the code against our own simulation of the other side. It does not prove the real services agree.
 
@@ -71,7 +71,7 @@ Tick when done. `[L]` local, `[H]` hosted, `[HW]` hardware.
 
 ### Member 3 (Rachana)
 - [x] [L] Receiver reconciliation of collection reports pushed (`7346ce3`, `23b33d4`), 72 tests
-- [x] [L] Hardware preparation (`42e0457`), not compiled
+- [x] [L] Hardware preparation (`42e0457`); both sketches compile, not flashed
 - [x] [L] Municipal dashboard integrated admin-only at `/municipal` (`16e8e62`)
 - [x] [L] Member 1 backend built on a separate branch for review (`5d93667`)
 - [ ] [H] Complaint bin card reads the real bin service: set `BIN_API_URL` and `BIN_API_KEY` **only after** the bin service is deployed and verified
