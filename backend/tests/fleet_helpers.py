@@ -2,7 +2,7 @@
 
 `ScriptedDatabase` extends Member 3's in-memory FakeDatabase with:
   * `.in_()` on queries (PostgREST `in` filter), and
-  * `.rpc()` which returns scripted jsonb results AND verifies the call against migration 003:
+  * `.rpc()` which returns scripted jsonb results AND verifies the call against migrations 003/004:
     the function must exist and the parameter names must match its SQL signature exactly.
 So every API test also checks the Python<->SQL contract. It does NOT execute SQL: the SQL itself
 is covered by supabase/tests/fleet_ops.test.mjs on a real Postgres engine (PGlite).
@@ -15,12 +15,14 @@ from postgrest.exceptions import APIError
 
 from tests.fake_supabase import FakeDatabase, _Query
 
-MIGRATION = Path(__file__).resolve().parents[2] / "supabase" / "migrations" / "003_member2_fleet_operations.sql"
+MIGRATIONS = Path(__file__).resolve().parents[2] / "supabase" / "migrations"
+MIGRATION = MIGRATIONS / "003_member2_fleet_operations.sql"
+MIGRATION_004 = MIGRATIONS / "004_member2_dispatch_engine.sql"
 
 
 def sql_signatures() -> dict[str, tuple[str, ...]]:
-    """{function: (param names)} parsed from `create function public.fleet_x(...)` in migration 003."""
-    text = MIGRATION.read_text(encoding="utf8")
+    """{function: (param names)} parsed from `create function public.fleet_x(...)` in migrations 003/004."""
+    text = MIGRATION.read_text(encoding="utf8") + "\n" + MIGRATION_004.read_text(encoding="utf8")
     out = {}
     for name, args in re.findall(r"create function public\.(fleet_\w+)\((.*?)\)\s*returns", text, flags=re.S):
         if not args.strip() or " " not in args.strip().split(",")[0] and "." in args:
@@ -59,7 +61,7 @@ class ScriptedDatabase(FakeDatabase):
         return [p for n, p in self.calls if n == function][-1]
 
     def rpc(self, name, params):
-        assert name in self.signatures or name == "fleet_check_invariants", f"{name} does not exist in migration 003"
+        assert name in self.signatures or name == "fleet_check_invariants", f"{name} does not exist in migrations 003/004"
         if name in self.signatures:
             assert tuple(params) == self.signatures[name], (
                 f"{name}: parameter names {tuple(params)} do not match SQL {self.signatures[name]}")

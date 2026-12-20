@@ -67,6 +67,7 @@ class ApproveBody(_Strict):
     """Optional body of POST .../approve (Member 3 sends none)."""
     truck_id: str | None = Field(None, max_length=20)
     approved_by: str | None = Field(None, max_length=120)   # caller-asserted when the call uses a key
+    recommendation_version: int | None = Field(None, ge=0)   # optional guard against approving a stale quote
 
 
 class CancelBody(_Strict):
@@ -126,7 +127,7 @@ class DispatchRequestResponse(_Out):
     estimated_quantity_source: str
     candidates: list[Candidate] = []
     rejected: list[RejectedTruck] = []
-    routing_method: RoutingMethod | None = None       # None until the recommendation engine exists (Phase 3)
+    routing_method: RoutingMethod | None = None       # None when no recommendation was computed (assigned/in-progress)
     routing_fallback_reason: str | None = None
     recommendation_version: int = 0
     recommended_at: UtcDatetime | None = None

@@ -24,9 +24,15 @@ class FleetSettings(BaseSettings):
 
     routing_timeout_seconds: float = 2.0
     osrm_base_url: str = ""                # empty = straight-line estimates only
+    road_factor: float = 1.4               # straight-line -> road distance estimate
+    average_speed_kmh: float = 20.0        # urban average used for the straight-line ETA
 
-    # Outbound callback to Member 3. Empty = loopback to this same app.
+    # Outbound callback to Member 3 (full URL of their /api/integrations/collection-status).
+    # EMPTY = DISABLED (Phase 3 decision): states stay queued in the database, nothing is sent.
+    # Keep it empty until the teams coordinate; the DISPATCH_API_URL on Member 3's side is separate.
     collection_status_url: str = ""
+    callback_timeout_seconds: float = 5.0
+    callback_max_attempts: int = 8         # then the callback is parked (visible to staff), never retried silently
     demo_mode: bool = False                # enables simulator / reset endpoints in later phases
 
 

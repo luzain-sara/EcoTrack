@@ -1,6 +1,6 @@
 """Driver portal API. A driver sees and changes only their own truck's tasks; anything else is 404.
 Ownership is enforced twice: here (404 before any write) and inside the SQL functions (p_driver_id)."""
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, BackgroundTasks, Depends
 
 from app.db import get_db
 from app.fleet import repository as repo
@@ -9,6 +9,7 @@ from app.fleet.deps import require_driver
 from app.fleet.errors import FleetError
 from app.fleet.routers.fleet import record_location
 from app.fleet.schemas import AssistanceBody, CompleteBody, DeclineBody, GpsResult, GpsUpdate, LoadAdjustment
+from app.fleet.services.callbacks import deliver_in_background
 from app.fleet.settings import get_fleet_settings
 
 router = APIRouter(prefix="/driver", tags=["driver"])
@@ -53,8 +54,10 @@ def decline(assignment_id: str, body: DeclineBody | None = None, driver=Depends(
 
 
 @router.post("/assignments/{assignment_id}/en-route")
-def en_route(assignment_id: str, driver=Depends(require_driver), db=Depends(get_db)):
-    return _transition(db, driver, assignment_id, "EN_ROUTE")
+def en_route(assignment_id: str, background: BackgroundTasks, driver=Depends(require_driver), db=Depends(get_db)):
+    result = _transition(db, driver, assignment_id, "EN_ROUTE")
+    background.add_task(deliver_in_background)          # no-op unless COLLECTION_STATUS_URL is configured
+    return result
 
 
 @router.post("/assignments/{assignment_id}/arrive")
@@ -63,11 +66,13 @@ def arrive(assignment_id: str, driver=Depends(require_driver), db=Depends(get_db
 
 
 @router.post("/assignments/{assignment_id}/complete")
-def complete(assignment_id: str, body: CompleteBody, driver=Depends(require_driver), db=Depends(get_db)):
+def complete(assignment_id: str, body: CompleteBody, background: BackgroundTasks, driver=Depends(require_driver),
+             db=Depends(get_db)):
     aid = repo.parse_uuid(assignment_id, "ASSIGNMENT_NOT_FOUND", "Assignment")
     result = rpc.call(db, "fleet_complete_assignment", assignment=aid, actual_kg=body.actual_kg,
                       leftover_kg=body.leftover_kg, actor=driver.id, actor_kind="USER", driver_id=driver.id)
     child = result.get("leftover_request")
+    background.add_task(deliver_in_background)
     return {"assignment_id": aid, "status": result["assignment"]["status"],
             "actual_kg": result["assignment"]["actual_kg"], "idempotent_replay": bool(result.get("idempotent_replay")),
             "leftover_request_id": child["request_id"] if child else None,

@@ -2,6 +2,6 @@
   "name": "smartwaste-db-tests",
   "private": true,
   "type": "module",
-  "scripts": { "test": "node --liftoff-only --test migration.test.mjs fleet.test.mjs fleet_ops.test.mjs" },
+  "scripts": { "test": "node --liftoff-only --test migration.test.mjs fleet.test.mjs fleet_ops.test.mjs fleet_engine.test.mjs" },
   "devDependencies": { "@electric-sql/pglite": "^0.3.0" }
 }

@@ -30,6 +30,8 @@ PARAMS: dict[str, tuple[str, ...]] = {
     "fleet_complete_assignment": ("p_assignment", "p_actual_kg", "p_leftover_kg", "p_actor", "p_actor_kind", "p_driver_id"),
     "fleet_create_assistance": ("p_assignment", "p_driver_id", "p_kind", "p_extra_kg", "p_note"),
     "fleet_ack_callback": ("p_request", "p_sent", "p_delivered"),
+    "fleet_save_recommendation": ("p_request", "p_snapshot", "p_truck_code", "p_quote"),
+    "fleet_callback_giveup": ("p_request", "p_sent", "p_code"),
 }
 
 # business code (from the SQL functions) -> HTTP status. Anything unlisted is a 500 (and a test fails).

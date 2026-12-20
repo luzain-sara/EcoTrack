@@ -54,7 +54,16 @@ def member3_create_payload(**kw):
 
 def request_json(**kw):
     return {"id": str(uuid.uuid4()), "request_id": "DR-5001", "status": "OPEN", "estimated_kg": 200,
-            "estimated_kg_source": "CATEGORY_DEFAULT", **kw}
+            "estimated_kg_source": "CATEGORY_DEFAULT", "lat": 12.9719, "lon": 77.6412, "category": "ROAD_DUMPING",
+            "priority": "MEDIUM", **kw}
+
+
+@pytest.fixture(autouse=True)
+def _default_save_recommendation(sdb):
+    """The SQL function's behaviour for a fresh request: PENDING_APPROVAL with a truck, else NO_TRUCK_AVAILABLE."""
+    sdb.script("fleet_save_recommendation", lambda p: {
+        "ok": True, "saved": True, "recommendation_version": 1 if p["p_quote"] else 0, "quoted_truck_id": None,
+        "request": request_json(status="PENDING_APPROVAL" if p["p_truck_code"] else "NO_TRUCK_AVAILABLE")})
 
 
 # ===================================================================== authorisation
@@ -115,13 +124,14 @@ def test_unconfigured_keys_never_authenticate(client, sdb, monkeypatch):
 
 
 # ===================================================================== dispatch: create
-def test_member3_create_payload_is_accepted_and_is_honest_about_no_recommendation(client, sdb):
+def test_member3_create_payload_is_accepted_and_no_eligible_truck_is_an_explicit_200(client, sdb):
     sdb.script("fleet_create_request", {"ok": True, "is_new": True, "reopened": False, "request": request_json()})
     response = client.post("/api/dispatch/requests", json=member3_create_payload(), headers=key(M3_KEY))
-    assert response.status_code == 200, response.text
+    assert response.status_code == 201, response.text
     body = response.json()
-    assert body["request_id"] == "DR-5001" and body["status"] == "OPEN" and body["is_new"] is True
-    assert body["recommended_truck"] is None and body["routing_method"] is None      # not evaluated, not fabricated
+    assert body["request_id"] == "DR-5001" and body["status"] == "NO_TRUCK_AVAILABLE" and body["is_new"] is True
+    assert body["recommended_truck"] is None and body["candidates"] == [] and body["routing_method"] == "STRAIGHT_LINE_ESTIMATE"
+    assert sdb.last("fleet_save_recommendation")["p_truck_code"] is None
     assert body["estimated_quantity_kg"] == 200 and body["estimated_quantity_source"] == "CATEGORY_DEFAULT"
     sent = sdb.last("fleet_create_request")
     assert sent["p_source"] == "CITIZEN_COMPLAINT" and sent["p_source_id"] == "complaint-1"
@@ -165,7 +175,7 @@ def test_a_key_can_only_create_requests_for_its_own_source(client, sdb):
 def test_an_admin_can_create_bin_requests(client, sdb):
     sdb.script("fleet_create_request", {"ok": True, "is_new": True, "request": request_json()})
     response = client.post("/api/dispatch/requests", json=member3_create_payload(source="SMART_BIN"), headers=auth("admin"))
-    assert response.status_code == 200
+    assert response.status_code == 201
     assert sdb.last("fleet_create_request")["p_actor_kind"] == "USER"
 
 
@@ -373,7 +383,8 @@ def test_assignment_cancel_validates_the_id_and_reports_release(client, sdb):
     assert sdb.calls == []
     sdb.script("fleet_cancel_assignment", {"ok": True, "released_kg": 0, "idempotent_replay": True, "assignment": {"status": "CANCELLED"}})
     response = client.post(f"/api/fleet/assignments/{A_UUID}/cancel", headers=auth("admin"), json={"reason": "again"})
-    assert response.json() == {"assignment_id": A_UUID, "status": "CANCELLED", "released_kg": 0, "idempotent_replay": True}
+    assert response.json() == {"assignment_id": A_UUID, "status": "CANCELLED", "released_kg": 0, "idempotent_replay": True,
+                               "reassignment_suggestion": None}
 
 
 def test_invariants_endpoint(client, sdb):
@@ -598,7 +609,7 @@ def test_member3_dispatch_request_with_a_null_recommendation_is_safe(client, sdb
 
         def request_recommendation(self, payload):
             response = client.post("/api/dispatch/requests", json=payload, headers=key(M3_KEY))
-            assert response.status_code == 200, response.text
+            assert response.status_code in (200, 201), response.text
             return response.json()
 
         def approve(self, request_id):          # never reached while there is no recommendation

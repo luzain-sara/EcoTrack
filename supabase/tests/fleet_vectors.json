@@ -1,0 +1,27 @@
+{
+  "_doc": "Shared eligibility vectors. Run by backend/tests/test_fleet_engine.py (Python evaluate) AND supabase/tests/fleet_engine.test.mjs (SQL fleet_approve_assignment). `expect` is the unified outcome: [] = eligible; otherwise the failing codes, sorted. SQL reports a capacity shortfall only when nothing else fails, and uses INSUFFICIENT_CAPACITY for 'bigger than the truck' too; the Python side is normalised the same way before comparing.",
+  "truck_defaults": {"status": "ACTIVE", "max": 500, "load": 100, "reserved": 0, "driver": "driver", "gps_age_s": 30, "waste": ["GENERAL"], "active": 0},
+  "request_defaults": {"category": "OVERFLOWING_BIN", "kg": 100},
+  "cases": [
+    {"name": "plain eligible truck", "expect": []},
+    {"name": "exactly the free capacity fits", "truck": {"load": 300, "reserved": 100}, "request": {"kg": 100}, "expect": []},
+    {"name": "one kg short", "truck": {"load": 300, "reserved": 100}, "request": {"kg": 101}, "expect": ["INSUFFICIENT_CAPACITY"]},
+    {"name": "bigger than the truck can ever hold", "request": {"kg": 900}, "expect": ["INSUFFICIENT_CAPACITY"]},
+    {"name": "reservations count against capacity", "truck": {"load": 100, "reserved": 350}, "request": {"kg": 100}, "expect": ["INSUFFICIENT_CAPACITY"]},
+    {"name": "maintenance", "truck": {"status": "MAINTENANCE"}, "expect": ["TRUCK_NOT_ACTIVE"]},
+    {"name": "offline", "truck": {"status": "OFFLINE"}, "expect": ["TRUCK_NOT_ACTIVE"]},
+    {"name": "unavailable", "truck": {"status": "UNAVAILABLE"}, "expect": ["TRUCK_NOT_ACTIVE"]},
+    {"name": "GPS stale (300 s)", "truck": {"gps_age_s": 300}, "expect": ["GPS_NOT_FRESH"]},
+    {"name": "GPS comfortably fresh (100 s)", "truck": {"gps_age_s": 100}, "expect": []},
+    {"name": "no GPS fix at all", "truck": {"gps_age_s": null}, "expect": ["GPS_NOT_FRESH"]},
+    {"name": "no driver linked", "truck": {"driver": "none"}, "expect": ["NO_DRIVER"]},
+    {"name": "linked profile is not a driver", "truck": {"driver": "citizen"}, "expect": ["NO_DRIVER"]},
+    {"name": "hazardous category needs a hazardous truck", "request": {"category": "HAZARDOUS_WASTE"}, "expect": ["WASTE_TYPE_MISMATCH"]},
+    {"name": "hazardous truck takes hazardous waste", "truck": {"waste": ["GENERAL", "HAZARDOUS"]}, "request": {"category": "HAZARDOUS_WASTE"}, "expect": []},
+    {"name": "hazardous-only truck refuses ordinary waste", "truck": {"waste": ["HAZARDOUS"]}, "expect": ["WASTE_TYPE_MISMATCH"]},
+    {"name": "two active tasks is still allowed", "truck": {"active": 2}, "expect": []},
+    {"name": "three active tasks is the limit", "truck": {"active": 3}, "expect": ["TOO_MANY_ASSIGNMENTS"]},
+    {"name": "several failures are all reported", "truck": {"status": "OFFLINE", "driver": "none", "gps_age_s": null}, "expect": ["GPS_NOT_FRESH", "NO_DRIVER", "TRUCK_NOT_ACTIVE"]},
+    {"name": "other failures hide the capacity shortfall (same in SQL)", "truck": {"status": "OFFLINE"}, "request": {"kg": 900}, "expect": ["TRUCK_NOT_ACTIVE"]}
+  ]
+}

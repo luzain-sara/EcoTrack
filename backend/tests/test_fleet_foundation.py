@@ -32,8 +32,9 @@ def test_health_is_public_and_reveals_nothing(client):
 def test_phase2_routes_exist_and_later_phase_routes_do_not(client):
     paths = set(client.get("/openapi.json").json()["paths"])
     assert {"/api/fleet/health", "/api/fleet/trucks", "/api/dispatch/requests", "/api/driver/me"} <= paths
-    # Phase 3+ (recommendations, callback delivery, simulator) must not exist as fake successes
-    assert not {p for p in paths if "simulat" in p or "recommend" in p or "collection-status" in p and "/fleet" in p}
+    assert "/api/dispatch/requests/{request_id}/recommendation" in paths          # Phase 3
+    # Phase 5+ (simulator) must not exist as a fake success
+    assert not {p for p in paths if "simulat" in p}
     assert client.post("/api/dispatch/requests/DR-1/recommend").status_code in (404, 405)
 
 

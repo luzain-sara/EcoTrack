@@ -52,14 +52,14 @@ POST /api/dispatch/requests        X-Integration-Key: <FLEET_MEMBER1_KEY>   (I w
 
 | Endpoint | State | Notes |
 |---|---|---|
-| `POST /api/dispatch/requests` | **Operational, interim** | Creates/updates idempotently per `(source, source_id)`. Returns `status: OPEN`, `recommended_truck: null`, `routing_method: null` = "not evaluated yet" (different from `NO_TRUCK_AVAILABLE`). No recommendation engine until Phase 3. Serious-incident categories → `422 SERIOUS_INCIDENT_NOT_DISPATCHABLE`. A key may create only its own source; an admin JWT only `SMART_BIN`. A collected complaint → `409 REQUEST_ALREADY_COLLECTED`; a collected bin may be requested again. |
-| `POST /api/dispatch/requests/{id}/approve` | **Operational, with a gap** | Capacity is reserved atomically. Member 3's body-less call returns `409 NO_RECOMMENDATION` until Phase 3 provides a quoted truck. An explicit `{"truck_id": "TR-002"}` works (staff/tests). |
+| `POST /api/dispatch/requests` | **Operational — real recommendations since Phase 3 (see the Phase 3 note below; the 'interim' wording in this row is historical)** | Creates/updates idempotently per `(source, source_id)`. Returns `status: OPEN`, `recommended_truck: null`, `routing_method: null` = "not evaluated yet" (different from `NO_TRUCK_AVAILABLE`). No recommendation engine until Phase 3. Serious-incident categories → `422 SERIOUS_INCIDENT_NOT_DISPATCHABLE`. A key may create only its own source; an admin JWT only `SMART_BIN`. A collected complaint → `409 REQUEST_ALREADY_COLLECTED`; a collected bin may be requested again. |
+| `POST /api/dispatch/requests/{id}/approve` | **Operational — quote-based since Phase 3 (the 'gap' described here is closed)** | Capacity is reserved atomically. Member 3's body-less call returns `409 NO_RECOMMENDATION` until Phase 3 provides a quoted truck. An explicit `{"truck_id": "TR-002"}` works (staff/tests). |
 | `POST /api/dispatch/requests/{id}/cancel` | **Operational, not yet called by anyone** | Needs M3-R3. |
 | `GET /api/dispatch/requests[/{id}]` | Operational | Scoped to the caller's source. |
 | `POST /api/integrations/collection-status` (Member 3's, we call it) | **Not built** | SQL sets `callback_pending` (IN_PROGRESS on en-route; COLLECTED once the whole chain is collected); the sender is Phase 3. |
 | Fleet, GPS, driver endpoints | Operational | See API_CONTRACT. |
 
-**Keep `DISPATCH_API_URL` empty on Member 3's side until Phase 3.** With it set, their "request dispatch" safely stores `recommended_truck: null` (verified by a test driving their real route through ours; no 500), but their approve then refuses with their own 409 ("has not recommended a truck"), so nothing can be approved until Phase 3.
+**Keep `DISPATCH_API_URL` empty on Member 3's side until the teams coordinate the integration (Phase 6).** With it set, their "request dispatch" safely stores `recommended_truck: null` (verified by a test driving their real route through ours; no 500), but their approve then refuses with their own 409 ("has not recommended a truck"), so nothing can be approved until Phase 3.
 
 ### Required teammate changes (documented only; I did not edit their code)
 | ID | Current behaviour (file) | Required change | Impact if not done | Blocks |
@@ -79,3 +79,8 @@ Compatibility approach: our endpoints accept their current payload unchanged; no
 - `UNCOLLECTED_GARBAGE` and the other six categories are accepted by migration 002 and `WASTE_CATEGORIES` (a test keeps this in sync with their enum). No change needed.
 - Their doc line 3 of `docs/INTEGRATION_GUIDE.md` ("neither teammate has pushed code") is now stale; not ours to edit.
 - They ask for a hosted check of `has_function_privilege('authenticated','public.handle_new_user()','execute')` (expect false): same query is in our SQL Editor steps.
+
+**Phase 3 (2026-12-20) — what changes for Member 3 once `DISPATCH_API_URL` is pointed at us (still empty today):**
+- `POST /api/dispatch/requests` now returns a **real** recommendation: `recommended_truck` has exactly the six fields they read; **201** for a new request, 200 for an existing one. `NO_TRUCK_AVAILABLE` is a normal 200 with `recommended_truck: null`: their `approve` already refuses that case on their side.
+- Their body-less approve reserves **only the truck we quoted to them** (BR-16) and answers `409` (`INSUFFICIENT_CAPACITY`, `TRUCK_NOT_ELIGIBLE`, `STALE_RECOMMENDATION`...) if it changed: **M3-R1 is therefore now required** (their client turns every non-2xx into a 502 and never re-asks), and **M3-R3** (call `/cancel` on reject/duplicate) still releases reservations. Both remain Phase 6 integration items.
+- The callback sender is built and tested against **their real route**: `409` (complaint still VERIFIED) is retried, never treated as delivered. It stays **disabled** (`COLLECTION_STATUS_URL` empty) until both teams coordinate.
