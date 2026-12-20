@@ -407,6 +407,20 @@ Luzain's `supabase/tests/package.json` conflict and the three `approve(self, req
 
 **Not run:** Luzain's `m3_contract_check.py` (hosted DB), any call to the shared Supabase project, the 16-step hosted workflow. **Ready for hosted Member 2 integration once she applies 005 and 006** (see the checklist); not ready for the full three-member system, because Member 1 has no backend yet.
 
+## Member 1 backend to Member 2: SMART_BIN collection requests (2026-12-20, branch `feature/member1-backend`)
+
+Approved by Luzain as an architecture; **built and tested locally only** (fakes, her real routes driven in-process, PGlite). Nothing was applied to the shared project and no integration URL is set anywhere.
+
+| Setting (in `backend/.env` of the process that runs the bin backend) | Default | Meaning |
+|---|---|---|
+| `BIN_FLEET_URL` | empty = off | base URL of Member 2's service. Cycles are still recorded and wait, nothing is sent |
+| `FLEET_MEMBER1_KEY` | empty | Member 2's Member 1 key (scope `bins`). Backend only; never in the browser, the database, a log or the firmware. Different from `INTEGRATION_API_KEY`, `DISPATCH_API_KEY` and `BIN_API_KEY` |
+
+What Member 1's code does with her API (verified by reading her code at `89995ea`): `POST /api/dispatch/requests` (`201` new, `200` known or `NO_TRUCK_AVAILABLE`), `GET /api/dispatch/requests/{id}` and `?source=SMART_BIN&source_id=`, `POST .../cancel` `{reason}`.
+It reuses Member 3's `HttpDispatchClient` and error mapping unchanged. It **never** calls approve, assignment, recommendation or quote endpoints. Migrations needed on the bin side: 008 and 009 (009 depends on 001 and 008 only; it touches no `fleet_*` object).
+The request identity is `(source "SMART_BIN", source_id <bin id>)`; the payload is frozen at the first send and re-sent unchanged, so a retry is idempotent. For Luzain: the five open contract questions (lost response then `COLLECTED`, leftover visibility,
+the 0.01 kg lower bound, free-form `reference`, priority mapping) are in [SMART_BIN_BACKEND.md](SMART_BIN_BACKEND.md) section 11.12.
+
 ## Joint checklist before the final demo
 - [ ] `git fetch --all`; compare table names in the Supabase schema with the migration (query in
       [SUPABASE_SETUP.md](SUPABASE_SETUP.md) step 2).
@@ -423,3 +437,4 @@ Luzain's `supabase/tests/package.json` conflict and the three `approve(self, req
 - [ ] Vaishnavi: her bin API must be a separate service at `BIN_API_URL` (path clash with our admin `GET /api/bins/{bin_id}` otherwise).
 - [ ] Real run of the final corrections once her guard and fields are pushed: driver EN_ROUTE -> reject answers 409 `REQUEST_IN_PROGRESS` and the truck keeps going; fleet admin cancels an assignment -> *Check fleet status* returns the complaint to Verified -> *Request a new truck* -> approve -> callbacks resume.
 - [ ] Merging into `main` happens only after all three members agree.
+- [ ] Luzain: confirm the SMART_BIN contract questions (SMART_BIN_BACKEND.md 11.12), then apply 008 and 009, issue `FLEET_MEMBER1_KEY`, and run the hosted checks D1 to D16 ([HOSTED_VERIFICATION_CHECKLIST.md](HOSTED_VERIFICATION_CHECKLIST.md)) with `BIN_FLEET_URL` pointing at a **non-production** instance first.

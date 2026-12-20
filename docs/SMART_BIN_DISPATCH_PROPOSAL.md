@@ -1,9 +1,29 @@
-# SMART_BIN dispatch: proposed integration (NOT implemented)
+# SMART_BIN dispatch: approved architecture (IMPLEMENTED on `feature/member1-backend`; not applied, not hosted-verified)
 
-**Status: PROPOSAL.** Nothing in this document exists in code. `app/smartbins/` makes no call to the fleet today: a critical bin produces a
-persistent alert on the dashboard and nothing else. **No dispatch behaviour will be implemented until Luzain (Member 2) confirms the open
-decisions in section 9.** Migration 009 (section 8) is a draft in this document only: it is not in `supabase/migrations/`, has not been run
-even locally, and must not be applied anywhere. All integration URLs stay empty (disabled).
+**Status: APPROVED by Luzain and IMPLEMENTED locally.** Luzain (Member 2) approved this architecture, migration 009 and the dual-bin firmware (as relayed by Rachana, 2026-12-20). The implementation is on
+`feature/member1-backend`; its description is [SMART_BIN_BACKEND.md](SMART_BIN_BACKEND.md) section 11. **Where this document and that section disagree, the section is what was built and approved.** Migration `009_member1_smart_bin_dispatch.sql`
+is in `supabase/migrations/` and tested locally in PGlite, and it has **not been applied to any Supabase project**. All integration URLs stay empty (disabled). **No hosted verification and no two-service run has been done.**
+
+The text below is the original proposal, kept as the record of the reasoning. Sections 8 and 9 are superseded by the table that follows.
+
+## 0. What was approved and what changed from the proposal
+
+| Topic | Proposal below | Built (approved) |
+|---|---|---|
+| Trigger | a critical alert (90 %), no debounce | a fresh valid signal at its **collection threshold**: weight utilisation (net weight / `capacity_kg`) or fill level, **90 % by default, configurable per bin**; the weight signal is the primary one, the ultrasonic is optional (D5) |
+| Re-arm | below the clear level (70) | **below 70 %** (`rearm_*`, per bin) with fresh valid readings; a silent sensor never re-arms (D6) |
+| Quantity | measured weight; omit if none (D1) | the **latest valid net weight**, 0.01 to 2000 kg, never fabricated; with no weight the cycle waits in `AWAITING_WEIGHT`; an official may enter a quantity, recorded as `OFFICIAL` |
+| Table | `smart_bin_dispatches` | **`smart_bin_collection_cycles`** (one row per collection cycle, with the frozen payload, lease, retry, poll and cancel state); file `009_member1_smart_bin_dispatch.sql`, depends on 001 and 008 |
+| Setting names (D10) | `FLEET_DISPATCH_URL` | **`BIN_FLEET_URL`** (empty = off) and `FLEET_MEMBER1_KEY` |
+| Priority (D11) | always HIGH | `MEDIUM` at the threshold, `HIGH` at 100 % or more |
+| Approval (D2) | her dispatcher | unchanged: **manual approval by the fleet**; this code never approves, assigns or reserves, and has no allocation logic |
+| Delivery (D3, D9) | polling, 30 s to 15 min back-off, 8 attempts, 10 s | unchanged: polling every 60 s, 30 s doubling to 15 min, 8 attempts, 10 s timeout; durable, restart-safe |
+| Auto-cancel (D7) | no | unchanged: **no automatic cancellation from sensors**; only an official, through the fleet's cancel API |
+| Official actions (D8) | manual request, retry | yes, admin only, plus cancel with a reason; a dashboard panel |
+| `NO_TRUCK_AVAILABLE` (D12) | not retried, no recommendation refresh | unchanged: an outcome shown to the official; the sender does not call the recommendation endpoint |
+| "Still full" (D6) | 10 minute grace | unchanged (`BIN_STILL_FULL_GRACE_SECONDS` 600) |
+
+**Contract questions still open for Luzain** are listed in [SMART_BIN_BACKEND.md](SMART_BIN_BACKEND.md) section 11.12 (lost response then `COLLECTED`, visibility of leftover/assistance children, the 0.01 kg lower bound, the free-form `reference`, the priority mapping).
 
 Prepared 2026-12-20 by Member 3 for Luzain's Phase 6C review. Based on Luzain's code at `89995ea`
 (`backend/app/fleet/routers/dispatch.py`, `deps.py`, `schemas.py`, migrations 003 and 007) and her docs
@@ -151,7 +171,7 @@ The alert card shows the linked request ("Collection requested DR-5001: waiting 
 * **After `CANCELLED`:** no automatic re-request for the same episode; an official can request manually. If the bin falls below 70 and later rises again, a new episode starts normally.
 * **Bin emptied before the truck arrives:** the request stays open; the official sees the bin is now normal and cancels from her dashboard (or the team may choose auto-cancel, D7; if so, only while the assignment has not started: the key's cancel is refused with 409 `REQUEST_IN_PROGRESS` from `EN_ROUTE`, and that refusal must be treated as final, not retried).
 
-## 8. Proposed migration 009 (DRAFT: not in `supabase/migrations/`, not applied, not tested)
+## 8. Proposed migration 009 (original DRAFT, superseded: the real file is `supabase/migrations/009_member1_smart_bin_dispatch.sql`, not applied)
 
 * **Number:** 009, after 008. Order: `001-004, 006, 007, 005, 008, 009`. To be agreed with Luzain (D4b).
 * **Depends on:** 008 (`smart_bins`, `smart_bin_alerts`) and 001 (`set_updated_at`). Touches **no** `fleet_*` table and no existing table; nothing reads the fleet's tables (her rule: HTTP only).
@@ -198,7 +218,7 @@ create index if not exists smart_bin_dispatches_bin_idx on public.smart_bin_disp
 
 Admin API additions that go with it (also proposals): the alert and bin views gain a `dispatch` object (`state`, `fleet_request_id`, `fleet_status`, `still_full`, `last_error_code`); optional `POST /api/smart-bins/{bin_id}/dispatch` (admin; manual request, D8); optional `POST .../dispatches/{id}/retry` for a `FAILED` link.
 
-## 9. Decisions needed (with the default this document assumes)
+## 9. Decisions needed (original list; the answers are in section 0)
 
 | # | Decision | Owner | Default assumed |
 |---|---|---|---|

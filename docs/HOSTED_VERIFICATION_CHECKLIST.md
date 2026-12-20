@@ -3,7 +3,7 @@
 **Status: NOT RUN.** Every step below is a plan. Nothing in the Member 1 backend has been run against the shared Supabase project, a deployed
 service, or a device. The numbers in [TEAM_INTEGRATION_CHECKLIST.md](TEAM_INTEGRATION_CHECKLIST.md) are LOCAL (fakes and PGlite).
 
-Run it only when **Luzain has confirmed** that migrations 006, 007, 005 and 008 are applied (she coordinates the shared project). Use fictional,
+Run it only when **Luzain has confirmed** that migrations 006, 007, 005, 008 and 009 are applied (she coordinates the shared project). Use fictional,
 clearly labelled test data and record each result in the last column.
 
 ## Rules for the run
@@ -24,7 +24,7 @@ BINSVC=https://<bin-service-host>      # the separate bin service (port 8100 loc
 
 | # | Area | Do | Expect | Result |
 |---|---|---|---|---|
-| 0 | Preconditions | Luzain confirms 005, 006, 007, 008 applied; `GET $API/health` | 200 healthy | |
+| 0 | Preconditions | Luzain confirms 005, 006, 007, 008, 009 applied; `GET $API/health` | 200 healthy | |
 | 1 | Authorization on the admin API | `GET $API/api/smart-bins` with no token; with `CITIZEN_TOKEN`; with `ADMIN_TOKEN` | 401; 403; 200 `{"items":[],"total":0,...}` (an empty list proves the tables exist). A 502 means 008 is missing | |
 | 2 | Register a bin | `POST $API/api/smart-bins` as admin: `{"bin_id":"ZZ-TEST-001","label":"Hosted verification, delete me","area":"TEST","latitude":12.9716,"longitude":77.6412,"capacity_kg":40,"rated_kg":10}`; repeat the same call | 201; second call 409 `BIN_EXISTS`. A body with `warning_percent` 95 and `critical_percent` 90 is 422 `INVALID_CONFIGURATION` | |
 | 3 | Issue a device key | `POST $API/api/smart-bins/ZZ-TEST-001/devices`; save `device_key` in `DEVICE_KEY`. `GET .../devices` | 201 with `device_key` starting `bdk_`; the list shows only the prefix, never the key | |
@@ -40,6 +40,30 @@ BINSVC=https://<bin-service-host>      # the separate bin service (port 8100 loc
 | 13 | Rate limit | 70 valid requests within a minute from one key | the first 60 accepted, then 429 with `Retry-After` (per process; with several workers the limit is per worker) | |
 | 14 | Member 2 regression | Luzain's own hosted checks for 005-007 (cancellation guard, quote guard, callback recovery) and `m3_contract_check.py`, run **after** 008 is applied | unchanged results. 008 touches none of her objects | |
 | 15 | Member 3 regression | file, verify, dispatch and cancel a complaint (fictional); resolve through the callback | unchanged behaviour; the complaint page still loads when the bin service is down | |
+
+## Collection and dispatch checks (migration 009 and a Member 2 instance): none done
+
+Preconditions: 008 and 009 applied (008 **and** 009: the backend writes the new columns); a **non-production** Member 2 instance reachable at `FLEET_URL` with `FLEET_MEMBER1_KEY` issued and the `bins` scope; the bin backend started with `BIN_FLEET_URL=$FLEET_URL`
+and the key in its own environment only. Use the test bin `ZZ-TEST-001` (`capacity_kg` 40, `rated_kg` 10). Never set `BIN_FLEET_URL` on a shared or production configuration for this run. The fleet officer approves every truck by hand; this code never does.
+
+| # | Do | Expect | Result |
+|---|---|---|---|
+| D1 | With `BIN_FLEET_URL` empty: send weight 36 kg (90 % of 40) | a cycle `ZZ-TEST-001-C1` appears in `GET /api/smart-bins/collections` with stage `INTEGRATION_OFF`; nothing reaches the fleet | |
+| D2 | Set `BIN_FLEET_URL`, restart; run `POST /api/smart-bins/collections/run` | the cycle is sent: fleet request id `DR-...`, stage `PENDING_APPROVAL` (or `NO_TRUCK`), quantity 36 kg, `source SMART_BIN`, `source_id ZZ-TEST-001`, `reference` the cycle key | |
+| D3 | Send more readings at or over the threshold | no second cycle, no second fleet request | |
+| D4 | A fill-only reading (weight null, fill 95) on a bin with no recent weight | stage `AWAITING_WEIGHT`, nothing sent; send a valid weight: the cycle is sent | |
+| D5 | Stop the fleet instance, trigger a cycle, restart the **bin backend** while it is down, start the fleet | the cycle survives the restart and is sent with the **same** body (compare reference and quantity); attempts and delays follow 30 s doubling | |
+| D6 | The fleet approves a truck, the driver starts, then completes with a leftover | the dashboard shows `ASSIGNED`, `EN_ROUTE`, then `COLLECTED`; note whether the leftover (a `DRIVER_ASSISTANCE` child) is visible to the key (expect: not) | |
+| D7 | After collection keep sending readings above 70 % for 10 minutes | no new cycle; the closed cycle is flagged "collected but still reports full" | |
+| D8 | Send readings below 70 %, then at 90 % again | a new cycle `-C2` is created | |
+| D9 | Cancel a cycle before the truck is en route (dashboard, with a reason); then try again once en route | the first cancel is accepted and the fleet request is `CANCELLED`; the second answers 409 `REQUEST_IN_PROGRESS` and the cycle stays open | |
+| D10 | Fleet answers `NO_TRUCK_AVAILABLE` | an outcome, not an error: the cycle stays open and says "No truck available"; no retry storm | |
+| D11 | A wrong `FLEET_MEMBER1_KEY` | 401/403 from the fleet; the cycle goes to `SEND_FAILED` with the fleet's code only; **Retry** works after the key is fixed | |
+| D12 | Two bin-backend workers (or two `collections/run` calls at once) with one due cycle | exactly **one** fleet request (the lease and the unique indexes); the multi-connection race that PGlite cannot prove | |
+| D13 | Kill the connection after the fleet accepted a request but before the reply is stored | the retry **looks the request up first** and adopts it; still one request. Also check the lost-response-then-`COLLECTED` case with the fleet | |
+| D14 | Quantity limits at the fleet: a cycle of 0.01 kg and of 2000 kg are accepted; the code never sends 0, a negative value or more than 2000 | as stated | |
+| D15 | Citizen and driver tokens on every `/api/smart-bins/collection*` route; a device key on them | 403/401; the dashboard panel is admin only | |
+| D16 | `/municipal` Smart Bins in a browser: panel, Retry, Cancel with a reason, manual request, integration-off note; Overview and City Map unchanged | as described in SMART_BIN_BACKEND.md 11.11; no demo data presented as live | |
 
 ## Device checks (physical hardware): a separate list, none done
 
@@ -57,3 +81,16 @@ These need the real board and are **not** covered by anything above. See [HARDWA
 | H8 | Revoke the key on the server | the device logs the 401 message and stops sending; the real key is re-issued afterwards |
 
 Record the date, who ran it, the commit, and the result of every row. A row that was not run stays blank; it is never marked passed.
+
+### Two-bin device checks (dual-bin firmware, `hardware/esp32_dual_bin/`): none done
+
+The whole firmware is **uncompiled**. See [HARDWARE_SETUP.md](HARDWARE_SETUP.md) section 12.10 for T1 to T14; the server-side items are below.
+
+| # | Do | Expect |
+|---|---|---|
+| H9 | Register two test bins (5 kg and 10 kg), issue two keys, dry run with telemetry on | two payloads with their own `bin_id`; the sketch refuses identical keys |
+| H10 | Real send of both bins to **test** bins with **test** keys | both appear with independent values and alerts |
+| H11 | Send bin B's reading with bin A's key (test setup only) | 403 `BIN_MISMATCH` |
+| H12 | Unplug the ultrasonic of one bin | that bin keeps sending its weight (`fill_level_percent` null); a weight-threshold cycle can still open; the other bin is unaffected |
+| H13 | Unplug the load cell of one bin | that bin keeps sending its fill level; a cycle waits in `AWAITING_WEIGHT` until an official enters a quantity or a weight returns |
+| H14 | Revoke one bin's key | that bin gets 401 and stops; the other keeps reporting |

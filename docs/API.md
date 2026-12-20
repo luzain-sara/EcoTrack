@@ -251,3 +251,9 @@ A cancelled complaint never returns to `ASSIGNED`/`IN_PROGRESS`/`RESOLVED` throu
   While `BIN_API_URL` is empty, sample bins `BIN-001`–`BIN-003` are used, labelled `MOCK DATA`.
 - **Provider side (proposal, branch `feature/member1-backend`):** device telemetry `POST /api/telemetry/readings`, admin
   `/api/smart-bins/...`, and the separate bin service that serves `GET /api/bins/{bin_id}`: see [SMART_BIN_BACKEND.md](SMART_BIN_BACKEND.md).
+- **Collection requests to Member 2 (branch `feature/member1-backend`, switched off by default):** the bin backend creates `SMART_BIN` requests with
+  `POST {BIN_FLEET_URL}/api/dispatch/requests` and `X-Integration-Key: <FLEET_MEMBER1_KEY>` (the key scope `bins`), reads them with `GET .../requests/{id}` and cancels them with `POST .../requests/{id}/cancel`.
+  Body: `source "SMART_BIN"`, `source_id` (bin id), `reference` (cycle key `<BIN_ID>-C<n>`), `latitude`, `longitude`, `category "OVERFLOWING_BIN"`, `priority`, `estimated_quantity_kg` (the latest valid net weight, 0.01 to 2000), `area`, `address`.
+  It never approves a truck. Details, retries and open questions: [SMART_BIN_BACKEND.md](SMART_BIN_BACKEND.md) section 11.
+- **Admin endpoints added by the collection feature (admin JWT):** `GET /api/smart-bins/collections`, `GET|POST /api/smart-bins/{bin_id}/collection`, `POST .../collection/retry`, `POST .../collection/cancel` `{reason}`, `POST /api/smart-bins/collections/run`. There is no approve endpoint.
+- **Telemetry change:** `weight_kg` is the net waste weight and the rating check compares net + `tare_kg` with `rated_kg`; a payload with only `weight_kg`, or only the fill level, is valid. Negative weights are refused (422).

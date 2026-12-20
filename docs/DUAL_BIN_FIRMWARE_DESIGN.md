@@ -1,10 +1,8 @@
 # Two bins on one ESP32: feasibility and design (NOT built, NOT decided)
 
-**Status: DESIGN ON PAPER.** The team has **not** decided to build two bins. **One bin remains the default configuration**, and the existing
-single-bin firmware in `hardware/esp32_sensor_test/` is **preserved unchanged**: nothing under `hardware/` was edited for this document. If the
-team confirms two bins, the new firmware goes in a **separate folder** (`hardware/esp32_dual_bin/`, proposed, not created), so a one-bin build is never
-affected and a rollback is just flashing the old sketch. Nothing here was compiled, wired, measured or run on a board; GPIO suitability is argued from
-the ESP32 DevKit V1 pin roles and must be checked on the real board and its datasheet.
+**Status: APPROVED by Luzain and WRITTEN (not compiled, not tested on hardware).** The team approved building the two-bin variant (relayed by Rachana, 2026-12-20). It lives in the **separate folder**
+`hardware/esp32_dual_bin/`. **One bin remains the default configuration**, and the single-bin firmware in `hardware/esp32_sensor_test/` is **unchanged** (a test pins its files byte for byte), so a rollback is just flashing the old sketch.
+The sections below are the original design; section 13 records what was built and where it differs. Nothing here was compiled, wired, measured or run on a board; GPIO suitability is argued from the ESP32 DevKit V1 pin roles and must be checked on the real board and its datasheet.
 
 Prepared 2026-12-20 by Member 3 for Luzain's question: can one ESP32 monitor two bins with 1 ESP32, 2 HC-SR04, 2 HX711 and 2 five or ten kilogram
 full-bridge load cells? Companion documents: [HARDWARE_SETUP.md](HARDWARE_SETUP.md) (single-bin wiring, calibration, tests),
@@ -216,3 +214,26 @@ Estimated size: a few hundred lines, mostly moving globals into the struct. **No
 | F8 | Whether the sketch should stay `ENABLE_TELEMETRY 0` and dry run until reviewed | yes |
 
 Hosted and hardware tests of any of this are **not done**; see [HOSTED_VERIFICATION_CHECKLIST.md](HOSTED_VERIFICATION_CHECKLIST.md) (device section) for the single-bin list, which section 11 extends.
+
+## 13. Implementation (2026-12-20) and differences from the design
+
+Files: `esp32_dual_bin.ino` (setup, loop, serial commands, hardware access), `dual_core.h` (decisions with no Arduino calls, host-testable), `telemetry.h` (optional Wi-Fi/HTTP, per-bin queues), `config.h`, `secrets.example.h`, `bin_math.h` (an identical copy of the single-bin header,
+checked by a test, so the folder is self-contained for the Arduino IDE). Host unit test: `hardware/tests/test_dual_core.cpp` (**written, not run**). Backend contract tests: `backend/tests/test_smartbins_dual_firmware.py` (run, pass; they read the sources and drive the real backend code with a Python mirror of the rules).
+**Compilation: PENDING** (no Arduino tooling on the machine that wrote it); exact commands are in [HARDWARE_SETUP.md](HARDWARE_SETUP.md) section 12.6.
+
+Decisions F1 to F8 (section 12): F1 two bins: **yes**; F2 new folder: **yes**; F3 second id `IND-002` (placeholder in `config.h`, coordinates to be given); F4 any mix of 5 and 10 kg, set per bin; F5 pins GPIO 27, 34, 35, 16 for bin B (a compile-time check refuses duplicates, strapping, flash and serial pins and an input-only pin used as an output);
+F6 accepted; F7 5 V HC-SR04 with one divider per ECHO; F8 telemetry **off and dry-run by default**.
+
+What matches the design: pins and wire list (section 4), sequential pinging with 60 ms between pings and 100 ms between the bins (section 5, enforced by one `PingGuard`; the measurement interval is at least 3 s, enforced at compile time), per-bin calibration in the namespaces `bin0` and `bin1`
+with a one-time **read-only** import of `bintest` into bin A (section 7), two ids and two keys with one queue each (sections 8 and 9), commands that must name the bin.
+
+Differences and additions:
+
+1. **Per-signal usability.** The single-bin sketch sends nothing unless both signals are usable. The dual sketch judges them separately: **weight only** when the ultrasonic fails, **fill only** when the load cell fails, and a bin never blocks the other. The payload format string is byte for byte the single-bin one; an unusable signal is `null`.
+2. **Nothing from an uncalibrated sensor.** No weight until the bin is tared, scaled and its rating entered; no fill level until `empty` and `full` are measured. The backend turns a signal at the collection threshold into a collection request, so placeholder values must never leave the device.
+3. **Weights are never negative on the wire** (the backend accepts 0 and above): noise below 2 % of the rating below zero is sent as 0.00, a clearly negative weight is flagged and withheld.
+4. **A silent sensor is probed less often** (after 3 silent cycles, every 5 s doubling to 60 s), so a dead sensor on one bin cannot slow the other bin down.
+5. **Bounded retries**: ten readings per bin, readings older than 4 minutes dropped, at most 20 attempts per reading, 2 s doubling to 30 s per bin; 401, 403 and other 4xx (except 408, 429) are dropped with a message naming the bin; the two keys must differ.
+6. **Commands**: `save` (both bins) and `help` need no bin letter, everything else does; `all` is limited to `show`, `save`, `raw` and `interval`, so one command can never calibrate both bins. `reset` erases one bin's namespace only and never `bintest`.
+
+Still to do on hardware: the checklist in section 11 (T1 to T14), all **NOT RUN**.

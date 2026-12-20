@@ -6,13 +6,21 @@ reading of the agreed hardware contract ([HARDWARE_INTEGRATION.md](HARDWARE_INTE
 `feature/municipal-dashboard` was not modified. Nothing here has been applied to the shared Supabase project, deployed, or run
 against hardware.
 
+**Update 2026-12-20: automatic collection requests (migration 009), dashboard panel and the dual-bin firmware were added** after Luzain approved the
+SMART_BIN dispatch architecture ([section 11](#11-automatic-collection-requests-smart_bin-dispatch-migration-009), [SMART_BIN_DISPATCH_PROPOSAL.md](SMART_BIN_DISPATCH_PROPOSAL.md),
+[DUAL_BIN_FIRMWARE_DESIGN.md](DUAL_BIN_FIRMWARE_DESIGN.md)). **This version needs migrations 008 AND 009 applied together** (ingestion now writes the per-signal
+timestamps added by 009). Both are LOCAL-tested only: nothing was applied to the shared Supabase project, no hosted service was called and no hardware was used.
+
 | Part | Where |
 |---|---|
 | Migration (additive, nothing else is touched) | `supabase/migrations/008_member1_smart_bins.sql`, tests `supabase/tests/smart_bins.test.mjs` |
 | Backend package | `backend/app/smartbins/` (one hook in `app/main.py`: `register_smartbins(app)`) |
 | Separate bin lookup service | `backend/app/smartbins/service_app.py` |
 | Dashboard data layer | `frontend/src/lib/smartBins.js`, `frontend/src/pages/municipal/MunicipalDashboard.jsx` |
-| Firmware | `hardware/esp32_sensor_test/` (see section 9) |
+| Migration 009 (additive; collection cycles and thresholds) | `supabase/migrations/009_member1_smart_bin_dispatch.sql`, tests `supabase/tests/smart_bin_dispatch.test.mjs`. **Not applied anywhere** |
+| Collection and dispatch code | `backend/app/smartbins/{collection,cycles,dispatcher,fleet_client,collection_routes}.py` (section 11) |
+| Firmware (one bin) | `hardware/esp32_sensor_test/` (see section 9) |
+| Firmware (two bins, one ESP32) | `hardware/esp32_dual_bin/` ([HARDWARE_SETUP.md](HARDWARE_SETUP.md) section 12; not compiled) |
 | Tests | `backend/tests/test_smartbins_*.py`, `frontend/tests/municipal/`, `supabase/tests/smart_bins.test.mjs` |
 
 ## 1. Architecture
@@ -187,10 +195,128 @@ Device behaviour on errors: a `4xx` other than 408/429 drops the reading with a 
 * **Not tested on hardware.** Firmware not compiled; sensor ranges, calibration and the Wi-Fi/TLS path are unproven.
 * **Vaishnavi's review**: the endpoint name and header, thresholds (75/90/70), the 3 x interval offline rule, weight rule and
   the alert model are proposals.
-* **No automatic dispatch** from a critical bin to Member 2's `SMART_BIN` requests: Member 2's trigger and its duplicate rule are
-  not agreed. The transition-based alert model gives that trigger a clean "bin became critical" event when it is wanted.
+* **Automatic dispatch exists now (section 11), switched off by default** (`BIN_FLEET_URL` empty). It has been exercised only against a fake of Member 2's
+  service and against her real routes driven in-process with scripted database calls. **No two-service run, no hosted run.** Open contract questions are in section 11.12.
 * **No retention policy** for `smart_bin_readings` (at 30 s a bin adds about 2,880 rows a day); decide on a purge or roll-up.
 * **The rate limiter is in-process**: with several API workers the limit is per worker.
 * **Offline detection is lazy** (section 7).
 * **HTTPS from the device** needs the root CA of the host; `http://` is refused unless a lab switch is set.
 * **The bin service must be deployed** and `BIN_API_URL`/`BIN_API_KEY` set on Member 3's side (both empty today).
+
+## 11. Automatic collection requests (SMART_BIN dispatch, migration 009)
+
+Approved by Luzain (Member 2) as relayed by Rachana on 2026-12-20; the architecture was first written down in [SMART_BIN_DISPATCH_PROPOSAL.md](SMART_BIN_DISPATCH_PROPOSAL.md), and
+where that file disagrees with this section, **this section is what was built**. Implemented on `feature/member1-backend`; **not applied, not hosted-verified**.
+
+### 11.1 Decisions this implements
+
+* A bin asks the fleet for a truck **automatically** when a fresh, valid signal reaches its **collection threshold** (default **90 %** for weight utilisation and for fill level; per bin: `collect_weight_percent`, `collect_fill_percent`).
+* **Weight utilisation = latest NET waste weight / the bin's operational `capacity_kg`.** The load cell's `rated_kg` is a hardware limit and is not the denominator. Without `capacity_kg` the weight signal is never turned into a percentage.
+* The **ultrasonic is optional**: a weight-only bin dispatches on weight; a fill-only bin dispatches on fill (but needs a quantity, 11.3).
+* **No duplicate cycles**: one open cycle per bin (database-enforced); a new automatic cycle needs the bin to be seen **below the re-arm threshold** (default **70 %**, `rearm_weight_percent`, `rearm_fill_percent`) with fresh valid readings.
+* Invalid, stale or out-of-range readings are rejected or ignored (a value older than the bin's `offline_after_seconds` never triggers anything). Existing alerts and their rules are unchanged.
+* **Manual approval stays with the fleet.** This code never approves, assigns or reserves a truck and implements **no allocation logic**. It only creates a `SMART_BIN` request and then reads its status.
+* **No automatic cancellation from sensor values.** A cancel happens only when an official asks, and only through Member 2's cancel API.
+
+### 11.2 When a cycle opens
+
+`ingest` stores the reading first (a reading is never lost or failed because of dispatch), then evaluates the bin. If no cycle is open, the bin is armed and a fresh signal is at or over its collection threshold,
+one cycle `<BIN_ID>-C<n>` is created with the trigger (`WEIGHT`, `FILL`, `WEIGHT_AND_FILL` or `MANUAL`), the readings that caused it and a priority (`MEDIUM` at the threshold, `HIGH` once a signal reads 100 % or more; a hint only).
+Telemetry **never calls the fleet**: sending is done by the dispatcher (11.5). A late (older than the newest stored) or contended reading is not evaluated.
+
+### 11.3 Quantity (`estimated_quantity_kg`)
+
+The quantity is the **latest valid net weight, rounded to 2 decimals**, never fabricated: not a capacity, not a default, not a fill-percentage guess. Verified against Member 2's code (`89995ea`): `estimated_quantity_kg` must be `> 0` and `<= 2000`
+(stored `numeric(9,2)`), so the smallest value that can be sent is **0.01 kg** (the fleet docs say "1 to 2000"; see 11.12). A cycle whose bin has no usable weight waits in **`AWAITING_WEIGHT`** and sends nothing; it is sent as soon as
+a valid weight arrives, or when an official enters a quantity (recorded as `OFFICIAL`, never as a measurement). A load cell reading about 0 kg while the fill level says full is reported as a probable sensor fault, not sent.
+
+### 11.4 The request sent to the fleet
+
+`POST {BIN_FLEET_URL}/api/dispatch/requests` with header `X-Integration-Key: <FLEET_MEMBER1_KEY>` (the key is backend-only: it is never returned by any endpoint, stored in the database or logged; the firmware never sees it).
+Body: `source "SMART_BIN"`, `source_id <bin id>`, `reference <cycle key>`, `latitude`, `longitude`, `category "OVERFLOWING_BIN"`, `priority`, `estimated_quantity_kg`, and `area`/`address` when known.
+The body is **built once and frozen** (a database trigger forbids changing it) and re-sent unchanged on every retry, so a retry is the same idempotent request. `201` = created, `200` = already known or `NO_TRUCK_AVAILABLE`
+(an outcome, not an error: the cycle stays open and the official sees "No truck available"). The integration is **disabled by default**: with `BIN_FLEET_URL` empty (or no key) cycles are created and wait, nothing is sent.
+
+### 11.5 Lifecycle, durable retries and restart recovery
+
+States (`smart_bin_collection_cycles.state`): `AWAITING_WEIGHT` > `PENDING_SEND` > `ACTIVE` > `COLLECTED`, with `FAILED` (can be retried) and `CANCELLED`. The dashboard shows a finer **stage**:
+`AWAITING_WEIGHT`, `WAITING_TO_SEND`, `RETRYING`, `SEND_FAILED`, `INTEGRATION_OFF`, `RECOMMENDING`, `NO_TRUCK`, `PENDING_APPROVAL`, `ASSIGNED`, `EN_ROUTE`, `COLLECTED`, `CANCELLED`.
+
+* **Durable**: everything is in the database. A background pass every `BIN_DISPATCH_PASS_SECONDS` (60) sends due cycles and polls active ones; a restart loses nothing. It is a no-op while the integration is off.
+* **Retries**: timeout 10 s; up to 8 attempts; delay 30 s doubling to 15 minutes (`BIN_DISPATCH_*`); then `FAILED` (`FLEET_RETRIES_EXHAUSTED`) and an official presses **Retry**. A non-retryable answer (a 4xx the fleet will not change its mind about)
+  goes straight to `FAILED` with the fleet's code only (its free text is never shown). A missing key waits without burning attempts.
+* **Claims**: a sender takes a short compare-and-set lease (`claim_token`, `claim_until`, 60 s) before calling the fleet, so two workers (or a worker and an official pressing Retry) cannot send the same cycle at once.
+* **Lost response**: if a send may have reached the fleet (`send_uncertain`), the next attempt first looks the request up by `(source, source_id)` and adopts it instead of posting again.
+  Known edge case for Luzain (11.12 question 1): if that lookup runs after the fleet already marked the request `COLLECTED`, the key is free again and a repeat POST would create a new request; the lookup-before-retry avoids it in every order the tests cover.
+* **Concurrency guarantees** (SQL level, tested in PGlite on a single connection): one open cycle per bin (partial unique index), unique `(bin_id, cycle_no)`, unique `cycle_key`, one cycle per fleet request id, the frozen-payload trigger and an
+  edge-checked state trigger. A true multi-connection race is **not** proven by PGlite and is on the hosted checklist.
+
+### 11.6 Progress, partial collection and repeat cycles
+
+* **Polling** (`GET /api/dispatch/requests/{id}` every 60 s with back-off to 15 minutes on failures): the cycle follows the fleet's status (`PENDING_APPROVAL`, `NO_TRUCK_AVAILABLE`, `ASSIGNED` + truck, `IN_PROGRESS`/`EN_ROUTE`, reassignments counted). A failed poll is shown, never treated as an answer, and never closes a cycle.
+* **Collected** closes the cycle (`COLLECTED`). **Cancelled in the fleet** closes it (`CANCELLED`).
+* **Repeat cycles**: after a close, `rearmed_at` is set the first time fresh valid readings show the bin below its re-arm thresholds; only then may the next automatic cycle open. A silent or broken sensor can never re-arm a bin.
+* **"Collected but still reports full"**: if, `BIN_STILL_FULL_GRACE_SECONDS` (600) after a collection, a fresh reading is again at or over the threshold, the closed cycle is flagged (`still_full_at`) and the dashboard asks an official to check the bin.
+  Partial collection by a driver creates a child `DRIVER_ASSISTANCE` request in the fleet that the Member 1 key **cannot see** (11.12 question 2); the conservative mitigation is the re-arm rule plus this flag.
+* The quantity stays frozen while a bin keeps filling; officials see the current weight next to the estimate.
+
+### 11.7 Cancellation
+
+An official cancels from the dashboard with a reason (up to 200 characters). Before a fleet request exists the cycle is cancelled locally. Otherwise `POST /api/dispatch/requests/{id}/cancel` is called with the Member 1 key:
+`409 REQUEST_IN_PROGRESS` once the truck is en route or arrived (the cycle stays open and the refusal is shown), `409 REQUEST_ALREADY_COLLECTED` if it was collected, and an unclear answer (timeout) leaves the cycle open with `cancel_state UNCERTAIN`,
+reconciled by the next poll. Sensors never cancel anything.
+
+### 11.8 Admin API (admin JWT; nothing here is reachable by a device key)
+
+| Method and path | What |
+|---|---|
+| `GET /api/smart-bins/collections` | open cycles (and recently collected ones still flagged), newest attention first, with the integration status |
+| `GET /api/smart-bins/{bin_id}/collection?history=` | the bin's current cycle and its history |
+| `POST /api/smart-bins/{bin_id}/collection` `{estimated_quantity_kg?}` | manual request (quantity 0.01 to 2000, recorded as `OFFICIAL`); attempts the first send at once |
+| `POST /api/smart-bins/{bin_id}/collection/retry` | retry a `FAILED` or waiting cycle now |
+| `POST /api/smart-bins/{bin_id}/collection/cancel` `{reason}` | cancel (11.7) |
+| `POST /api/smart-bins/collections/run` | one sender-and-poller pass now (the same code the scheduler runs) |
+
+There is **no approve route**. Every action is written to the existing audit log. The bin view gained `collection_thresholds`, `warnings` (for example a capacity so high the load cell would exceed its rating before the threshold, which makes the weight trigger unreachable) and `utilization`
+(weight and fill percentages, freshness, "signals disagree" when they differ by 40 points; informational only).
+Bin registration and `PATCH` accept `collect_fill_percent`, `collect_weight_percent`, `rearm_fill_percent`, `rearm_weight_percent` (re-arm below collect, collect at most 100).
+
+### 11.9 Weight accounting changed with this version
+
+`weight_kg` from the device is the **net** waste weight (the empty bin and platform are tared out). The load cell carries net + `tare_kg`, so the rating check now compares **net + tare** with `rated_kg` (a reading whose gross load would exceed the rating is still rejected as a sensor fault; `WEIGHT_ABOVE_RATING`).
+The weight-near-rating alert uses the same gross figure.
+
+### 11.10 Settings (`backend/.env`, all optional)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BIN_FLEET_URL` | empty = **disabled** | base URL of Member 2's service, for example `http://localhost:8000` locally. Never set it on the shared or hosted configuration before the hosted checks |
+| `FLEET_MEMBER1_KEY` | empty | the Member 1 integration key issued by Member 2 (scope `bins`: create, read and cancel `SMART_BIN` requests only). Backend only |
+| `BIN_DISPATCH_TIMEOUT_SECONDS` / `_MAX_ATTEMPTS` | 10 / 8 | per call timeout, attempts before `FAILED` |
+| `BIN_DISPATCH_BACKOFF_BASE_SECONDS` / `_MAX_SECONDS` | 30 / 900 | retry delay: base times 2 per attempt, capped |
+| `BIN_DISPATCH_CLAIM_SECONDS` | 60 | lease on a cycle being sent |
+| `BIN_DISPATCH_PASS_SECONDS` / `_POLL_SECONDS` / `_POLL_MAX_BACKOFF_SECONDS` | 60 / 60 / 900 | scheduler pass, status poll, poll back-off cap |
+| `BIN_DISPATCH_BATCH` | 25 | cycles handled per pass |
+| `BIN_STILL_FULL_GRACE_SECONDS` | 600 | wait before "collected but still full" can be flagged |
+| `BIN_SIGNAL_DISAGREE_POINTS` | 40 | weight vs fill gap shown as a warning |
+| `BIN_MAX_ESTIMATE_KG` | 2000 | upper bound (the fleet's own limit) |
+
+### 11.11 Dashboard
+
+`/municipal` > Smart Bins (admin only, all nine sections kept): the bins table gains a **Collection** column and, under the weight, "x % of capacity, collects at y %"; a **Collection requests** panel lists each open request with its quantity,
+stage, fleet request id, truck and assignment state, reassignment count, "waiting for a truck", partial or still-full flag, error code, attempt counter, **Retry**, **Cancel** (with a reason) and a small manual request form. It polls separately from the bins every 15 s, shows a note when the integration is off,
+and **never appears for the labelled demo bins**. There is no approve control.
+
+### 11.12 Open contract questions for Luzain (nothing below blocks local use)
+
+1. **Lost response then `COLLECTED`**: for `SMART_BIN` the key `(source, source_id)` is free once a request is `COLLECTED`. Please confirm lookup-before-retry is acceptable, or add a client reference that makes a repeat POST return the same request.
+2. **Leftover visibility**: when a driver reports `leftover_kg > 0` the fleet creates a child `DRIVER_ASSISTANCE` request that the `bins`-scoped key cannot read, and the status view has no parent, leftover or actual-kg fields. Could the `GET` response gain optional fields (`leftover_request_id`, `actual_kg`) for the key's own requests?
+3. **Quantity lower bound**: her docs say 1 to 2000, her code accepts `> 0` (database `numeric(9,2)`, so 0.01). We send 0.01 or more and never less.
+4. **`reference`** carries our cycle key (`<BIN_ID>-C<n>`, at most 64 characters): please confirm it is free-form.
+5. **Priority**: we send `MEDIUM` at the threshold and `HIGH` at 100 % or more; is that acceptable?
+6. Where the sender should run when the fleet service is a separate deployment (its base URL goes in `BIN_FLEET_URL`).
+
+### 11.13 What is not verified
+
+LOCAL: the rules, the sender, the poller and the lifecycle against a fake that mirrors Member 2's verified behaviour, her real routes driven in-process, the SQL in PGlite, the dashboard in a render harness. **Not done**: migrations 008 and 009 on any Supabase project,
+a real two-service run, real concurrency across connections, any browser run of the new panel, any hardware. See [HOSTED_VERIFICATION_CHECKLIST.md](HOSTED_VERIFICATION_CHECKLIST.md).

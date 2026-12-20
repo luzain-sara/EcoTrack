@@ -31,6 +31,10 @@ This serves the Member 3 routes, the Member 2 fleet routes **and** the Member 1 
 (`/api/telemetry/readings`, `/api/smart-bins/...`). Leave `BIN_API_URL` and `BIN_API_KEY` empty: Member 3's complaint page keeps its
 labelled mock bins. Check `http://localhost:8000/docs` for the routes.
 
+**The Member 1 collection requests (new) are off by default.** `BIN_FLEET_URL` and `FLEET_MEMBER1_KEY` in `backend\.env` stay **empty** unless you are running the hosted-style checks against a **non-production** Member 2 instance on purpose
+(for example `BIN_FLEET_URL=http://localhost:8001` for a second local fleet process): with them empty the dashboard still shows collection cycles, marked "Dispatch integration is switched off", and nothing is sent. The Member 1 backend now needs **migrations 008 and 009**
+applied to whatever database you run it against; never apply them to the shared project yourself (Luzain coordinates). Never put the key in a tracked file; `backend\.env` is git-ignored.
+
 ## 3. Separate bin service (port 8100)
 
 Only needed to test `GET /api/bins/{bin_id}` (the lookup Member 3's complaint page calls). It reads the same `backend\.env`. It must be a
@@ -67,9 +71,9 @@ send readings by hand with `curl`/Invoke-RestMethod to `POST /api/telemetry/read
 ## 5. Automated tests (no Supabase, no network, no hardware)
 
 ```powershell
-cd backend;            ..\venv\Scripts\python.exe -m pytest -q           # expect 1006 passed, 8 skipped on 5d93667
-cd supabase\tests;     npm install; npm test                              # PGlite, expect 429 passed
-cd frontend;           npm test; npm run lint; npm run build              # expect 230 passed
+cd backend;            ..\venv\Scripts\python.exe -m pytest -q           # expect 1238 passed, 8 skipped (the collection, dispatch and dual-bin firmware tests are included)
+cd supabase\tests;     npm install; npm test                              # PGlite, expect 476 passed (migrations 008 and 009 included)
+cd frontend;           npm test; npm run lint; npm run build              # expect 248 passed
 ```
 
 These are **LOCAL** results. They do not prove the hosted project or a device.
@@ -93,6 +97,17 @@ None of this has been done: the firmware has never been compiled, uploaded or ru
 
 Command-line build (once the core and library are installed):
 `arduino-cli compile --fqbn esp32:esp32:esp32 hardware/esp32_sensor_test`
+
+**Two bins on one board** (`hardware/esp32_dual_bin/`, written, **never compiled**; parts and wiring in [HARDWARE_SETUP.md](HARDWARE_SETUP.md) section 12): one ESP32 DevKit V1, 2 HC-SR04 (5 V), 2 HX711, 2 load cells (5 kg or 10 kg each),
+2 x 1 kΩ and 2 x 2 kΩ resistors (one divider per ECHO), 2 bins, 4 mounting plates, 4 spacers, 2 screw sets, 2 overload stops, a larger breadboard, a USB data cable and a 5 V supply of at least 1 A.
+```
+arduino-cli core update-index
+arduino-cli core install esp32:esp32
+arduino-cli lib install HX711
+arduino-cli compile --fqbn esp32:esp32:esp32 hardware/esp32_dual_bin     # PENDING: expect to fix whatever the first compile reports
+g++ -std=c++11 -Wall -Wextra -o test_dual_core hardware/tests/test_dual_core.cpp && ./test_dual_core    # optional PC test, PENDING
+```
+For telemetry copy `hardware/esp32_dual_bin/secrets.example.h` to `secrets.h` (git-ignored) and give **each bin its own device key**.
 
 Steps, in order:
 
