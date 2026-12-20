@@ -1,3 +1,4 @@
+/* oxlint-disable react/only-export-components -- test-only entry that re-exports helpers for the node tests */
 import { renderToStaticMarkup } from 'react-dom/server'
 import { StaticRouter } from 'react-router-dom'
 import { AppRoutes } from '../src/App'
@@ -19,3 +20,6 @@ export function renderPage(path, profile) {
     </AuthContext.Provider>,
   )
 }
+
+// test-only re-exports; this file is not part of the app bundle
+export { REJECT_WARNING, canReject, cancellationNotice, dispatchPanel, dispatchProblem, singleFlight } from '../src/lib/dispatch'

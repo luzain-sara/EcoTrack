@@ -22,7 +22,11 @@ COMPLAINT_TRANSITIONS: dict[str, set[str]] = {
     "SUBMITTED": {"UNDER_REVIEW", "VERIFIED", "REJECTED", "DUPLICATE"},
     "UNDER_REVIEW": {"VERIFIED", "REJECTED", "DUPLICATE"},
     "VERIFIED": {"ASSIGNED", "REJECTED", "DUPLICATE"},  # ASSIGNED only via dispatch approval
-    "ASSIGNED": {"IN_PROGRESS"},
+    # ASSIGNED may be rejected / marked duplicate ONLY through the verify endpoint, which first has
+    # Member 2 cancel the request and release the truck's reserved capacity (M3-R3). Once the truck is
+    # collecting (IN_PROGRESS) or the waste is collected there is deliberately no way out but RESOLVED:
+    # cancelling a collection that is under way needs a business rule nobody has agreed yet.
+    "ASSIGNED": {"IN_PROGRESS", "REJECTED", "DUPLICATE"},
     "IN_PROGRESS": {"RESOLVED"},
     "RESOLVED": set(),
     "REJECTED": set(),

@@ -51,7 +51,10 @@ class FakeDatabase:
         if table == "complaints":
             row |= {"tracking_id": f"BLR-CMP-{1000 + number}", "status": "SUBMITTED", "priority": "MEDIUM",
                     "updated_at": row["created_at"], "bin_id": None, "area": None, "duplicate_of": None,
-                    "dispatch_request_id": None, "assigned_truck_info": None, "assigned_at": None}
+                    "dispatch_request_id": None, "assigned_truck_info": None, "assigned_at": None,
+                    # migration 005 columns (the fake behaves like a database where it is applied)
+                    "dispatch_meta": None, "dispatch_cancel_status": None, "dispatch_cancel_attempts": 0,
+                    "dispatch_cancel_error": None, "dispatch_cancelled_at": None}
         if table == "incidents":
             row |= {"tracking_id": f"BLR-INC-{100 + number}", "status": "SUBMITTED",
                     "updated_at": row["created_at"], "evidence_path": None}
@@ -112,6 +115,15 @@ class _Query:
 
     def eq(self, column, value):
         return self._filter(lambda row: row.get(column) == value)
+
+    def is_(self, column, value):
+        """PostgREST `is`: only the null form is used (`.is_(col, "null")`)."""
+        assert value == "null", "the fake only supports is_(column, 'null')"
+        return self._filter(lambda row: row.get(column) is None)
+
+    def in_(self, column, values):
+        allowed = set(values)
+        return self._filter(lambda row: row.get(column) in allowed)
 
     def gte(self, column, value):
         return self._filter(lambda row: row.get(column) >= value)

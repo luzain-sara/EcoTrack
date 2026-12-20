@@ -45,12 +45,12 @@ supabase/           migrations/ and tests/
 `users` from the brief is called `profiles` so it does not clash with Supabase's `auth.users`.
 
 ## Repository snapshot (re-checked 2026-12-19)
-- `origin/main` and `origin/feature/truck-dispatch` both still point at the initial README commit
-  (`c5139ae`). No Member 1 branch exists on the remote. No other member has pushed backend APIs,
-  tables, migrations or frontend code, so there was nothing to merge and nothing in conflict.
-- Consequence: the bin and dispatch integrations are still **mock adapters** (`services/bins.py`,
-  `services/dispatch.py`), labelled `MOCK DATA` in the UI. Real calls start when `BIN_API_URL` /
-  `DISPATCH_API_URL` are set; the contracts are in [API.md](API.md).
+- *Update 2026-12-20:* Member 2 pushed `origin/feature/truck-dispatch` (`8f4dc7d`: fleet API, migrations 002-004,
+  `docs/member2/*`). A scratch merge of it with this branch had no conflicts. Member 1 still has no branch.
+  The dispatch adapter now follows her documented contract; the bin integration is still a mock.
+- On 2026-12-19 `origin/main` and `origin/feature/truck-dispatch` both pointed at the initial README commit
+  (`c5139ae`), so the integrations were **mock adapters** (`services/bins.py`, `services/dispatch.py`), labelled
+  `MOCK DATA` in the UI. Real calls start when `BIN_API_URL` / `DISPATCH_API_URL` are set; contracts in [API.md](API.md).
 - The shared Supabase project (`urhrlenxavrdiwkkrecv`, "EcoTrack") was **empty** when the migration
   was applied on 2026-12-19: no tables, policies, functions, triggers, buckets or users, so nothing
   of a teammate's could conflict or be overwritten.
@@ -67,13 +67,19 @@ supabase/           migrations/ and tests/
 - [x] Serious incidents, officer review, simulated referral, summary export, audit log
 - [x] Notifications (badge, list, mark read)
 - [x] Mock adapters for Member 1 (bins) and Member 2 (dispatch)
+- [x] **M3-R1** dispatch error handling and safe retry: typed errors (business / network / timeout / upstream),
+  plain messages, expired/refused recommendations cannot be approved, "ask again" / "new recommendation",
+  double-click and retry safety (single-flight in the page; Member 2's idempotent create / approve / cancel)
+- [x] **M3-R3** cancellation sync: rejecting or marking duplicate a dispatched complaint cancels the fleet request
+  first (fail-closed), retry/reconcile for uncertain outcomes, late callbacks cannot revive a cancelled complaint,
+  audit trail of every attempt. Needs migration `005_member3_dispatch_sync.sql` (**written, not applied**)
 
 ### Tested locally (no real database)
 | What | How |
 |---|---|
-| API rules, permissions, lifecycle, uploads, incidents, notifications | `backend` → `pytest` (fake Supabase) — 41 tests |
-| Migration, sign-up trigger, Row Level Security, grants | `supabase/tests` → `npm test` (PGlite, stand-in for Supabase's auth/storage schemas) — 22 tests |
-| Every page renders; roles are blocked from other roles' pages | `frontend` → `npm test` — 30 tests |
+| API rules, permissions, lifecycle, uploads, incidents, notifications | `backend` → `pytest` (fake Supabase) — 144 tests (41 original + dispatch client, flow and cancellation scenarios) + 39 integration tests that run only once Member 2's `app.fleet` is merged (skipped here) |
+| Migration, sign-up trigger, Row Level Security, grants | `supabase/tests` → `npm test` (PGlite, stand-in for Supabase's auth/storage schemas) — 48 tests (22 for 001, 26 for migration 005) |
+| Every page renders; roles are blocked from other roles' pages | `frontend` → `npm test` — 51 tests (21 new: dispatch errors, single-flight, expired/no-truck/refused states, cancellation banners); `npm run lint` clean; production build OK |
 
 ### Tested on the real shared Supabase project (2026-12-19)
 Run with `backend` → `python -m scripts.e2e_real_supabase` against a running backend (162 checks):
@@ -122,6 +128,14 @@ only the user's own profile and notifications, the seven staff tables return 403
 browser inserts are denied, and a Realtime `INSERT` on `notifications` reached the subscribed browser client.
 
 ### Not tested / known limits
+- [ ] **Real two-service run** (our backend + Member 2's fleet API + shared Supabase with migrations 002-005):
+  not done. M3-R1/R3 are verified against a stateful mock of her documented contract and, in a scratch merge,
+  against her real routers in-process (39 tests pass there; her whole suite plus ours: 475 passed once three
+  stub signatures are updated, see INTEGRATION_GUIDE). Her SQL for approve/cancel is covered only by her own tests.
+- [ ] Migration 005 is **not applied** to the shared Supabase (needs team agreement); `backend/scripts/e2e_real_supabase.py`
+  dispatch steps that write the new columns will fail until it is.
+- [ ] Cancelling an `IN_PROGRESS` collection: no agreed business rule, so it is refused (open item C6).
+- [ ] The 900 s recommendation lifetime is our own policy, not Member 2's.
 - [ ] The *Confirm email ON* sign-up path with a real inbox (the app shows "check your email"). Turn it
   back on and re-test before any use beyond the classroom demo.
 - [ ] Reading the project's migration history, policy catalog and Realtime publication directly. The
