@@ -8,18 +8,19 @@ import { readFileSync } from 'node:fs'
 import { after, before, describe, test } from 'node:test'
 
 const read = (f) => readFileSync(new URL(f, import.meta.url), 'utf8')
-const [stub, m001, m002, m003, m004, m005, m006, seed] = [
+const [stub, m001, m002, m003, m004, m005, m006, m007, seed] = [
   './supabase_stub.sql', '../migrations/001_member3_citizen_portal.sql', '../migrations/002_member2_fleet_dispatch.sql',
   '../migrations/003_member2_fleet_operations.sql', '../migrations/004_member2_dispatch_engine.sql',
-  '../migrations/005_member3_dispatch_sync.sql', '../migrations/006_member2_cancel_guard.sql', '../seed/fleet_demo_seed.sql'].map(read)
+  '../migrations/005_member3_dispatch_sync.sql', '../migrations/006_member2_cancel_guard.sql', '../migrations/007_member2_quote_guard_and_callback_recovery.sql', '../seed/fleet_demo_seed.sql'].map(read)
 
 const AUTO_GRANTS = `
   alter default privileges in schema public grant all on tables to anon, authenticated, service_role;
   alter default privileges in schema public grant execute on functions to anon, authenticated;`
 const NEW_COLUMNS = ['dispatch_meta', 'dispatch_cancel_status', 'dispatch_cancel_attempts', 'dispatch_cancel_error', 'dispatch_cancelled_at']
 const ORDERS = {
-  'in numeric order (001, 002, 003, 004, 005, 006)': (run) => [m001, m002, m003, m004, m005, m006].reduce((p, m) => p.then(() => run(m)), Promise.resolve()),
-  '005 before the fleet migrations (001, 005, 002, 003, 004, 006)': (run) => [m001, m005, m002, m003, m004, m006].reduce((p, m) => p.then(() => run(m)), Promise.resolve()),
+  'in numeric order (001, 002, 003, 004, 005, 006, 007)': (run) => [m001, m002, m003, m004, m005, m006, m007].reduce((p, m) => p.then(() => run(m)), Promise.resolve()),
+  '005 before the fleet migrations (001, 005, 002, 003, 004, 006, 007)': (run) => [m001, m005, m002, m003, m004, m006, m007].reduce((p, m) => p.then(() => run(m)), Promise.resolve()),
+  'the hosted order (001-004 live, then 006, 007, 005)': (run) => [m001, m002, m003, m004, m006, m007, m005].reduce((p, m) => p.then(() => run(m)), Promise.resolve()),
 }
 
 for (const [grants, setup] of [['with automatic grants', AUTO_GRANTS], ['without automatic grants', '']]) {
@@ -41,8 +42,8 @@ for (const [grants, setup] of [['with automatic grants', AUTO_GRANTS], ['without
         assert.equal((await rows(`select count(*)::int n from public.fleet_trucks`))[0].n, 3)
       })
 
-      test('re-running 004, 005 and 006 changes nothing and breaks nothing', async () => {
-        await db.exec(m004); await db.exec(m005); await db.exec(m006)
+      test('re-running 004, 005, 006 and 007 changes nothing and breaks nothing', async () => {
+        await db.exec(m004); await db.exec(m005); await db.exec(m006); await db.exec(m007)
         assert.deepEqual(await rows('select * from public.fleet_check_invariants()'), [])
         assert.equal((await rows(`select count(*)::int n from public.fleet_trucks`))[0].n, 3)
       })
@@ -61,6 +62,24 @@ for (const [grants, setup] of [['with automatic grants', AUTO_GRANTS], ['without
           const r = (await rows(`select public.fleet_cancel_request_guarded('00000000-0000-4000-8000-0000000000aa', 'x', null, 'INTEGRATION', $1) as r`, [block]))[0].r
           assert.equal(r.code, 'REQUEST_NOT_FOUND')
         }
+      })
+
+      test('the 007 approval guard is live in the full chain; re-running 004 restores the OLD approve, re-running 007 puts the guard back', async () => {
+        const staleKeyApprove = async () => {
+          await db.exec('begin')
+          try {
+            await db.exec('set local role service_role')
+            const q = (await rows(`select public.fleet_create_request('SMART_BIN', 'CHAIN-G', 'B', 12.97, 77.6, 'Indiranagar', null, 'OVERFLOWING_BIN', 'MEDIUM', 50, 'PROVIDED', 'INTEGRATION') as r`))[0].r
+            // a key names TR-002 although nothing was ever quoted to it
+            return (await rows(`select public.fleet_approve_quoted($1::uuid, 'TR-002', null, null, 'INTEGRATION', 'x', 120, 3) as r`, [q.request.id]))[0].r
+          } finally { await db.exec('rollback') }
+        }
+        assert.equal((await staleKeyApprove()).code, 'STALE_RECOMMENDATION')
+        await db.exec(m004)                                             // the documented hazard: 004 alone puts 004's version back ...
+        assert.notEqual((await staleKeyApprove()).code, 'STALE_RECOMMENDATION')
+        await db.exec(m007)                                             // ... and 007 restores the guard
+        assert.equal((await staleKeyApprove()).code, 'STALE_RECOMMENDATION')
+        assert.deepEqual(await rows('select * from public.fleet_check_invariants()'), [])
       })
 
       test('a complaint with a pending cancellation can sit next to its fleet request (no coupling between the schemas)', async () => {

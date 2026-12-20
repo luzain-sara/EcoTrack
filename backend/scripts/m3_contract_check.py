@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "backend")); os.chdir(ROOT / "backend")
 from fastapi.testclient import TestClient
 from app.main import app
-from app.services.dispatch import HttpDispatchClient, DispatchError, interpret_error
+from app.services.dispatch import HttpDispatchClient, DispatchError, interpret_error, interpret_fleet_status
 from app.config import get_settings
 def env(p):
     o = {}
@@ -49,6 +49,8 @@ def err(fn):
     except DispatchError as e: return None, e
 GUARD = rq("/rest/v1/rpc/fleet_cancel_request_guarded", svc, "POST", {"p_request": str(uuid.uuid4()), "p_reason": "probe", "p_actor": None, "p_actor_kind": "USER", "p_block_in_progress": False})[0] == 200
 print("migration 006 (cancel guard) on this project:", "APPLIED" if GUARD else "NOT APPLIED (guard checks are skipped, fail-closed is checked instead)")
+V7 = rq("/rest/v1/rpc/fleet_callback_requeue", svc, "POST", {"p_request": str(uuid.uuid4()), "p_expected": "COLLECTED", "p_max_attempts": 8, "p_reason": "probe", "p_actor": None})[0] == 200     # unknown request: answers REQUEST_NOT_FOUND, writes nothing
+print("migration 007 (quote guard, callback requeue, truck-code format) on this project:", "APPLIED" if V7 else "NOT APPLIED (007 checks are skipped; the old behaviour is checked instead)")
 skipped = []
 def skip(n): skipped.append(n); print("SKIP " + n + "  (needs migration 006)")
 tr_ids = []; rids = []
@@ -85,10 +87,19 @@ try:
     # ---- 2. stale version / not eligible / insufficient capacity error formats
     _, e = err(lambda: M3.approve(rid, truck_id=A, recommendation_version=1))
     check("stale version -> 409 STALE_RECOMMENDATION (BUSINESS, invalidates the held recommendation) with extra.current_version", e and e.kind == "BUSINESS" and e.code == "STALE_RECOMMENDATION" and e.invalidates_recommendation and e.extra.get("current_version") == 2 and e.http_status == 409, e and (e.code, e.extra))
-    raw = client.post(f"/api/dispatch/requests/{rid}/approve", headers={"X-Integration-Key": be["DISPATCH_API_KEY"]}, json={"truck_id": N})
-    check("approve of an ineligible truck -> 409 TRUCK_NOT_ELIGIBLE with extra.reasons[] codes (raw body {detail, code, extra})", raw.status_code == 409 and raw.json()["code"] == "TRUCK_NOT_ELIGIBLE" and {x["code"] for x in raw.json()["extra"]["reasons"]} >= {"GPS_NOT_FRESH", "NO_DRIVER"} and set(raw.json()) == {"detail", "code", "extra"}, raw.text)
+    KEYH = {"X-Integration-Key": be["DISPATCH_API_KEY"]}
+    raw = client.post(f"/api/dispatch/requests/{rid}/approve", headers=KEYH, json={"truck_id": N})
+    if V7:
+        check("007: a KEY naming a truck that is not the one quoted to it -> 409 STALE_RECOMMENDATION (raw body {detail, code, extra}), nothing reserved", raw.status_code == 409 and raw.json()["code"] == "STALE_RECOMMENDATION" and set(raw.json()) == {"detail", "code", "extra"} and raw.json()["extra"].get("current_version") == 2, raw.text)
+        sbid = str(uuid.uuid4()); sbp = {"source": "SMART_BIN", "source_id": sbid, "reference": f"P5M3-{TAG}-bin", "latitude": 12.9784, "longitude": 77.6408, "category": "OVERFLOWING_BIN", "priority": "HIGH"}
+        sb = client.post("/api/dispatch/requests", headers=H, json=sbp); assert sb.status_code == 201, sb.text; rids.append(sb.json()["request_id"])
+        raw = client.post(f"/api/dispatch/requests/{sb.json()['request_id']}/approve", headers=H, json={"truck_id": N})
+        check("staff naming the same ineligible truck on a bin request -> 409 TRUCK_NOT_ELIGIBLE with extra.reasons[] codes (staff are exempt from the quote rule)", raw.status_code == 409 and raw.json()["code"] == "TRUCK_NOT_ELIGIBLE" and {x["code"] for x in raw.json()["extra"]["reasons"]} >= {"GPS_NOT_FRESH", "NO_DRIVER"} and set(raw.json()) == {"detail", "code", "extra"}, raw.text)
+    else:
+        check("approve of an ineligible truck -> 409 TRUCK_NOT_ELIGIBLE with extra.reasons[] codes (raw body {detail, code, extra})", raw.status_code == 409 and raw.json()["code"] == "TRUCK_NOT_ELIGIBLE" and {x["code"] for x in raw.json()["extra"]["reasons"]} >= {"GPS_NOT_FRESH", "NO_DRIVER"} and set(raw.json()) == {"detail", "code", "extra"}, raw.text)
     _, e = err(lambda: M3.approve(rid, truck_id=N, recommendation_version=2))
-    check("... which their client classifies BUSINESS / TRUCK_NOT_ELIGIBLE and invalidates", e and e.kind == "BUSINESS" and e.code == "TRUCK_NOT_ELIGIBLE" and e.invalidates_recommendation, e and (e.kind, e.code))
+    want_n = "STALE_RECOMMENDATION" if V7 else "TRUCK_NOT_ELIGIBLE"
+    check(f"... which their client classifies BUSINESS / {want_n} and invalidates", e and e.kind == "BUSINESS" and e.code == want_n and e.invalidates_recommendation, e and (e.kind, e.code))
     sid_big, pbig = payload("big"); pbig["category"] = "OVERFLOWING_BIN"
     # ---- 3. approve (truck + version), replay, different truck
     ok = M3.approve(rid, truck_id=A, recommendation_version=2)
@@ -117,7 +128,7 @@ try:
         check("capacity released: reserved 0 after cancel", tA["reserved_kg"] == 0 and tA["active_assignments"] == 0, (tA["reserved_kg"], tA["active_assignments"]))
         stv = M3.get_status(rid)
         check("GET fields after the cancel: status CANCELLED, cancelled_at set, assignment_status CANCELLED", stv["status"] == "CANCELLED" and stv["cancelled_at"] and stv["assignment_status"] == "CANCELLED", stv)
-        _, e = err(lambda: M3.approve(rid, truck_id=A, recommendation_version=2))
+        _, e = err(lambda: M3.approve(rid, truck_id=A, recommendation_version=None if V7 else 2))     # 007: the cancel advanced the version (2 -> 3), so the OLD version would be STALE first
         check("approve of a CANCELLED request -> 409 REQUEST_NOT_APPROVABLE with extra.status", e and e.code == "REQUEST_NOT_APPROVABLE" and e.extra.get("status") == "CANCELLED", e and (e.code, e.extra))
     else:
         _, e = err(lambda: M3.cancel(rid, "Complaint rejected by the municipal officer"))
@@ -130,15 +141,16 @@ try:
     fresh(); s9, p9 = payload("tnf"); c9 = M3.request_recommendation(p9); rids.append(c9["request_id"])
     _, e = err(lambda: M3.approve(c9["request_id"], truck_id="NOPE-1", recommendation_version=c9["recommendation_version"]))
     check("approve naming an unknown truck on a fresh request -> 404 TRUCK_NOT_FOUND (BUSINESS, invalidates)", e is not None and e.code == "TRUCK_NOT_FOUND" and e.kind == "BUSINESS", e and (e.code, e.kind))
-    # insufficient capacity: B carries 350 of 400, the request needs 100
-    fresh(); client.post(f"/api/fleet/trucks/{B}/load-adjustment", headers=H, json={"new_load_kg": 350, "reason": "m3 check"})
-    s8, p8 = payload("cap"); p8["estimated_quantity_kg"] = 100; c8 = M3.request_recommendation(p8); rids.append(c8["request_id"])
-    _, e = err(lambda: M3.approve(c8["request_id"], truck_id=B, recommendation_version=c8["recommendation_version"]))
-    check("approve onto a truck without room -> 409 INSUFFICIENT_CAPACITY with extra.available_kg / required_kg", e and e.code == "INSUFFICIENT_CAPACITY" and e.extra.get("available_kg") == 50 and e.extra.get("required_kg") == 100, e and (e.code, e.extra))
-    client.post(f"/api/fleet/trucks/{B}/load-adjustment", headers=H, json={"new_load_kg": 0, "reason": "m3 check"})
+    # insufficient capacity: the QUOTED truck fills up after the quote (400 kg trucks: 350 loaded leaves 50), the request needs 100
+    fresh(); s8, p8 = payload("cap"); p8["estimated_quantity_kg"] = 100; c8 = M3.request_recommendation(p8); rids.append(c8["request_id"]); Q = c8["recommended_truck"]["truck_id"]
+    la = client.post(f"/api/fleet/trucks/{Q}/load-adjustment", headers=H, json={"new_load_kg": 350, "reason": "m3 check"}); assert la.status_code == 200, la.text
+    _, e = err(lambda: M3.approve(c8["request_id"], truck_id=Q, recommendation_version=c8["recommendation_version"]))
+    check("approve onto the quoted truck that no longer has room -> 409 INSUFFICIENT_CAPACITY with extra.available_kg / required_kg", e and e.code == "INSUFFICIENT_CAPACITY" and e.extra.get("available_kg") == 50 and e.extra.get("required_kg") == 100, e and (e.code, e.extra))
+    client.post(f"/api/fleet/trucks/{Q}/load-adjustment", headers=H, json={"new_load_kg": 0, "reason": "m3 check"})
     # ---- 5. a source key must NOT recall a truck that has started (Phase 6A); staff still can
     def assigned_request(n, truck):
         s, pp = payload(n); r_ = M3.request_recommendation(pp); rids.append(r_["request_id"])
+        assert r_["recommended_truck"] and r_["recommended_truck"]["truck_id"] == truck, f"fixture: {truck} is not the quoted truck ({r_.get('recommended_truck')}); 007 would refuse to approve it"
         a = M3.approve(r_["request_id"], truck_id=truck, recommendation_version=r_["recommendation_version"]); return r_["request_id"], a
     DH = {"Authorization": "Bearer " + t1}
     def key_refused_in_progress(rid_, assignment_id, state_name):
@@ -192,6 +204,49 @@ try:
     g1 = M3.get_status(rr_); ap2 = client.post(f"/api/dispatch/requests/{rr_}/approve", headers=H, json={"truck_id": B}); assert ap2.status_code == 200, ap2.text; g2 = M3.get_status(rr_)
     check("reassignment is visible to Member 3: truck_id %s/%s -> %s/%s" % (g1["truck_id"], g1["assignment_status"], g2["truck_id"], g2["assignment_status"]), (g1["truck_id"], g1["assignment_status"]) == (A, "CANCELLED") and (g2["truck_id"], g2["assignment_status"]) == (B, "ASSIGNED"), (g1, g2))
     cancel_assignment(ap2.json()["assignment_id"])
+    # ---- 5b2. Phase 6B: a WITHDRAWN truck and a SWAPPED truck, read the way Member 3's reconcile reads them (their real interpret_fleet_status)
+    cbs = lambda: {i["request_id"]: i for i in client.get("/api/dispatch/callbacks", headers=H).json()["items"]}     # queued, never sent: COLLECTION_STATUS_URL is empty
+    fresh(); sidw, pw = payload("wd"); cw = M3.request_recommendation(pw); rids.append(cw["request_id"]); rw = cw["request_id"]
+    aw = M3.approve(rw, truck_id=cw["recommended_truck"]["truck_id"], recommendation_version=cw["recommendation_version"]); truck_w = aw["truck_id"]
+    drv_h = DH if truck_w == A else {"Authorization": "Bearer " + t2}
+    assert client.post(f"/api/driver/assignments/{aw['assignment_id']}/en-route", headers=drv_h).status_code == 200
+    check("EN_ROUTE queues an IN_PROGRESS callback for the complaint request", cbs().get(rw, {}).get("status") == "IN_PROGRESS", cbs().get(rw))
+    info = interpret_fleet_status(M3.get_status(rw))
+    check("their reading while under way: underway, not awaiting, the truck named", info["underway"] and not info["awaiting"] and info["truck_id"] == truck_w and info["assignment_status"] == "EN_ROUTE", info)
+    cancel_assignment(aw["assignment_id"])
+    check("withdrawing the assignment clears the queued IN_PROGRESS callback (it can never reach the complaint)", rw not in cbs(), cbs().get(rw))
+    info = interpret_fleet_status(M3.get_status(rw))
+    check("their reading after the withdrawal: awaiting, not underway, assignment CANCELLED, same truck_id (so not a swap)", info["awaiting"] and not info["underway"] and info["assignment_status"] == "CANCELLED" and info["truck_id"] == truck_w and info["cancelled_at"] is None, info)
+    fresh(); cw2 = M3.request_recommendation(pw)
+    check("asking again reuses the SAME request (no duplicate) with a newer version", cw2["request_id"] == rw and cw2["is_new"] is False and cw2["recommendation_version"] == cw["recommendation_version"] + (2 if V7 else 1), (cw2["request_id"], cw2["is_new"], cw2["recommendation_version"]))      # 007: the withdrawal itself advances the version
+    _, e = err(lambda: M3.approve(rw, truck_id=cw2["recommended_truck"]["truck_id"], recommendation_version=cw["recommendation_version"]))
+    check("an approval carrying the version from BEFORE the withdrawal is refused as stale", e and e.code == "STALE_RECOMMENDATION", e and e.code)
+    if V7:
+        quoted_now = cw2["recommended_truck"]["truck_id"]; other = B if quoted_now == A else A       # any truck that is NOT the one quoted now (the withdrawn truck is one of them when it was not re-quoted)
+        _, e = err(lambda: M3.approve(rw, truck_id=other, recommendation_version=cw2["recommendation_version"]))
+        check("007: the CURRENT version naming a truck other than the quoted one is refused as stale; nothing reserved", e and e.code == "STALE_RECOMMENDATION", e and e.code)
+        raw = client.post(f"/api/dispatch/callbacks/{rw}/requeue", headers=KEYH, json={"status": "COLLECTED", "reason": "check"})
+        check("007: the callback requeue route is not available to an integration key (401)", raw.status_code == 401, raw.status_code)
+        raw = client.post(f"/api/dispatch/callbacks/{rw}/requeue", headers=H, json={"status": "COLLECTED", "reason": "contract check"})
+        check("007: requeue of a request with no waiting callback -> 409 CALLBACK_NOT_PENDING (nothing changes)", raw.status_code == 409 and raw.json()["code"] == "CALLBACK_NOT_PENDING", raw.text)
+    else:
+        for n in ("007: the CURRENT version naming a truck other than the quoted one is refused", "007: requeue route is admin only", "007: requeue with nothing waiting is refused"): skipped.append(n); print("SKIP " + n + "  (needs migration 007)")
+    aw2 = M3.approve(rw, truck_id=cw2["recommended_truck"]["truck_id"], recommendation_version=cw2["recommendation_version"])
+    check("the new approval is a NEW assignment on the same request, reserved once", aw2["assignment_id"] != aw["assignment_id"] and aw2["idempotent_replay"] is False, aw2)
+    cancel_assignment(aw2["assignment_id"])
+    # swap: the fleet withdraws truck A's assignment and approves B on its dashboard before Member 3 looks
+    fresh(); sids, ps = payload("sw"); cs_ = M3.request_recommendation(ps); rids.append(cs_["request_id"]); rs = cs_["request_id"]
+    assert cs_["recommended_truck"]["truck_id"] == A, f"fixture: {A} is not the quoted truck"
+    a_first = M3.approve(rs, truck_id=A, recommendation_version=cs_["recommendation_version"]); cancel_assignment(a_first["assignment_id"]); fresh()
+    staff = client.post(f"/api/dispatch/requests/{rs}/approve", headers=H, json={"truck_id": B}); assert staff.status_code == 200, staff.text
+    info = interpret_fleet_status(M3.get_status(rs))
+    check("their reading after a swap: request ASSIGNED to ANOTHER truck than the one they hold (%s -> %s)" % (A, info["truck_id"]), info["request_status"] == "ASSIGNED" and info["truck_id"] == B and info["truck_id"] != A and not info["awaiting"], info)
+    again = M3.request_recommendation(ps)
+    check("asking for a recommendation of an ASSIGNED request answers with the fleet's truck and never recomputes", again["request_id"] == rs and again["status"] == "ASSIGNED" and again["recommended_truck"]["truck_id"] == B, again.get("status"))
+    b_res = client.get(f"/api/fleet/trucks/{B}", headers=H).json()["reserved_kg"]
+    adopt = M3.approve(rs, truck_id=B, recommendation_version=None)          # what their interpret_recommendation sends for an ASSIGNED answer: no version
+    check("Member 3 adopting that truck is an idempotent replay: same assignment, NO second reservation", adopt["idempotent_replay"] is True and adopt["assignment_id"] == staff.json()["assignment_id"] and client.get(f"/api/fleet/trucks/{B}", headers=H).json()["reserved_kg"] == b_res, adopt)
+    cancel_assignment(staff.json()["assignment_id"])
     # ---- 5c. race: a cancel and a driver "en-route" at the same instant (two real database sessions through PostgREST)
     import threading
     def race(kind, n):
@@ -269,5 +324,5 @@ finally:
     print("cleanup:", c, len(ids), "requests")
     left = (len(json.loads(rq(f"/rest/v1/fleet_trucks?truck_code=like.ZM*-{TAG}&select=id", svc)[1])), len(json.loads(rq(f"/rest/v1/fleet_collection_requests?id=in.({','.join(ids)})&select=id", svc)[1])) if ids else 0)
     print("leftover trucks/requests:", left, "| invariants after:", rq("/rest/v1/rpc/fleet_check_invariants", svc, "POST", {})[1].decode())
-    print("SUMMARY failed:", len(fails), fails, "| skipped (needs migration 006):", len(skipped))
+    print("SUMMARY failed:", len(fails), fails, "| skipped (needs migration 006 / 007):", len(skipped))
     if fails: sys.exit(1)

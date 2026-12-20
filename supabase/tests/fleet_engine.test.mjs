@@ -7,9 +7,9 @@ import { readFileSync } from 'node:fs'
 import { after, before, describe, test } from 'node:test'
 
 const read = (f) => readFileSync(new URL(f, import.meta.url), 'utf8')
-const [stub, m001, m002, m003, m004, seed] = [
+const [stub, m001, m002, m003, m004, m007, seed] = [
   './supabase_stub.sql', '../migrations/001_member3_citizen_portal.sql', '../migrations/002_member2_fleet_dispatch.sql',
-  '../migrations/003_member2_fleet_operations.sql', '../migrations/004_member2_dispatch_engine.sql', '../seed/fleet_demo_seed.sql'].map(read)
+  '../migrations/003_member2_fleet_operations.sql', '../migrations/004_member2_dispatch_engine.sql', '../migrations/007_member2_quote_guard_and_callback_recovery.sql', '../seed/fleet_demo_seed.sql'].map(read)
 const vectors = JSON.parse(read('./fleet_vectors.json'))
 
 const AUTO_GRANTS = `
@@ -38,7 +38,7 @@ for (const [label, setup] of [['with automatic grants', AUTO_GRANTS], ['without 
 
     before(async () => {
       db = new PGlite()
-      await db.exec(stub); await db.exec(setup); await db.exec(m001); await db.exec(m002); await db.exec(m003); await db.exec(m004); await db.exec(seed)
+      await db.exec(stub); await db.exec(setup); await db.exec(m001); await db.exec(m002); await db.exec(m003); await db.exec(m004); await db.exec(m007); await db.exec(seed)
       const mk = async (email, role) => {
         const id = (await one(`insert into auth.users (email) values ($1) returning id`, [email])).id
         await db.query('update public.profiles set role = $2 where id = $1', [id, role]); return id

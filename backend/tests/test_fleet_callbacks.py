@@ -115,6 +115,14 @@ def test_attempts_are_bounded(db):
     queued(db, attempts=7)                                            # one more allowed (max 8): it fails -> parked
     result = deliver_pending(db, Recorder(503), settings(callback_max_attempts=8), now=NOW)
     assert result["retry"] == 1 and result["parked"] == 1 and db.last("fleet_callback_giveup")["p_code"] == "MAX_ATTEMPTS"
+    assert acks(db) == [], "the last failure parks in ONE call: no separate count first (a requeue could slip in between)"
+
+
+def test_an_earlier_failure_is_counted_not_parked(db):
+    queued(db, attempts=6)
+    result = deliver_pending(db, Recorder(503), settings(callback_max_attempts=8), now=NOW)
+    assert result["retry"] == 1 and result["parked"] == 0 and acks(db) == [("IN_PROGRESS", False)]
+    assert not [n for n, _ in db.calls if n == "fleet_callback_giveup"]
 
 
 def test_parked_rows_are_never_picked_up_again(db):

@@ -70,6 +70,12 @@ class ApproveBody(_Strict):
     recommendation_version: int | None = Field(None, ge=0)   # optional guard against approving a stale quote
 
 
+class RequeueBody(_Strict):
+    """POST /api/dispatch/callbacks/{request_id}/requeue (staff). `status` is the parked callback the operator saw."""
+    status: Annotated[str, Field(pattern="^(IN_PROGRESS|COLLECTED)$")]
+    reason: str = Field(min_length=1, max_length=200)
+
+
 class CancelBody(_Strict):
     reason: str = Field(min_length=1, max_length=500)
     cancelled_by: str | None = Field(None, max_length=120)
@@ -214,7 +220,8 @@ def utc_iso(value: datetime) -> str:
 
 
 # ------------------------------------------------------------------ Phase 2 request bodies
-TruckCode = Annotated[str, Field(pattern=r"^[A-Z0-9-]{2,20}$")]
+# Starts with a letter or digit: Member 3 reads truck codes with ^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$ (same rule as migration 007's CHECK)
+TruckCode = Annotated[str, Field(pattern=r"^[A-Z0-9][A-Z0-9-]{1,19}$")]
 
 
 class TruckCreate(_Strict):

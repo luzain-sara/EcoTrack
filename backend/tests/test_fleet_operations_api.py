@@ -17,7 +17,7 @@ from app.fleet import rpc
 from app.fleet.settings import get_fleet_settings
 from app.main import app
 from tests.conftest import auth
-from tests.fleet_helpers import MIGRATION, MIGRATION_006, ScriptedDatabase, Seq, ok_truck, pg_error, sql_signatures
+from tests.fleet_helpers import MIGRATION, MIGRATION_006, MIGRATION_007, ScriptedDatabase, Seq, ok_truck, pg_error, sql_signatures
 
 M3_KEY, M1_KEY, GPS_KEY = "m3-key-for-tests", "m1-key-for-tests", "gps-key-for-tests"
 A_UUID = str(uuid.uuid4())
@@ -609,6 +609,7 @@ def test_a_malformed_function_result_is_a_502(client, sdb):
 # ===================================================================== static contract with migration 003
 SQL = MIGRATION.read_text(encoding="utf8")
 SQL_006 = MIGRATION_006.read_text(encoding="utf8")
+SQL_007 = MIGRATION_007.read_text(encoding="utf8")
 
 
 def test_python_parameter_names_match_the_sql_signatures():
@@ -618,7 +619,7 @@ def test_python_parameter_names_match_the_sql_signatures():
 
 
 def test_every_business_code_in_sql_has_an_http_status():
-    codes = set(re.findall(r"fleet_fail\('([A-Z_]+)'", SQL + SQL_006))
+    codes = set(re.findall(r"fleet_fail\('([A-Z_]+)'", SQL + SQL_006 + SQL_007))
     assert codes, "no codes found: the regex is stale"
     assert codes <= set(rpc.CODE_STATUS), sorted(codes - set(rpc.CODE_STATUS))
 
