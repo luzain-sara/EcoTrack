@@ -7,6 +7,8 @@
 //  - Member 1's backend is connected (src/lib/smartBins.js): Smart Bins, City Map, Collection Alerts (persistent resolve),
 //    the Overview bin figures and the Analytics section read /api/smart-bins. If that service cannot be reached the page
 //    falls back to her demonstration bins, labelled as such, and never mixes the two
+//  - Smart Bins also shows the bins' collection requests to the fleet service (weight and fill against the collection threshold,
+//    request id, truck, progress, failures, retry, cancel). A fleet officer still approves every truck; nothing here approves one
 //  - one source label per section (LIVE / DEMO DATA) instead of a single "demo" banner
 import { lazy, Suspense, useMemo, useState } from 'react'
 import {
@@ -29,7 +31,8 @@ import { useLoad } from '../../hooks/useLoad'
 import { usePolledSnapshot } from '../../lib/fleetPoll'
 import { errorMessage } from '../../lib/api'
 import {
-  BIN_POLL_MS, PERIODS, alertRows, areaCounts, availabilityPct, binRows, binStats, dailySeries, loadSmartBins, monitoredKg, resolveAlert,
+  BIN_POLL_MS, PERIODS, alertRows, areaCounts, availabilityPct, binRows, binStats, cancelCollection, collectionByBin, collectionRows, collectionStats,
+  dailySeries, loadCollections, loadSmartBins, monitoredKg, requestCollection, resolveAlert, retryCollection,
 } from '../../lib/smartBins'
 import {
   COMPLAINT_LIMIT, COMPLAINTS_URL, FLEET_POLL_MS, complaintRows, complaintStats, historyRows, historyStats,
@@ -100,10 +103,18 @@ function SourceLabels({ items }) {
   return <div className="welcome-labels">{items.map(([text, kind]) => <div key={text} className={`source-label ${kind}`}><span />{{ live: 'LIVE', mock: 'DEMO DATA', down: 'UNAVAILABLE' }[kind]} · {text}</div>)}</div>
 }
 function EmptyRow({ columns, children = 'No records found.' }) { return <tr><td colSpan={columns} className="empty-state">{children}</td></tr> }
-function BinTable({ data }) {
+const pct = value => value == null ? null : `${value}%`
+function utilisationNote(bin) {
+  if (bin.weightPercent == null && bin.fillPercent == null) return null
+  const parts = []
+  if (bin.weightPercent != null) parts.push(`${pct(bin.weightPercent)} of capacity${bin.collectWeight != null ? ` · collects at ${bin.collectWeight}%` : ''}`)
+  else if (bin.weightFresh === false && bin.capacityKnown) parts.push('weight reading is stale')
+  return parts.length ? parts.join(' · ') : null
+}
+function BinTable({ data, collections }) {
   const connection = bin => bin.online ? ['online', 'Online'] : bin.hasData === false ? ['offline', 'Never reported'] : ['offline', 'Offline']
   const fillClass = bin => bin.stale ? 'fill-stale' : bin.status === 'Critical' ? 'fill-critical' : bin.status === 'Warning' ? 'fill-warning' : bin.fill >= 85 ? 'fill-critical' : bin.fill >= 70 && bin.status === undefined ? 'fill-warning' : ''
-  return <div className="table-wrap"><table><thead><tr><th>BIN ID</th><th>AREA / LOCATION</th><th>WEIGHT</th><th>FILL LEVEL</th><th>STATUS</th><th>CONNECTION</th><th>LAST UPDATE</th></tr></thead><tbody>{data.map(bin => { const [state, text] = connection(bin); return <tr key={bin.id}><td><strong className="bin-id">{bin.id}</strong></td><td><strong>{bin.area}</strong><span className="location-sub">{bin.location}</span></td><td>{bin.weight == null ? '—' : bin.weight}{bin.capacity != null ? ` / ${bin.capacity}` : ''} kg{bin.weightAlarm && <span className="location-sub">near the load cell rating</span>}</td><td>{bin.fill == null ? '—' : <div className="fill-cell" title={bin.stale ? 'Last reading received; the sensor is not reporting now' : undefined}><div className="fill-track"><div className={`fill-progress ${fillClass(bin)}`} style={{ width: `${bin.fill}%` }} /></div><strong>{bin.fill}%</strong></div>}</td><td><StatusBadge status={bin.status} /></td><td><span className={`connection ${state}`}>{bin.online ? <Wifi size={14} /> : <WifiOff size={14} />}{text}</span></td><td className="last-update"><Clock3 size={13} />{bin.time}</td></tr> })}{data.length === 0 && <EmptyRow columns={7}>No matching bins found.</EmptyRow>}</tbody></table></div>
+  return <div className="table-wrap"><table><thead><tr><th>BIN ID</th><th>AREA / LOCATION</th><th>WEIGHT</th><th>FILL LEVEL</th><th>STATUS</th><th>CONNECTION</th><th>LAST UPDATE</th>{collections && <th>COLLECTION</th>}</tr></thead><tbody>{data.map(bin => { const [state, text] = connection(bin); return <tr key={bin.id}><td><strong className="bin-id">{bin.id}</strong></td><td><strong>{bin.area}</strong><span className="location-sub">{bin.location}</span></td><td>{bin.weight == null ? '—' : bin.weight}{bin.capacity != null ? ` / ${bin.capacity}` : ''} kg{bin.weightAlarm && <span className="location-sub">near the load cell rating</span>}{collections && utilisationNote(bin) && <span className="location-sub">{utilisationNote(bin)}</span>}{collections && bin.signalsDisagree && <span className="location-sub">weight and fill disagree: check the sensors</span>}</td><td>{bin.fill == null ? '—' : <div className="fill-cell" title={bin.stale ? 'Last reading received; the sensor is not reporting now' : undefined}><div className="fill-track"><div className={`fill-progress ${fillClass(bin)}`} style={{ width: `${bin.fill}%` }} /></div><strong>{bin.fill}%</strong></div>}</td><td><StatusBadge status={bin.status} /></td><td><span className={`connection ${state}`}>{bin.online ? <Wifi size={14} /> : <WifiOff size={14} />}{text}</span></td><td className="last-update"><Clock3 size={13} />{bin.time}</td>{collections && <td>{collections[bin.id] ? <span className={`stage-chip ${collections[bin.id].tone}`}>{collections[bin.id].stageLabel}</span> : <span className="location-sub">No open request</span>}</td>}</tr> })}{data.length === 0 && <EmptyRow columns={collections ? 8 : 7}>No matching bins found.</EmptyRow>}</tbody></table></div>
 }
 function TableToolbar({ search, setSearch, placeholder = 'Search records...' }) {
   return <div className="table-toolbar"><div className="search-box"><Search size={17} /><input value={search} onChange={e => setSearch(e.target.value)} placeholder={placeholder} /></div></div>
@@ -119,10 +130,56 @@ function OverviewPage({ f, rows, live, onViewBins, activeTrucks }) {
     <PagePanel title="Smart bin monitoring" subtitle={live ? 'Latest readings sent by the bin sensors' : 'Latest available simulated sensor readings'} action={<button className="view-all" onClick={onViewBins}>View all bins <ArrowUpRight size={15} /></button>}><BinTable data={rows.slice(0, 5)} /><div className="table-footer">{live ? `Showing ${Math.min(5, rows.length)} of ${rows.length} registered bins` : 'Showing 5 of 105 illustrative bins'}<span>{live ? 'Live from the smart bin service, refreshed every 15 seconds' : 'Sensor data is simulated for demonstration'}</span></div></PagePanel>
   </>
 }
-function SmartBinsPage({ filteredBins, allRows, live, search, setSearch, area, setArea }) {
+function CollectionPanel({ snapshot, refreshAll, binIds }) {
+  const [busy, setBusy] = useState(null)
+  const [failure, setFailure] = useState('')
+  const [cancelling, setCancelling] = useState(null)
+  const [reason, setReason] = useState('')
+  const [form, setForm] = useState({ bin: '', kg: '' })
+  const data = snapshot.collections
+  const rows = collectionRows(data?.items)
+  const stats = collectionStats(rows)
+  const integration = data?.integration
+  const act = async (key, work) => {
+    setBusy(key); setFailure('')
+    try { await work(); setCancelling(null); setReason('') } catch (error) { setFailure(errorMessage(error)) } finally { setBusy(null) }
+    refreshAll()
+  }
+  const submitRequest = event => {
+    event.preventDefault()
+    const kg = form.kg.trim() === '' ? null : Number(form.kg)
+    if (!form.bin) { setFailure('Choose a bin first.'); return }
+    if (kg != null && !(kg >= 0.01 && kg <= 2000)) { setFailure('The quantity must be between 0.01 and 2000 kg, or left empty to use the bin weight.'); return }
+    act('new', async () => { await requestCollection(form.bin, kg); setForm({ bin: '', kg: '' }) })
+  }
+  return <PagePanel title="Collection requests" subtitle="Requests the bins send to the fleet service. A fleet officer approves every truck; nothing here approves one">
+    {snapshot.errors?.collections && <DataNote type={data ? 'warn' : 'error'} onRetry={snapshot.refresh}>{data ? 'Collection requests could not be refreshed, so the last known data is shown and may be out of date.' : 'Collection requests could not be loaded.'} ({snapshot.errors.collections})</DataNote>}
+    {integration && !integration.enabled && <DataNote type="info">The dispatch integration is switched off (no fleet address is configured), so requests wait here and nothing is sent to the fleet service.</DataNote>}
+    {integration?.enabled && !integration.key_configured && <DataNote type="warn">The fleet integration key is not configured on the server, so requests wait here and are not sent.</DataNote>}
+    {failure && <DataNote type="error">{failure}</DataNote>}
+    <section className="collection-stats" aria-label="Collection request summary"><div><span>Open requests</span><strong>{stats.open}</strong></div><div><span>Waiting for a truck</span><strong>{stats.waitingForTruck}</strong></div><div><span>Truck on its way</span><strong>{stats.enRoute}</strong></div><div><span>Needs attention</span><strong>{stats.needsAttention}</strong></div></section>
+    <div className="table-wrap"><table><thead><tr><th>BIN</th><th>QUANTITY</th><th>PROGRESS</th><th>FLEET REQUEST</th><th>TRUCK</th><th>DETAILS</th><th>ACTIONS</th></tr></thead><tbody>
+      {rows.map(r => <tr key={r.key}>
+        <td><strong className="bin-id">{r.binId}</strong><span className="location-sub">{r.cycleKey}</span></td>
+        <td>{r.kg} kg<span className="location-sub">{r.kgSource === 'OFFICIAL' ? 'entered by an official' : 'latest net weight'}</span></td>
+        <td><span className={`stage-chip ${r.tone}`}>{r.stageLabel}</span>{r.waiting && <span className="location-sub">waiting for a truck</span>}</td>
+        <td>{r.fleetId || '—'}</td>
+        <td>{r.truck || '—'}{r.assignment && <span className="location-sub">{r.assignment.toLowerCase().replaceAll('_', ' ')}</span>}{r.reassignments > 0 && <span className="location-sub">reassigned {r.reassignments}×</span>}</td>
+        <td className="collection-details">{r.message}{r.stillFull && <strong className="still-full">Collected, but the bin still reports full: check the bin.</strong>}{r.disagree && <span className="location-sub">weight and fill disagree</span>}{r.error && r.errorCode && <span className="location-sub">{r.errorCode}</span>}{r.attempts > 0 && r.maxAttempts != null && r.state === 'PENDING_SEND' && <span className="location-sub">attempt {r.attempts} of {r.maxAttempts}</span>}{r.uncertain && <span className="location-sub">the last send may have reached the fleet: it is checked before sending again</span>}</td>
+        <td>{cancelling === r.key
+          ? <div className="collection-actions"><input aria-label={`Reason to cancel ${r.binId}`} value={reason} maxLength={200} onChange={e => setReason(e.target.value)} placeholder="Reason" /><button className="action-button" disabled={busy === r.key || !reason.trim()} onClick={() => act(r.key, () => cancelCollection(r.binId, reason.trim()))}>Confirm cancel</button><button type="button" className="link-button" onClick={() => setCancelling(null)}>Keep</button></div>
+          : <div className="collection-actions">{r.canRetry && <button className="action-button" disabled={busy === r.key} onClick={() => act(r.key, () => retryCollection(r.binId))}>{busy === r.key ? 'Working…' : 'Retry now'}</button>}{r.canCancel && <button className="link-button" onClick={() => { setCancelling(r.key); setReason('') }}>Cancel request</button>}{!r.canRetry && !r.canCancel && '—'}</div>}</td>
+      </tr>)}
+      {rows.length === 0 && <EmptyRow columns={7}>{data ? 'No open collection requests. A request is created when a bin reaches its collection threshold.' : 'No collection data.'}</EmptyRow>}
+    </tbody></table></div>
+    <form className="collection-form" onSubmit={submitRequest}><strong>Request a collection</strong><label>Bin<select value={form.bin} onChange={e => setForm({ ...form, bin: e.target.value })}><option value="">Choose a bin</option>{binIds.map(id => <option key={id} value={id}>{id}</option>)}</select></label><label>Quantity (kg, optional)<input inputMode="decimal" value={form.kg} onChange={e => setForm({ ...form, kg: e.target.value })} placeholder="bin weight" /></label><button className="action-button" disabled={busy === 'new'}>{busy === 'new' ? 'Sending…' : 'Request collection'}</button><small>Leave the quantity empty to use the bin's latest net weight. A bin without a load cell needs a quantity.</small></form>
+    <div className="table-footer">Showing {rows.length} open {rows.length === 1 ? 'request' : 'requests'}<span>Live from the smart bin service, refreshed every 15 seconds</span></div>
+  </PagePanel>
+}
+function SmartBinsPage({ filteredBins, allRows, live, search, setSearch, area, setArea, collections, refreshAll }) {
   const stats = live ? (s => ({ ...s, offline: s.offline + s.noData }))(binStats(filteredBins)) : { normal: filteredBins.filter(b => b.status === 'Normal').length, warning: filteredBins.filter(b => b.status === 'Warning').length, critical: filteredBins.filter(b => b.status === 'Critical').length, offline: filteredBins.filter(b => !b.online).length }
   const areas = live ? [...new Set(allRows.map(b => b.area))].sort() : ['Indiranagar', 'Ulsoor', 'Domlur']
-  return <><section className="stats-grid"><StatCard title={live ? 'Registered bins' : 'Total sample bins'} value={filteredBins.length} note="Bins matching your filters" icon={Trash2} /><StatCard title="Normal bins" value={stats.normal} note="Operating safely" icon={CheckCircle2} color="blue" /><StatCard title="Warning bins" value={stats.warning} note="Collection approaching" icon={AlertTriangle} color="orange" /><StatCard title="Critical bins" value={stats.critical} note="Immediate collection required" icon={Activity} color="red" /></section><section className="secondary-stats"><div className="mini-stat"><span className="mini-icon purple"><WifiOff size={17} /></span><div><span>Offline bins</span><strong>{stats.offline}</strong></div><small>{live ? 'Sensor silent (last reading greyed) or never reported' : 'Sensor disconnected'}</small></div></section><PagePanel title="Smart Bin Monitoring" subtitle="Individual bin conditions across Bengaluru"><div className="table-toolbar"><div className="search-box"><Search size={17} /><input placeholder="Search bin ID or location..." value={search} onChange={e => setSearch(e.target.value)} /></div><select value={area} onChange={e => setArea(e.target.value)}><option>All areas</option>{areas.map(a => <option key={a}>{a}</option>)}</select></div><BinTable data={filteredBins} />{live && allRows.length === 0 && <p className="empty-state">No bins are registered yet. An official registers one with POST /api/smart-bins and issues its device key; see docs/SMART_BIN_BACKEND.md.</p>}<div className="table-footer">{live ? `Showing ${filteredBins.length} of ${allRows.length} registered bins` : `Showing ${filteredBins.length} of 5 sample bins`}<span>{live ? 'Live from the smart bin service' : 'Simulated sensor data'}</span></div></PagePanel></>
+  return <><section className="stats-grid"><StatCard title={live ? 'Registered bins' : 'Total sample bins'} value={filteredBins.length} note="Bins matching your filters" icon={Trash2} /><StatCard title="Normal bins" value={stats.normal} note="Operating safely" icon={CheckCircle2} color="blue" /><StatCard title="Warning bins" value={stats.warning} note="Collection approaching" icon={AlertTriangle} color="orange" /><StatCard title="Critical bins" value={stats.critical} note="Immediate collection required" icon={Activity} color="red" /></section><section className="secondary-stats"><div className="mini-stat"><span className="mini-icon purple"><WifiOff size={17} /></span><div><span>Offline bins</span><strong>{stats.offline}</strong></div><small>{live ? 'Sensor silent (last reading greyed) or never reported' : 'Sensor disconnected'}</small></div></section><PagePanel title="Smart Bin Monitoring" subtitle="Individual bin conditions across Bengaluru"><div className="table-toolbar"><div className="search-box"><Search size={17} /><input placeholder="Search bin ID or location..." value={search} onChange={e => setSearch(e.target.value)} /></div><select value={area} onChange={e => setArea(e.target.value)}><option>All areas</option>{areas.map(a => <option key={a}>{a}</option>)}</select></div><BinTable data={filteredBins} collections={live ? collectionByBin(collectionRows(collections?.collections?.items)) : undefined} />{live && allRows.length === 0 && <p className="empty-state">No bins are registered yet. An official registers one with POST /api/smart-bins and issues its device key; see docs/SMART_BIN_BACKEND.md.</p>}<div className="table-footer">{live ? `Showing ${filteredBins.length} of ${allRows.length} registered bins` : `Showing ${filteredBins.length} of 5 sample bins`}<span>{live ? 'Live from the smart bin service' : 'Simulated sensor data'}</span></div></PagePanel>{live && <CollectionPanel snapshot={collections} refreshAll={refreshAll} binIds={allRows.map(b => b.id)} />}</>
 }
 function CityMapPage({ rows, live, f }) {
   const [filter, setFilter] = useState('All')
@@ -233,7 +290,9 @@ export default function MunicipalDashboard() {
   const complaints = useLoad(COMPLAINTS_URL)                 // GET /api/admin/complaints with the admin's token
   const fleet = usePolledSnapshot(loadMunicipalFleet, FLEET_POLL_MS)   // GET /api/fleet/trucks and /api/fleet/assignments
   const smart = usePolledSnapshot(loadSmartBins, BIN_POLL_MS)          // GET /api/smart-bins and /api/smart-bins/alerts (Member 1)
+  const collections = usePolledSnapshot(loadCollections, BIN_POLL_MS)    // GET /api/smart-bins/collections: the bins' fleet requests (Member 1)
   const binsLive = Boolean(smart.bins)
+  const refreshAll = () => { smart.refresh(); collections.refresh() }
   const liveRows = useMemo(() => binRows(smart.bins?.items), [smart.bins])
   const rows = binsLive ? liveRows : bins                                // demonstration bins only while the service is unreachable
   const figures = useMemo(() => {
@@ -302,7 +361,7 @@ export default function MunicipalDashboard() {
       <div className="page-content"><section className="welcome-row"><div><div className="eyebrow"><Building2 size={15} />BENGALURU MUNICIPAL OPERATIONS</div><h1>{activePage === 'Overview' ? 'Municipal Overview' : activePage}</h1><p>{descriptions[activePage]}</p></div><SourceLabels items={sources[activePage]} /></section>
         {['Overview', 'Smart Bins', 'City Map', 'Collection Alerts'].includes(activePage) && binNote}
         {activePage === 'Overview' && (binsLoading ? <Spinner text="Loading bins…" /> : <OverviewPage f={figures} rows={rows} live={binsLive} activeTrucks={activeTrucks} onViewBins={() => handleNavigation('Smart Bins')} />)}
-        {activePage === 'Smart Bins' && (binsLoading ? <Spinner text="Loading bins…" /> : <SmartBinsPage filteredBins={filteredBins} allRows={rows} live={binsLive} search={search} setSearch={setSearch} area={area} setArea={setArea} />)}
+        {activePage === 'Smart Bins' && (binsLoading ? <Spinner text="Loading bins…" /> : <SmartBinsPage filteredBins={filteredBins} allRows={rows} live={binsLive} search={search} setSearch={setSearch} area={area} setArea={setArea} collections={collections} refreshAll={refreshAll} />)}
         {activePage === 'City Map' && (binsLoading ? <Spinner text="Loading bins…" /> : <CityMapPage rows={rows} live={binsLive} f={figures} />)}
         {activePage === 'Collection Alerts' && (binsLoading ? <Spinner text="Loading alerts…" /> : <AlertsPage smart={smart} live={binsLive} />)}
         {activePage === 'Truck Overview' && <TruckPage fleet={fleet} />}

@@ -218,3 +218,46 @@ test('relative times', () => {
   assert.equal(m.ago(null), 'never')
   assert.equal(m.ago(Number.NaN), 'never')
 })
+
+
+test('the collection poll is one GET of the collections list with the admin token, and it never writes', async () => {
+  respond = () => ({ data: { items: [], total: 0, integration: { enabled: false } } })
+  const snapshot = await m.loadCollections()
+  assert.deepEqual(calls.map((c) => [c.method, c.url, c.auth]), [['get', '/smart-bins/collections', 'Bearer test-admin-token']])
+  assert.deepEqual(Object.keys(snapshot).sort(), ['collections', 'errors'])
+})
+
+test('a failing collection poll reports its own error and never throws', async () => {
+  respond = () => ({ status: 502, data: { detail: 'The database service returned an error' } })
+  const snapshot = await m.loadCollections()
+  assert.ok(!snapshot.collections)
+  assert.match(snapshot.errors.collections, /database service returned an error/)
+})
+
+test('request, retry and cancel are single POSTs to the bin with an escaped id and the admin token', async () => {
+  respond = () => ({ data: { stage: 'WAITING_TO_SEND' } })
+  await m.requestCollection('IND/1?x')
+  await m.requestCollection('IND-2', 12.5)
+  await m.retryCollection('IND-2')
+  await m.cancelCollection('IND-2', 'not needed')
+  assert.deepEqual(calls.map((c) => [c.method, c.url, c.auth]), [
+    ['post', '/smart-bins/IND%2F1%3Fx/collection', 'Bearer test-admin-token'], ['post', '/smart-bins/IND-2/collection', 'Bearer test-admin-token'],
+    ['post', '/smart-bins/IND-2/collection/retry', 'Bearer test-admin-token'], ['post', '/smart-bins/IND-2/collection/cancel', 'Bearer test-admin-token']])
+  assert.deepEqual(JSON.parse(calls[0].data ?? '{}'), {})
+})
+
+test('the dashboard has no way to approve a truck or call the fleet directly', async () => {
+  const names = Object.keys(m.binsApi)
+  assert.ok(!names.some((n) => /approve|assign/i.test(n)), names.join())
+  respond = () => ({ data: {} })
+  await m.requestCollection('B1', 3); await m.retryCollection('B1'); await m.cancelCollection('B1', 'x')
+  assert.ok(calls.every((c) => c.url.startsWith('/smart-bins/')), 'only the smart bin service is called')
+})
+
+test('collection rows keep the figures the dashboard shows, with no invented values', async () => {
+  const rows = m.collectionRows([{ cycle_id: 'c1', cycle_key: 'B1-C1', bin_id: 'B1', state: 'PENDING_SEND', stage: 'SEND_FAILED', stage_label: 'Could not be sent', needs_attention: true, estimated_quantity_kg: 36, can_retry: true, send: { attempts: 8, max_attempts: 8 } }])
+  assert.equal(rows[0].tone, 'bad'); assert.equal(rows[0].kg, 36); assert.equal(rows[0].fleetId, null); assert.equal(rows[0].truck, null); assert.equal(rows[0].canRetry, true)
+  const stats = m.collectionStats(rows)
+  assert.equal(stats.failed, 1); assert.equal(stats.needsAttention, 1); assert.equal(stats.open, 1)
+  assert.deepEqual(m.collectionRows(), [])
+})

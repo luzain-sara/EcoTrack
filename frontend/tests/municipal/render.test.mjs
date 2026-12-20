@@ -32,7 +32,7 @@ before(async () => {
   })
   ;({ renderPageAsync } = await import(pathToFileURL(`${outDir}/entry.mjs`)))
 })
-afterEach(() => { delete globalThis.__FLEET_SNAPSHOT; delete globalThis.__useLoadOverride; delete globalThis.__BINS_SNAPSHOT; delete globalThis.__BINS_ANALYTICS })
+afterEach(() => { delete globalThis.__FLEET_SNAPSHOT; delete globalThis.__useLoadOverride; delete globalThis.__BINS_SNAPSHOT; delete globalThis.__BINS_ANALYTICS; delete globalThis.__COLLECTIONS_SNAPSHOT })
 
 const person = (role, officer = false) => ({
   id: 'u1', full_name: 'Test Person', role, is_incident_officer: officer,
@@ -457,4 +457,112 @@ test('the live pages never leak a credential-looking value', async () => {
     const html = await binPage(name)
     assert.ok(!/bdk_|X-Device-Key|X-Integration-Key|service_role/i.test(html), name)
   }
+})
+
+
+// ---------------------------------------------------------------- Smart bin collection requests (dispatch to the fleet service)
+const cycle = (id, o = {}) => ({
+  cycle_id: `c-${id}`, cycle_key: `${id}-C1`, cycle_no: 1, bin_id: id, state: 'ACTIVE', stage: 'PENDING_APPROVAL', stage_label: 'Waiting for a fleet officer to approve a truck',
+  message: 'The fleet has recommended a truck; a fleet officer must approve it.', needs_attention: false,
+  trigger: { source: 'WEIGHT', at: '2026-12-20T09:00:00+00:00', weight_kg: 36, weight_percent: 90, fill_percent: null },
+  estimated_quantity_kg: 36, estimate_source: 'SENSOR_NET_WEIGHT',
+  fleet: { request_id: 'DR-101', status: 'PENDING_APPROVAL', truck_id: null, assignment_status: null, reassignments: 0, last_polled_at: '2026-12-20T09:59:00+00:00' },
+  send: { attempts: 1, max_attempts: 8, next_attempt_at: null, outcome_uncertain: false }, error: null, cancel: { state: 'NONE' }, still_full: false,
+  waiting_for_truck: true, can_retry: false, can_cancel: true, ...o,
+})
+const COLLECTIONS = (items, integration = { enabled: true, key_configured: true, max_attempts: 8 }) => ({ collections: { items, total: items.length, integration } })
+const withCollections = (snapshot) => { globalThis.__COLLECTIONS_SNAPSHOT = snapshot }
+const collectionPage = (snapshot) => { withBins(); withCollections(snapshot); return page('smart-bins') }
+
+test('Smart Bins shows the open collection requests: quantity, request id, progress, waiting for a truck', async () => {
+  const html = await collectionPage(COLLECTIONS([cycle('IND-102')]))
+  assert.ok(html.includes('Collection requests') && html.includes('DR-101') && html.includes('IND-102-C1'))
+  assert.ok(html.includes('36 kg') && html.includes('latest net weight'))
+  assert.ok(html.includes('Waiting for a fleet officer to approve a truck') && html.includes('waiting for a truck'))
+  assert.ok(html.includes('A fleet officer approves every truck'), 'the page says who approves')
+  assert.ok(!/approve(d)? (the )?truck<\/button>/i.test(html) && !/>Approve</.test(html), 'there is no approve button')
+  assert.ok(!/NaN|>undefined<|>null<|undefined kg|null%/.test(html))
+})
+
+test('the bins table gets a collection column only when the bins are live', async () => {
+  const html = await collectionPage(COLLECTIONS([cycle('IND-102')]))
+  assert.ok(html.includes('<th>COLLECTION</th>') && html.includes('No open request'))
+  assert.ok(html.includes('6.5 / 40 kg') && html.includes('<strong>78%</strong>'), 'the original cells are unchanged')
+  const overview = await binPage('overview')
+  assert.ok(!overview.includes('<th>COLLECTION</th>'), 'the Overview table keeps its layout')
+})
+
+test('an assigned truck, a truck on its way and a reassignment are shown', async () => {
+  const items = [
+    cycle('IND-102', { stage: 'ASSIGNED', stage_label: 'Truck assigned', waiting_for_truck: false, fleet: { request_id: 'DR-7', status: 'ASSIGNED', truck_id: 'TR-001', assignment_status: 'ASSIGNED', reassignments: 1, last_polled_at: null } }),
+    cycle('ULS-201', { stage: 'EN_ROUTE', stage_label: 'Truck on its way', waiting_for_truck: false, estimated_quantity_kg: 9.4, fleet: { request_id: 'DR-8', status: 'IN_PROGRESS', truck_id: 'TR-002', assignment_status: 'EN_ROUTE', reassignments: 0, last_polled_at: null } }),
+  ]
+  const html = await collectionPage(COLLECTIONS(items))
+  assert.ok(html.includes('TR-001') && html.includes('TR-002') && html.includes('Truck on its way') && html.includes('en route') && html.includes('reassigned 1×'))
+  assert.ok(html.includes('<span>Truck on its way</span><strong>1</strong>'))
+})
+
+test('a failed send shows the error and a Retry button, and the summary counts it as needing attention', async () => {
+  const failed = cycle('ULS-201', { state: 'FAILED', stage: 'SEND_FAILED', stage_label: 'Could not be sent to the fleet', message: 'Sending failed after 8 attempts. Press Retry once the fleet service is reachable.',
+    needs_attention: true, waiting_for_truck: false, can_retry: true, error: { code: 'FLEET_RETRIES_EXHAUSTED', message: 'gave up' }, fleet: { request_id: null, status: null, truck_id: null, assignment_status: null, reassignments: 0 }, send: { attempts: 8, max_attempts: 8, next_attempt_at: null, outcome_uncertain: false } })
+  const html = await collectionPage(COLLECTIONS([failed]))
+  assert.ok(html.includes('Retry now') && html.includes('FLEET_RETRIES_EXHAUSTED') && html.includes('stage-chip bad'))
+  assert.ok(html.includes('<span>Needs attention</span><strong>1</strong>'))
+})
+
+test('a retrying send and an uncertain send are described plainly', async () => {
+  const retrying = cycle('IND-102', { state: 'PENDING_SEND', stage: 'RETRYING', stage_label: 'Sending to the fleet is being retried', waiting_for_truck: false, fleet: { request_id: null }, send: { attempts: 2, max_attempts: 8, next_attempt_at: '2026-12-20T10:01:00+00:00', outcome_uncertain: true } })
+  const html = await collectionPage(COLLECTIONS([retrying]))
+  assert.ok(html.includes('attempt 2 of 8') && html.includes('the last send may have reached the fleet'))
+})
+
+test('a collected request whose bin still reports full is flagged for a check', async () => {
+  const done = cycle('ULS-201', { state: 'COLLECTED', stage: 'COLLECTED', stage_label: 'Collected', waiting_for_truck: false, still_full: true, needs_attention: true, can_cancel: false })
+  const html = await collectionPage(COLLECTIONS([done]))
+  assert.ok(html.includes('Collected, but the bin still reports full'))
+})
+
+test('a refused or uncertain cancellation is visible and a cancelled request says so', async () => {
+  const html = await collectionPage(COLLECTIONS([cycle('IND-102', { stage: 'CANCELLED', stage_label: 'Cancelled', state: 'CANCELLED', waiting_for_truck: false, can_cancel: false, message: 'Cancelled: not needed.' })]))
+  assert.ok(html.includes('Cancelled') && html.includes('Cancelled: not needed.'))
+})
+
+test('with the dispatch integration switched off the page says so and nothing implies a request was sent', async () => {
+  const waiting = cycle('IND-102', { state: 'PENDING_SEND', stage: 'INTEGRATION_OFF', stage_label: 'Dispatch integration is switched off', waiting_for_truck: false, fleet: { request_id: null }, send: { attempts: 0, max_attempts: 8, outcome_uncertain: false } })
+  const html = await collectionPage(COLLECTIONS([waiting], { enabled: false, key_configured: false, max_attempts: 8 }))
+  assert.ok(html.includes('The dispatch integration is switched off') && html.includes('nothing is sent to the fleet service'))
+})
+
+test('an empty list and a failed load are honest', async () => {
+  const empty = await collectionPage(COLLECTIONS([]))
+  assert.ok(empty.includes('No open collection requests'))
+  const failed = await collectionPage({ errors: { collections: 'Network Error' } })
+  assert.ok(failed.includes('Collection requests could not be loaded') && failed.includes('Network Error'))
+  assert.ok(failed.includes('IND-101'), 'the bins are still listed')
+})
+
+test('the manual request form offers the registered bins and an optional quantity', async () => {
+  const html = await collectionPage(COLLECTIONS([]))
+  assert.ok(html.includes('Request a collection') && html.includes('<option value="IND-101">IND-101</option>') && html.includes('Quantity (kg, optional)'))
+})
+
+test('demonstration bins never show a collection panel or column', async () => {
+  globalThis.__BINS_SNAPSHOT = { errors: { bins: 'Network Error' } }
+  withCollections(COLLECTIONS([cycle('IND-102')]))
+  const html = await page('smart-bins')
+  assert.ok(!html.includes('Collection requests') && !html.includes('<th>COLLECTION</th>') && !html.includes('DR-101'))
+  assert.ok(html.includes('DEMO DATA'))
+})
+
+test('weight utilisation and the collection threshold appear next to the weight', async () => {
+  const withUtil = { ...BINS, items: BINS.items.map(b => b.bin_id === 'IND-102' ? { ...b, utilization: { weight_percent: 91.2, fill_percent: 78, weight_fresh: true, weight_capacity_known: true, signals_disagree: false }, collection_thresholds: { collect_weight_percent: 90, collect_fill_percent: 90, rearm_weight_percent: 70, rearm_fill_percent: 70 } } : b) }
+  withBins({ bins: withUtil }); withCollections(COLLECTIONS([]))
+  const html = await page('smart-bins')
+  assert.ok(html.includes('91.2% of capacity · collects at 90%'))
+})
+
+test('disagreeing weight and fill readings are called out', async () => {
+  const items = BINS.items.map(b => b.bin_id === 'IND-102' ? { ...b, utilization: { weight_percent: 20, fill_percent: 85, weight_fresh: true, weight_capacity_known: true, signals_disagree: true } } : b)
+  withBins({ bins: { ...BINS, items } }); withCollections(COLLECTIONS([]))
+  assert.ok((await page('smart-bins')).includes('weight and fill disagree'))
 })
