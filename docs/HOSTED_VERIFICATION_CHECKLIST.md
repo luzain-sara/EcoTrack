@@ -73,6 +73,8 @@ and the key in its own environment only. Use the test bin `ZZ-TEST-001` (`capaci
 | D23 | Two bin-backend processes against one database, a held cycle, both passes at the same due time | exactly one asks the fleet (one `FOLLOW_UP_OPEN` answer in the fleet log), the other reports busy | |
 | D24 | (needs 010) A cycle whose request is already `COLLECTED` or `CANCELLED` in the fleet, then the cycle is held and retried | the cycle is adopted and closed as that status; **no** second request, and the cancelled request is **not** re-opened | |
 
+**Blockers before any hosted SMART_BIN run** (documented in `SMART_BIN_BACKEND.md` 11.13; keep `BIN_FLEET_URL` empty until Luzain's final migration 010 contract closes them): (1) a repeated POST re-opens a `CANCELLED` request, so the first POST of a new cycle can disturb an earlier cycle's cancelled request; (2) a lease that expires mid-POST can leave an orphan fleet request that is only logged.
+
 ## Device checks (physical hardware): a separate list, none done
 
 These need the real board and are **not** covered by anything above. See [HARDWARE_SETUP.md](HARDWARE_SETUP.md) section 9 for the full checklist.

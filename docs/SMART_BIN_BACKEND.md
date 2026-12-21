@@ -327,7 +327,7 @@ The weight-near-rating alert uses the same gross figure.
 stage, fleet request id, truck and assignment state, reassignment count, "waiting for a truck", partial or still-full flag, error code, attempt counter, **Retry**, **Cancel** (with a reason) and a manual request form (a bin only, **no quantity field**), and for a collected bin waiting for an official a **Confirm and re-arm** step with a checkbox. It polls separately from the bins every 15 s, shows a note when the integration is off,
 and **never appears for the labelled demo bins**. There is no approve control.
 
-### 11.12 Open contract questions for Luzain (nothing below blocks local use)
+### 11.12 Open contract questions for Luzain (nothing below blocks local use; two items block hosted integration, see 11.13)
 
 Status after the verification of `711c653` against her `b0c2ec1`: a fix that is safe whatever she answers is in place for each, and the automation that depends on an answer stays off or fails safe.
 
@@ -368,6 +368,13 @@ approve a truck; cancel anything because a sensor said so; invent a new fleet co
 Tests: `backend/tests/test_smartbins_follow_up.py`, `supabase/tests/smart_bin_follow_up.test.mjs`, the frontend render and API tests under `frontend/tests/municipal/`.
 
 **Open for Luzain's migration 010 and final contract** (we cannot answer these ourselves): the exact final wording of the code and status; what a POST for a reference that is already `COLLECTED` or `CANCELLED` returns (today a `CANCELLED` request is re-opened by a repeat POST and a `COLLECTED` one frees the key; we avoid both by looking first, but only for held or uncertain cycles); whether the 409 body will carry the blocking request id or its chain for the key's own requests; whether `FOLLOW_UP_OPEN` can be returned for a cycle whose reference already exists (we then adopt that request instead of retrying); whether the lookup (`GET ...?source=SMART_BIN&source_id=...`, newest 100) will still contain the finished requests of this bin; and the migration 010 and 011 numbering.
+
+**Hosted integration blockers** (the integration stays switched off, `BIN_FLEET_URL` empty, until both are closed by Luzain's published contract; we do not work around them by guessing a fleet contract):
+
+1. **Cancelled-request reopening.** Her `b0c2ec1` re-opens a `CANCELLED` request when a POST repeats its `(source, source_id)`. We avoid that only for a cycle that is held or whose last send was uncertain (the fleet is listed first and a `CANCELLED` request is closed, never re-POSTed). The ordinary first POST of a new cycle does no lookup, so before migration 010 an earlier cycle's `CANCELLED` request could be re-opened by it. Closing this needs her migration 010 behaviour; none is assumed here.
+2. **Expired-lease orphan request.** If the sender's lease expires while a POST is in flight, another worker may take the cycle. The late POST can still reach the fleet and leave a request that no cycle row is tracking. Today it is only logged. It can be recognised by its reference only when that cycle is next looked up (a held or uncertain cycle), and we do not delete or cancel it (nothing here cancels from a sensor). Closing this needs a way to recognise or void such a request in the fleet contract.
+
+Partial collection and leftover work (Member 1 lifecycle): a bin does not re-arm, and never opens an independent cycle, from sensor readings alone after `COLLECTED`; the automatic re-arm is OFF and an official confirms it (`/collection/rearm`) once no leftover or assistance work remains. The `bins` key cannot see a child `DRIVER_ASSISTANCE` request, so this guard rests on the official's confirmation, not on reading that work (tests: `test_smartbins_contract_safety.py`, `test_smartbins_collection_lifecycle.py`, `test_smartbins_real_fleet_routes.py`).
 
 ### 11.14 What is not verified
 
