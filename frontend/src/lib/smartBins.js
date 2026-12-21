@@ -19,8 +19,9 @@ export const binsApi = {
   analytics: (days = 7) => api.get('/smart-bins/analytics', { params: { days } }).then(data),
   resolve: (id, note) => api.post(`/smart-bins/alerts/${encodeURIComponent(id)}/resolve`, note ? { note } : {}).then(data),
   collections: () => api.get('/smart-bins/collections').then(data),
-  // No quantity is ever sent: the request carries the bin's measured net waste weight, which only the server knows.
-  requestCollection: (binId) => api.post(`/smart-bins/${encodeURIComponent(binId)}/collection`, {}).then(data),
+  // Without an entry the body is empty and the server uses the bin's measured net waste weight (which only it knows). An entry is an
+  // official's MEASURED quantity for a bin with no valid weight (measuredBody validates it and requires the confirmation).
+  requestCollection: (binId, entry) => api.post(`/smart-bins/${encodeURIComponent(binId)}/collection`, measuredBody(entry)).then(data),
   rearmCollection: (binId) => api.post(`/smart-bins/${encodeURIComponent(binId)}/collection/rearm`, { confirm_no_related_work: true }).then(data),
   retryCollection: (binId) => api.post(`/smart-bins/${encodeURIComponent(binId)}/collection/retry`).then(data),
   cancelCollection: (binId, reason) => api.post(`/smart-bins/${encodeURIComponent(binId)}/collection/cancel`, { reason }).then(data),
@@ -47,7 +48,7 @@ export async function loadCollections(calls = binsApi) {
   try { return { collections: await calls.collections(), errors: {} } }
   catch (error) { return { errors: { collections: errorMessage(error) } } }
 }
-export const requestCollection = (binId, calls = binsApi) => calls.requestCollection(binId)
+export const requestCollection = (binId, entry = null, calls = binsApi) => calls.requestCollection(binId, entry)
 export const rearmCollection = (binId, calls = binsApi) => calls.rearmCollection(binId)
 export const retryCollection = (binId, calls = binsApi) => calls.retryCollection(binId)
 export const cancelCollection = (binId, reason, calls = binsApi) => calls.cancelCollection(binId, reason)
@@ -91,13 +92,32 @@ export function binRows(items = []) {
 
 // ---------------------------------------------------------------- collection requests (SMART_BIN requests to the fleet service)
 const STAGE_TONE = { SEND_FAILED: 'bad', AWAITING_WEIGHT: 'bad', NO_TRUCK: 'wait', PENDING_APPROVAL: 'wait', RECOMMENDING: 'wait', WAITING_TO_SEND: 'wait',
-  RETRYING: 'wait', INTEGRATION_OFF: 'wait', ASSIGNED: 'info', EN_ROUTE: 'info', COLLECTED: 'ok', CANCELLED: 'idle' }
+  RETRYING: 'wait', BLOCKED_BY_FOLLOW_UP: 'wait', INTEGRATION_OFF: 'wait', ASSIGNED: 'info', EN_ROUTE: 'info', COLLECTED: 'ok', CANCELLED: 'idle' }
+
+/** A quantity an official MEASURED (0.01 to 2000 kg, two decimals), checked here the way the server checks it. Returns the number, or null. */
+export function measuredQuantity(text) {
+  const raw = String(text ?? '').trim()
+  if (!/^\d+(\.\d+)?$/.test(raw)) return null
+  const value = Number(raw)
+  return value >= 0.01 && value <= 2000 ? Math.round(value * 100) / 100 : null
+}
+/** The body of a manual request: empty (the bin's sensor weight is used) or an official's measured quantity with their confirmation. */
+export function measuredBody(entry) {
+  if (!entry) return {}
+  const quantity = measuredQuantity(entry.quantity)
+  if (quantity == null) throw new Error('Enter the measured quantity in kilograms, between 0.01 and 2000.')
+  if (entry.confirmed !== true) throw new Error('Confirm that this quantity was measured, not estimated.')
+  const note = String(entry.note ?? '').trim()
+  return { measured_quantity_kg: quantity, confirm_measured: true, ...(note ? { note: note.slice(0, 200) } : {}) }
+}
 /** One row per open collection request (and per collected one whose bin still reads full), in the shape the dashboard table uses. */
 export function collectionRows(items = []) {
   return items.map((c) => ({
     key: c.cycle_id, binId: c.bin_id, cycleKey: c.cycle_key, state: c.state, stage: c.stage, stageLabel: c.stage_label, tone: STAGE_TONE[c.stage] || 'idle',
     message: c.message, needsAttention: c.needs_attention === true, waiting: c.waiting_for_truck === true,
     kg: trim(c.estimated_quantity_kg), kgSource: c.estimate_source, trigger: c.trigger?.source || null,
+    enteredAt: c.estimate_entry?.entered_at || null, enteredNote: c.estimate_entry?.note || null, canEnterQuantity: c.can_enter_quantity === true,
+    blocked: c.follow_up?.blocked === true, blockedSince: c.follow_up?.since || null, blockedChecks: c.follow_up?.checks ?? 0, nextCheck: c.follow_up?.next_check_at || null,
     fleetId: c.fleet?.request_id || null, truck: c.fleet?.truck_id || null, assignment: c.fleet?.assignment_status || null, reassignments: c.fleet?.reassignments || 0,
     attempts: c.send?.attempts ?? 0, maxAttempts: c.send?.max_attempts ?? null, uncertain: c.send?.outcome_uncertain === true, nextAttempt: c.send?.next_attempt_at || null,
     error: c.error?.message || null, errorCode: c.error?.code || null, cancelState: c.cancel?.state || 'NONE', stillFull: c.still_full === true,
@@ -109,7 +129,8 @@ export const collectionByBin = (rows = []) => Object.fromEntries(rows.map((r) =>
 export function collectionStats(rows = []) {
   const count = (test) => rows.filter(test).length
   return { open: count((r) => r.state !== 'COLLECTED'), needsAttention: count((r) => r.needsAttention), waitingForTruck: count((r) => r.waiting),
-    enRoute: count((r) => r.stage === 'EN_ROUTE'), failed: count((r) => r.stage === 'SEND_FAILED'), awaitingRearm: count((r) => r.rearmHeld) }
+    enRoute: count((r) => r.stage === 'EN_ROUTE'), failed: count((r) => r.stage === 'SEND_FAILED'), awaitingRearm: count((r) => r.rearmHeld),
+    blocked: count((r) => r.blocked) }
 }
 
 export function binStats(rows = []) {

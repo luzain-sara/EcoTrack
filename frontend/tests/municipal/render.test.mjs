@@ -548,11 +548,45 @@ test('an empty list and a failed load are honest', async () => {
   assert.ok(failed.includes('IND-101'), 'the bins are still listed')
 })
 
-test('the manual request form offers the registered bins and no quantity field', async () => {
+test('the manual request form offers the registered bins and a measured quantity only for a bin with no valid weight, never a default', async () => {
   const html = await collectionPage(COLLECTIONS([]))
   assert.ok(html.includes('Request a collection') && html.includes('<option value="IND-101">IND-101</option>'))
-  assert.ok(!/Quantity \(kg/i.test(html) && !html.includes('inputMode="decimal"') && !/placeholder="bin weight"/.test(html), 'no quantity can be typed')
-  assert.ok(html.includes('no quantity can be typed') && html.includes('measured net waste weight'))
+  assert.ok(html.includes('The bin has no valid weight reading?') && html.includes('I measured this quantity (it is not an estimate)'))
+  assert.ok(html.includes('Only when the bin has no valid weight reading can an official enter a quantity they measured (0.01 to 2000 kg)'))
+  assert.ok(/aria-label="Measured quantity"[^>]*value=""/.test(html) && !/value="120"/.test(html) && !/defaultValue/.test(html), 'the field starts empty: no default quantity')
+  assert.ok(html.includes('min="0.01"') && html.includes('max="2000"'))
+})
+
+test('a request held because an earlier collection still has follow-up work open reads as waiting, not as a failure', async () => {
+  const held = cycle('IND-102', { state: 'PENDING_SEND', stage: 'BLOCKED_BY_FOLLOW_UP', stage_label: 'Waiting for earlier follow-up work to close', waiting_for_truck: false, can_retry: true,
+    message: 'An earlier collection of this bin still has follow-up work open in the fleet service, so the fleet service will not take a new request for this bin yet.',
+    fleet: { request_id: null }, send: { attempts: 0, max_attempts: 8, next_attempt_at: '2026-12-20T10:05:00+00:00', outcome_uncertain: false },
+    error: { code: 'FLEET_FOLLOW_UP_OPEN', message: 'An earlier collection ...' }, follow_up: { blocked: true, since: '2026-12-20T10:00:00+00:00', checks: 3, next_check_at: '2026-12-20T10:05:00+00:00', last_checked_at: '2026-12-20T10:03:00+00:00' } })
+  const html = await collectionPage(COLLECTIONS([held]))
+  assert.ok(html.includes('Waiting for earlier follow-up work to close') && html.includes('stage-chip wait'))
+  assert.ok(html.includes('held 3 times since') && html.includes('is checked again') && html.includes('sent when the earlier work closes'))
+  assert.ok(html.includes('<span>Held for earlier follow-up</span><strong>1</strong>') && html.includes('<span>Needs attention</span><strong>0</strong>'))
+  assert.ok(!html.includes('Could not be sent to the fleet') && !html.includes('attempt 0 of') && !html.includes('stage-chip bad'))
+  assert.ok(html.includes('Retry now') && html.includes('Cancel request'), 'an official can still ask at once or cancel')
+  assert.ok(!/NaN|>undefined<|undefined kg/.test(html))
+})
+
+test('a quantity an official measured is labelled as theirs, with the time and the note; a sensor weight is labelled as the sensor\'s', async () => {
+  const official = cycle('IND-102', { estimate_source: 'OFFICIAL', estimated_quantity_kg: 12.35, estimate_entry: { entered_by: 'u9', entered_at: '2026-12-20T09:30:00+00:00', note: 'depot scale' } })
+  const html = await collectionPage(COLLECTIONS([official]))
+  assert.ok(html.includes('12.35 kg') && html.includes('measured and entered by an official') && html.includes('depot scale') && !html.includes('measured net weight (sensor)'))
+  // browser check: the table cells are nowrap, so the long attribution line must be in a wrapping cell or it squeezes the Details column to ~58px
+  assert.ok(html.includes('class="collection-quantity"'))
+  const sensor = await collectionPage(COLLECTIONS([cycle('IND-102')]))
+  assert.ok(sensor.includes('measured net weight (sensor)') && !sensor.includes('entered by an official'))
+})
+
+test('only a request waiting for a weight offers to enter a measured quantity', async () => {
+  const waiting = cycle('ULS-201', { state: 'AWAITING_WEIGHT', stage: 'AWAITING_WEIGHT', stage_label: 'Waiting for a weight reading', estimated_quantity_kg: null, estimate_source: null,
+    waiting_for_truck: false, can_enter_quantity: true, fleet: { request_id: null } })
+  const html = await collectionPage(COLLECTIONS([waiting, cycle('IND-102')]))
+  assert.equal(html.split('Enter measured quantity').length - 1, 1, 'one button, on the waiting row only')
+  assert.ok(html.includes('no weight yet') && html.includes('nothing is sent without a measured weight'))
 })
 
 test('a collected bin that waits for an official shows the leftover warning and a confirm button, and never an automatic re-arm', async () => {
