@@ -3,7 +3,8 @@ Luzain (Member 2) confirms the open fleet contract questions; nothing here inven
 
   1. a lost create response followed by a finished collection: lookup-before-retry matches ONLY this cycle's reference;
   2. leftover / DRIVER_ASSISTANCE child requests (invisible to this key): no automatic re-arm after COLLECTED without an official's confirmation;
-  3. the quantity is the measured net waste weight, never typed;
+  3. the quantity is the measured net waste weight; only when none exists may an official enter a quantity they measured (see
+     tests/test_smartbins_follow_up.py), and nothing is ever defaulted;
   4. priority HIGH at the collection threshold;
   5. concurrent workers and sender leases;
   6. independent sensor failures and safe re-arm.
@@ -84,16 +85,17 @@ def test_a_request_with_another_cycles_reference_that_the_fleet_returns_is_not_t
     assert rows(unit)[1]["fleet_request_id"] == "DR-5002" and rows(unit)[1]["state"] == "ACTIVE"
 
 
-def test_an_open_request_carrying_another_cycles_reference_is_neither_adopted_by_lookup_nor_by_the_posts_answer(unit, enabled):
-    """Not in this bin's history (so only the reference can tell): the lookup skips it, the POST is answered with it by the fleet's idempotency,
-    and the answer is refused too. Nothing is tracked, nothing is duplicated."""
+def test_an_open_request_carrying_another_cycles_reference_is_neither_adopted_nor_overwritten_by_this_cycles_post(unit, enabled):
+    """Not in this bin's history (so only the reference can tell): the lookup does not adopt it, and because the fleet's create is idempotent per
+    bin (a POST would UPDATE that open request with this cycle's payload) no POST is made at all. Nothing is tracked, duplicated or overwritten."""
     push(unit, weight=9.5)
     enabled.fail("POST", timeout())
     run(unit, enabled)
     foreign_request(enabled, unit.tick, request_id="DR-9100", reference="IND-001-C7", status="OPEN", ahead=-5)
     run(unit, enabled, advance=31)
     assert cycle(unit)["fleet_request_id"] is None and cycle(unit)["state"] == "PENDING_SEND"
-    assert cycle(unit)["last_error_code"] == "FLEET_OTHER_OPEN_REQUEST" and len(enabled.calls_of("POST")) == 2 and len(enabled.requests) == 1
+    assert cycle(unit)["last_error_code"] == "FLEET_OTHER_OPEN_REQUEST" and len(enabled.calls_of("POST")) == 1 and len(enabled.requests) == 1
+    assert enabled.requests[0]["estimated_quantity_kg"] == 3.0                                  # the other cycle's request was not updated by our payload
 
 
 def test_a_failed_lookup_never_leads_to_a_blind_second_post(unit, enabled):
@@ -234,11 +236,15 @@ def test_only_an_admin_can_confirm_a_rearm(unit):
 
 
 # ================================================================ 3. the quantity is the measured net weight
-def test_no_code_path_can_record_an_official_typed_quantity():
+def test_the_official_source_is_written_by_exactly_one_attributed_code_path_and_no_default_quantity_exists():
     root = Path(dispatcher.__file__).parent
-    source = "\n".join(p.read_text(encoding="utf-8") for p in root.glob("*.py"))
-    assert '"OFFICIAL"' not in source and "'OFFICIAL'" not in source
-    assert "official_kg" not in source and "official_quantity" not in source
+    files = {p.name: p.read_text(encoding="utf-8") for p in root.glob("*.py")}
+    assert [name for name, text in files.items() if '"OFFICIAL"' in text and name != "collection_routes.py"] == ["cycles.py"]
+    source = "\n".join(files.values())
+    for forbidden in ("DEFAULT_QUANTITY", "default_kg", "default_quantity", "fallback_kg"):
+        assert forbidden not in source, forbidden
+    import re
+    assert not re.search(r"(?i)(quantity|kg|estimate)[^\n]{0,40}\b120\b|\b120\b[^\n]{0,40}(quantity|\bkg\b|estimate)", source)   # the fleet's old 120 kg default
     assert rules.estimate_kg(0.004) is None and rules.estimate_kg(0.005) == 0.01 and rules.estimate_kg(2000.0) == 2000.0 and rules.estimate_kg(2000.01) is None
 
 

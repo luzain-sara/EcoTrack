@@ -22,6 +22,11 @@ MIN_ESTIMATE_KG = 0.01
 MAX_ESTIMATE_KG = 2000.0
 CATEGORY = "OVERFLOWING_BIN"        # one of the fleet's waste categories (a full bin is the documented SMART_BIN case)
 
+# The fleet's answer to the create call of a NEW cycle while an earlier collection of the bin still has an open descendant request: HTTP 409
+# with the structured code FOLLOW_UP_OPEN (provisional contract, docs/SMART_BIN_BACKEND.md 11.13). It is stored on the cycle as last_error_code.
+FOLLOW_UP_OPEN = "FOLLOW_UP_OPEN"
+FOLLOW_UP_ERROR_CODE = "FLEET_FOLLOW_UP_OPEN"
+
 OPEN_STATES = ("AWAITING_WEIGHT", "PENDING_SEND", "ACTIVE", "FAILED")
 CLOSED_STATES = ("COLLECTED", "CANCELLED")
 
@@ -198,6 +203,7 @@ def digest(payload: dict) -> str:
 STAGE_LABELS = {
     "AWAITING_WEIGHT": "Waiting for a weight reading",
     "WAITING_TO_SEND": "Waiting to be sent to the fleet",
+    "BLOCKED_BY_FOLLOW_UP": "Waiting for earlier follow-up work to close",
     "RETRYING": "Sending to the fleet is being retried",
     "SEND_FAILED": "Could not be sent to the fleet",
     "INTEGRATION_OFF": "Dispatch integration is switched off",
@@ -220,6 +226,8 @@ def stage(cycle: dict, enabled: bool) -> str:
     if state == "PENDING_SEND":
         if not enabled:
             return "INTEGRATION_OFF"
+        if cycle.get("last_error_code") == FOLLOW_UP_ERROR_CODE:
+            return "BLOCKED_BY_FOLLOW_UP"
         return "RETRYING" if cycle.get("attempts") else "WAITING_TO_SEND"
     if state in CLOSED_STATES:
         return state
@@ -239,11 +247,16 @@ def message(cycle: dict, stage_: str, bin_row: dict | None = None, rearm_held: b
     """One plain sentence that tells an official what is happening and, when it needs them, what to do."""
     error = cycle.get("last_error_message")
     if stage_ == "AWAITING_WEIGHT":
-        return (error or "The bin reached its collection threshold on the fill level, but no valid weight is available, so no request has been "
-                         "sent. It will be sent as soon as a valid weight arrives. The quantity is always the bin's measured net waste weight; "
-                         "if this bin has no working load cell, cancel this request and ask the fleet team to record the collection themselves.")
+        return ((error or "The bin reached its collection threshold on the fill level, but no valid weight is available, so no request has been "
+                          "sent. It will be sent as soon as a valid weight arrives.")
+                + " The quantity is the bin's measured net waste weight. If this bin has no working load cell, an official who has measured the "
+                  "waste can enter that measured quantity (0.01 to 2000 kg); nothing is ever filled in automatically.")
     if stage_ == "WAITING_TO_SEND":
         return "The request is saved and will be sent to the fleet service in a moment."
+    if stage_ == "BLOCKED_BY_FOLLOW_UP":
+        return ("An earlier collection of this bin still has follow-up work open in the fleet service, so the fleet service will not take a new "
+                "request for this bin yet. This request is saved under its original reference and is sent automatically once that work is closed; "
+                "nothing needs to be entered again. Cancel it only if the collection is no longer needed.")
     if stage_ == "INTEGRATION_OFF":
         return "The fleet dispatch integration is switched off on this server. The request is saved and will be sent when it is switched on."
     if stage_ == "RETRYING":

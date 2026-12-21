@@ -28,6 +28,7 @@ class FakeFleet:
         self.calls: list[tuple[str, object]] = []
         self.seq = 5000
         self.no_truck = False
+        self.follow_up_open: set[str] = set()   # bins whose earlier collection has an open descendant: a NEW request for them is a 409 FOLLOW_UP_OPEN
         self.script: dict[str, list[tuple[str, Exception]]] = {}
         self.during_post = None            # a callable run once while a POST is "in flight" (another worker acting at that moment)
 
@@ -137,6 +138,8 @@ class FakeFleet:
             if live["status"] == "CANCELLED":
                 live.update(status="OPEN", cancelled_at=None)
             return {**self._view(live), "is_new": False, "recommended_truck": None}
+        if payload["source_id"] in self.follow_up_open:        # provisional migration-010 contract: only the 409 and its code are modelled
+            raise refusal(409, "FOLLOW_UP_OPEN")
         self.seq += 1
         record = {"request_id": f"DR-{self.seq}", "source": "SMART_BIN", "source_id": payload["source_id"], "reference": payload.get("reference"),
                   "status": "NO_TRUCK_AVAILABLE" if self.no_truck else "PENDING_APPROVAL", "estimated_quantity_kg": kg,

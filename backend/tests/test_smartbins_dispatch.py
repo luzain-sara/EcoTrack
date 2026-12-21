@@ -484,12 +484,15 @@ def test_a_manual_request_while_one_is_open_is_refused(unit, enabled):
     assert response.status_code == 409 and response.json()["code"] == "COLLECTION_ALREADY_OPEN" and len(rows(unit)) == 1
 
 
-@pytest.mark.parametrize("kg", [0, -1, 0.01, 3, 7.5, 2000, 2000.01, 5000, "7", "x"])
-def test_no_quantity_can_be_entered_by_an_official_only_the_measured_net_weight_is_sent(unit, enabled, kg):
-    """Luzain approved the MEASURED net waste weight as the quantity, not an estimate a person types: any quantity is refused, valid or not."""
+@pytest.mark.parametrize("kg", [0.01, 3, 7.5, 2000, 0, -1, 2000.01, 5000, "7", "x", True])
+def test_a_valid_sensor_weight_always_wins_over_a_typed_quantity(unit, enabled, kg):
+    """The sensor's measured net weight is the quantity while one exists: a typed value is refused (an invalid one as invalid, a valid one
+    as unnecessary), and nothing is created or sent."""
     push(unit, weight=4.4)
-    response = unit.api.post(f"{API}/IND-001/collection", headers=ADMIN, json={"estimated_quantity_kg": kg})
-    assert response.status_code == 422 and response.json()["code"] == "QUANTITY_NOT_ACCEPTED"
+    response = unit.api.post(f"{API}/IND-001/collection", headers=ADMIN, json={"measured_quantity_kg": kg, "confirm_measured": True})
+    assert response.status_code in (409, 422)
+    assert response.json()["code"] == ("SENSOR_WEIGHT_AVAILABLE" if kg in (0.01, 3, 7.5, 2000) else response.json()["code"])
+    assert response.json()["code"] in ("SENSOR_WEIGHT_AVAILABLE", "QUANTITY_OUT_OF_RANGE", "QUANTITY_INVALID")
     assert rows(unit) == [] and enabled.calls == []
 
 

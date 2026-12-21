@@ -3,7 +3,8 @@
   GET  /api/smart-bins/collections                      every open request (and collected ones whose bin still reads full)
   POST /api/smart-bins/collections/run                  one send-and-poll pass now (the background scheduler does this every minute)
   GET  /api/smart-bins/{bin_id}/collection              the current request of one bin, its recent history, and the integration status
-  POST /api/smart-bins/{bin_id}/collection              an official requests a collection now (the quantity is the bin's measured net weight; none can be typed)
+  POST /api/smart-bins/{bin_id}/collection              an official requests a collection now (the quantity is the bin's measured net weight; only when
+                                                        there is none may the official enter a quantity they MEASURED, 0.01-2000 kg, attributed and audited)
   POST /api/smart-bins/{bin_id}/collection/rearm        an official confirms no related (leftover) work remains after a COLLECTED request, so the bin may re-arm
   POST /api/smart-bins/{bin_id}/collection/retry        send a failed or waiting request again (same frozen payload)
   POST /api/smart-bins/{bin_id}/collection/cancel       cancel it (through the fleet's cancel API when it exists there)
@@ -32,9 +33,12 @@ class _Strict(BaseModel):
 
 
 class ManualCollection(_Strict):
-    # The fleet approved the bin's MEASURED net waste weight as the quantity, not an estimate typed by a person. The field is declared only
-    # so that a client that still sends it gets an explicit refusal (below) instead of a silent ignore.
-    estimated_quantity_kg: Any = None
+    # The fleet approved the bin's MEASURED net waste weight as the quantity. When the bin has no valid weight, an official who has measured
+    # the waste may enter that quantity (validated by cycles.check_measured_quantity, which refuses text, booleans and anything outside
+    # 0.01-2000 kg); `confirm_measured` is the official's statement that it is a measurement, not a guess. A valid sensor weight always wins.
+    measured_quantity_kg: Any = None
+    confirm_measured: bool = False
+    note: str | None = Field(None, max_length=200)
 
 
 class ConfirmRearm(_Strict):
@@ -111,12 +115,16 @@ def request_collection(bin_id: str, body: ManualCollection | None = None, admin:
     bin_row, now = monitor.find_bin(db, bin_id), clock.now()
     if not bin_row["is_active"]:
         raise BinError(409, "BIN_INACTIVE", "This bin is deactivated")
-    if body is not None and body.estimated_quantity_kg is not None:
-        raise BinError(422, "QUANTITY_NOT_ACCEPTED", "A quantity cannot be entered. The request carries the bin's measured net waste weight; "
-                       "without a valid weight reading no request is created.")
-    cycle, outcome = cycles.manual_request(db, bin_row, now)
+    typed = body.measured_quantity_kg if body is not None else None
+    if typed is not None and not body.confirm_measured:
+        raise BinError(422, "MEASUREMENT_CONFIRMATION_REQUIRED", "Confirm that this quantity was measured, not estimated, before it is sent to the fleet")
+    cycle, outcome = cycles.manual_request(db, bin_row, now, typed, admin.id, body.note if body is not None else None)
     cycle = _send_now(db, cycle, now)
-    _audit(db, admin, "SMART_BIN_COLLECTION_REQUESTED", bin_row, {"cycle": cycle["cycle_key"], "outcome": outcome})
+    details = {"cycle": cycle["cycle_key"], "outcome": outcome}
+    if typed is not None:
+        kg = cycle.get("estimated_kg")
+        details |= {"quantity_kg": None if kg is None else float(kg), "estimate_source": cycle.get("estimate_source"), "note": cycle.get("estimate_note")}
+    _audit(db, admin, "SMART_BIN_COLLECTION_REQUESTED", bin_row, details)
     return cycles.view(cycle, bin_row, now)
 
 

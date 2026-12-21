@@ -37,11 +37,13 @@ def _check_violation(message):
 
 
 def cycle_guard(old: dict, new: dict):
-    """Python mirror of public.smart_bin_cycle_guard() (migration 009; the real trigger is proven in supabase/tests/smart_bin_dispatch.test.mjs)."""
+    """Python mirror of public.smart_bin_cycle_guard() (migration 009, as replaced by 011; the real trigger is proven in
+    supabase/tests/smart_bin_dispatch.test.mjs and smart_bin_follow_up.test.mjs)."""
     for column in ("bin_id", "cycle_no", "cycle_key", "triggered_at"):
         if new.get(column) != old.get(column):
             raise _check_violation("a collection cycle keeps its bin, number and key")
-    if old.get("payload") is not None and any(new.get(c) != old.get(c) for c in ("payload", "payload_frozen_at", "estimated_kg")):
+    if old.get("payload") is not None and any(new.get(c) != old.get(c) for c in ("payload", "payload_frozen_at", "estimated_kg", "estimate_source",
+                                                                                    "estimate_entered_at", "estimate_note")):
         raise _check_violation("the request payload of a cycle is frozen once set")
     if old.get("fleet_request_id") is not None and new.get("fleet_request_id") != old.get("fleet_request_id"):
         raise _check_violation("a cycle keeps its fleet request id")
