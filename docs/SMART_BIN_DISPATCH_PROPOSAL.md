@@ -4,6 +4,8 @@
 `feature/member1-backend`; its description is [SMART_BIN_BACKEND.md](SMART_BIN_BACKEND.md) section 11. **Where this document and that section disagree, the section is what was built and approved.** Migration `009_member1_smart_bin_dispatch.sql`
 is in `supabase/migrations/` and tested locally in PGlite, and it has **not been applied to any Supabase project**. All integration URLs stay empty (disabled). **No hosted verification and no two-service run has been done.**
 
+**Later change (2026-12-21):** the quantity rule below ("never typed") now has one exception, requested afterwards: while a bin has no valid sensor weight an authorised official may enter a quantity they **measured** (0.01 to 2000 kg, confirmed as measured, attributed, audited; a valid sensor weight always wins; no default). The fleet's `FOLLOW_UP_OPEN` conflict is handled as a temporary hold. Both are in [SMART_BIN_BACKEND.md](SMART_BIN_BACKEND.md) 11.3 and 11.13 and migration `011`; the fleet side (Luzain's migration 010) is provisional.
+
 The text below is the original proposal, kept as the record of the reasoning. Sections 8 and 9 are superseded by the table that follows.
 
 ## 0. What was approved and what changed from the proposal

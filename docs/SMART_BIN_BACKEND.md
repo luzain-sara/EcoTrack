@@ -11,12 +11,16 @@ SMART_BIN dispatch architecture ([section 11](#11-automatic-collection-requests-
 [DUAL_BIN_FIRMWARE_DESIGN.md](DUAL_BIN_FIRMWARE_DESIGN.md)). **This version needs migrations 008 AND 009 applied together** (ingestion now writes the per-signal
 timestamps added by 009). Both are LOCAL-tested only: nothing was applied to the shared Supabase project, no hosted service was called and no hardware was used.
 
+**Update 2026-12-21: FOLLOW_UP_OPEN handling and an official's measured quantity (migration 011, local only, not applied).** The sender now recognises the fleet's structured `FOLLOW_UP_OPEN` conflict (HTTP 409) as a temporary hold, never a failure, and an authorised official may enter a quantity they measured while a bin has no valid weight
+([section 11.13](#1113-follow_up_open-a-new-cycle-blocked-by-an-earlier-collections-open-follow-up-provisional-luzains-migration-010-is-not-final) and [11.3](#113-quantity-estimated_quantity_kg)). The fleet side of FOLLOW_UP_OPEN is **Luzain's unfinished migration 010 and is treated as provisional**; this branch does not implement, assume or apply it. **This version needs migration 011 after 009** (the sender writes its columns); 010 is left to Luzain.
+
 | Part | Where |
 |---|---|
 | Migration (additive, nothing else is touched) | `supabase/migrations/008_member1_smart_bins.sql`, tests `supabase/tests/smart_bins.test.mjs` |
 | Backend package | `backend/app/smartbins/` (one hook in `app/main.py`: `register_smartbins(app)`) |
 | Separate bin lookup service | `backend/app/smartbins/service_app.py` |
 | Dashboard data layer | `frontend/src/lib/smartBins.js`, `frontend/src/pages/municipal/MunicipalDashboard.jsx` |
+| Migration 011 (additive; FOLLOW_UP_OPEN hold record, official quantity attribution) | `supabase/migrations/011_member1_smart_bin_follow_up_and_official_quantity.sql`, tests `supabase/tests/smart_bin_follow_up.test.mjs`. **Not applied anywhere; 010 is Luzain's** |
 | Migration 009 (additive; collection cycles and thresholds) | `supabase/migrations/009_member1_smart_bin_dispatch.sql`, tests `supabase/tests/smart_bin_dispatch.test.mjs`. **Not applied anywhere** |
 | Collection and dispatch code | `backend/app/smartbins/{collection,cycles,dispatcher,fleet_client,collection_routes}.py` (section 11) |
 | Firmware (one bin) | `hardware/esp32_sensor_test/` (see section 9) |
@@ -226,11 +230,14 @@ Telemetry **never calls the fleet**: sending is done by the dispatcher (11.5). A
 
 ### 11.3 Quantity (`estimated_quantity_kg`)
 
-The quantity is the **latest valid net weight, rounded to 2 decimals**, never fabricated: not a capacity, not a default, not a fill-percentage guess. Verified against Member 2's code (`89995ea`): `estimated_quantity_kg` must be `> 0` and `<= 2000`
-(stored `numeric(9,2)`), so the smallest value that can be sent is **0.01 kg** (the fleet docs say "1 to 2000"; see 11.12). A cycle whose bin has no usable weight waits in **`AWAITING_WEIGHT`** and sends nothing; it is sent as soon as
-a valid weight arrives. **No official can type a quantity**: Luzain approved the *measured net waste weight*, not an estimate, so the manual request, the API (`estimated_quantity_kg` in the body is refused with 422 `QUANTITY_NOT_ACCEPTED`) and the dashboard
-carry the bin's latest fresh valid net weight or nothing (`estimate_source` is always `SENSOR_NET_WEIGHT`; the database check still lists `OFFICIAL`, which no code path writes). A bin with no working load cell therefore cannot be requested from here: cancel the waiting
-request and ask the fleet team to record the collection themselves. A load cell reading about 0 kg while the fill level says full is reported as a probable sensor fault, not sent.
+The quantity is the **latest valid net weight, rounded to 2 decimals**, never fabricated: not a capacity, not a default (there is no default quantity anywhere in the code, and a test scans for one), not a fill-percentage guess. Verified against Member 2's code (`b0c2ec1`): `estimated_quantity_kg` must be `>= 0.01` and `<= 2000`
+(stored `numeric(9,2)`, rounded to 2 decimals), so the smallest value that can be sent is **0.01 kg**. A cycle whose bin has no usable weight waits in **`AWAITING_WEIGHT`** and sends nothing; it is sent as soon as a valid weight arrives.
+
+**Only while the bin has no valid sensor weight** an authorised official (admin JWT) may enter a quantity they have **measured**: `POST /api/smart-bins/{bin_id}/collection` with `{"measured_quantity_kg": 12.5, "confirm_measured": true, "note": "weighed on the depot scale"}` (the note is optional, at most 200 characters). It completes the waiting cycle, or opens a manual one when none is open.
+The server validates it the way the fleet does: a JSON number (not text, not a boolean, not `NaN`), at least 0.01 and at most 2000 kg **before** rounding, then rounded half-up to 2 decimals; anything else is 422 `QUANTITY_INVALID` or `QUANTITY_OUT_OF_RANGE`, and a quantity without `confirm_measured: true` is 422 `MEASUREMENT_CONFIRMATION_REQUIRED`.
+**A valid, fresh sensor weight always wins**: a typed quantity while one exists is refused with 409 `SENSOR_WEIGHT_AVAILABLE`. The cycle records `estimate_source = 'OFFICIAL'`, who entered it (`estimate_entered_by`), when (`estimate_entered_at`) and the note; the database freezes that attribution together with the payload, the dashboard labels the figure "measured and entered by an official", and
+the audit log gets a `SMART_BIN_COLLECTION_REQUESTED` entry with the quantity and its source. Without a sensor weight **and** without an official's quantity nothing is created or sent (409 `NO_VALID_WEIGHT`); the cycle stays pending. A load cell reading about 0 kg while the fill level says full is reported as a probable sensor fault; an official who has measured the waste may still enter that measured quantity.
+(Migration `011` adds the three attribution columns; migration 009 already allowed `OFFICIAL` as a source. The earlier version of this branch refused every typed quantity; that was changed on request, and the validation above is the replacement for that refusal.)
 
 ### 11.4 The request sent to the fleet
 
@@ -283,7 +290,7 @@ reconciled by the next poll. Sensors never cancel anything.
 |---|---|
 | `GET /api/smart-bins/collections` | open cycles (and recently collected ones still flagged), newest attention first, with the integration status |
 | `GET /api/smart-bins/{bin_id}/collection?history=` | the bin's current cycle and its history |
-| `POST /api/smart-bins/{bin_id}/collection` (no body; a quantity is refused with 422) | manual request with the bin's fresh net weight (409 `NO_VALID_WEIGHT` without one); attempts the first send at once |
+| `POST /api/smart-bins/{bin_id}/collection` (empty body, or `{measured_quantity_kg, confirm_measured, note?}` while the bin has no valid weight, 11.3) | manual request with the bin's fresh net weight, or the official's measured quantity; 409 `NO_VALID_WEIGHT` with neither, 409 `SENSOR_WEIGHT_AVAILABLE` when a typed quantity meets a valid sensor weight; attempts the first send at once |
 | `POST /api/smart-bins/{bin_id}/collection/rearm` `{confirm_no_related_work: true}` | an official confirms no leftover or assistance work remains after a `COLLECTED` request; 409 `BIN_NOT_BELOW_REARM_LEVEL` while the sensors do not show the bin below its re-arm level |
 | `POST /api/smart-bins/{bin_id}/collection/retry` | retry a `FAILED` or waiting cycle now |
 | `POST /api/smart-bins/{bin_id}/collection/cancel` `{reason}` | cancel (11.7) |
@@ -330,10 +337,39 @@ Status after the verification of `711c653` against her `b0c2ec1`: a fix that is 
 4. **`reference`** carries our cycle key (`<BIN_ID>-C<n>`, at most 64 characters): please confirm it is free-form (it is now also how we recognise our own request).
 5. **Priority** *(resolved)*: always `HIGH` at the collection threshold, as approved. Open detail: manual requests also send `HIGH`; tell us if they should differ.
 6. Where the sender should run when the fleet service is a separate deployment (its base URL goes in `BIN_FLEET_URL`).
-7. **Quantity** *(resolved)*: the measured net waste weight only; no estimate typed by a person (the earlier `OFFICIAL` entry was removed).
-8. **Idempotent POST with another cycle's reference** *(open)*: a POST for a bin that still has an open `SMART_BIN` request returns that request (and, while `OPEN`, `PENDING_APPROVAL` or `NO_TRUCK_AVAILABLE`, **updates** its estimate and clears its quote). We refuse to track a request whose reference is not ours, but we cannot undo that update on her side. Please confirm that this is intended, or that a different `reference` should be a conflict.
+7. **Quantity** *(resolved)*: the measured net waste weight; only when none exists, a quantity an official has measured (0.01 to 2000 kg, attributed, 11.3). Never an estimate and never a default.
+8. **Idempotent POST with another cycle's reference** *(open)*: a POST for a bin that still has an open `SMART_BIN` request returns that request (and, while `OPEN`, `PENDING_APPROVAL` or `NO_TRUCK_AVAILABLE`, **updates** its estimate and clears its quote). We refuse to track a request whose reference is not ours, and for a cycle that was held or whose send was uncertain we look first and **post nothing** while another cycle's request for the bin is still open (11.13), so our stale payload is not written over it. A first send of an ordinary cycle has no earlier request to collide with (one open cycle per bin is enforced locally). We cannot undo an update made by someone else on her side. Please confirm that this is intended, or that a different `reference` should be a conflict.
 
-### 11.13 What is not verified
+9. **FOLLOW_UP_OPEN and migration 010** *(provisional, 11.13)*: please send the finished contract (exact code and status, what a repeat POST for a `COLLECTED` or `CANCELLED` reference returns, whether the 409 or the status view names the blocking request for the key's own requests, whether finished requests stay in the list), and tell us if 011 is the right number for our migration.
+
+### 11.13 FOLLOW_UP_OPEN: a new cycle blocked by an earlier collection's open follow-up (PROVISIONAL, Luzain's migration 010 is not final)
+
+**The contract as we were told it** (nothing else is assumed, no other code or field is read): cancelled and collected SMART_BIN cycles remain historical; retrying an existing historical cycle must not create another request; a stale payload must not overwrite or wrongly adopt a newer cycle; a **new** collection cycle is blocked while an earlier collection has an open descendant request; that refusal is **HTTP 409 with the structured code `FOLLOW_UP_OPEN`**.
+Treat every statement here as provisional until Luzain publishes the finished contract; the tests model exactly "a 409 and its code".
+
+**What the sender does** (`backend/app/smartbins/dispatcher.py`; the same sender, worker lease and backoff as every other send, no second mechanism):
+
+| Situation | Behaviour |
+|---|---|
+| HTTP 409 with code `FOLLOW_UP_OPEN` | The cycle is **held**: it stays `PENDING_SEND` under its original key, frozen payload and idempotency identity, with `last_error_code = FLEET_FOLLOW_UP_OPEN`, `follow_up_checks` +1, `follow_up_blocked_since` set at the first hold, and `next_attempt_at` moved on the existing backoff (`BIN_DISPATCH_BACKOFF_BASE_SECONDS`, doubling, capped at `BIN_DISPATCH_BACKOFF_MAX_SECONDS`, default 30 s up to 15 min). It is **never** `FAILED`, and a hold **does not use up an attempt**, so it can last any time and the cycle still goes out when the block ends. Officials see the stage "Waiting for earlier follow-up work to close". |
+| Any other 409 (`REQUEST_ALREADY_COLLECTED`, `REQUEST_IN_PROGRESS`, `CONFLICT`, an unknown code, no code) or the same code on another status | Unchanged: the existing refusal, retry or failure mapping. Only the exact pair 409 + `FOLLOW_UP_OPEN` is a hold. |
+| Restart of the backend | The hold is a row in the database (`state`, `last_error_code`, `follow_up_*`, `next_attempt_at`): any process picks it up when it is due; nothing is kept in memory. |
+| Before every later POST of a cycle that was ever held (or whose last POST was uncertain) | The fleet is asked what it already holds for this bin. A request whose `reference` is this cycle's key is **adopted and the cycle follows it**: an open one is tracked, a `COLLECTED` or `CANCELLED` one closes the cycle as such. Nothing is posted again and nothing is reopened. |
+| ... and another cycle's request for the bin is still open | **Nothing is posted** (`FLEET_OTHER_OPEN_REQUEST`, retried later): because the fleet's create is idempotent per bin, a POST would update that open request with this cycle's stale payload. A finished request of another cycle is history, neither adopted nor an obstacle. |
+| Immediately before the POST | The row is read again: it must still be this cycle, still `PENDING_SEND`, still leased by this worker and still the bin's one open cycle; otherwise nothing is posted (`superseded`). |
+| Two workers | The claim is a compare-and-set on state, lease token, attempt count **and scheduled time**, so a worker holding a stale batch row cannot ask again straight after another worker's hold (a hold changes the scheduled time, not the attempt count). |
+| The block ends | The next due attempt does the lookup above, finds nothing of ours, POSTs the **same frozen payload with the same reference**, and the cycle continues normally (`ACTIVE`). `follow_up_checks` and `follow_up_blocked_since` stay as history; the moment it was sent is `last_attempt_at`. |
+| An official | May press **Retry now** (asks at once, same lookup) or **Cancel** (a held cycle has no fleet request, so it is cancelled locally and is never sent). A cancelled or collected cycle is never retried and never re-sent. |
+
+What it deliberately does **not** do: read any parent, chain, root or descendant field (none is defined for us yet; when the finished contract defines authorised chain-level fields on the `bins`-scoped key's own requests the held-cycle message can name the blocking request); read or list `DRIVER_ASSISTANCE` requests (`FLEET_MEMBER1_KEY` keeps its `SMART_BIN`-only scope, stays on the server and is never sent to a browser, a log or a cycle row);
+approve a truck; cancel anything because a sensor said so; invent a new fleet code or response field.
+
+**Stored by migration 011** (not applied anywhere; numbered 011 because 010 is reserved for Luzain): `follow_up_blocked_since`, `follow_up_checks`, and the attribution of an official's quantity (11.3). It adds no table and edits no earlier migration; it replaces the 009 guard function by the same function plus two more frozen columns.
+Tests: `backend/tests/test_smartbins_follow_up.py`, `supabase/tests/smart_bin_follow_up.test.mjs`, the frontend render and API tests under `frontend/tests/municipal/`.
+
+**Open for Luzain's migration 010 and final contract** (we cannot answer these ourselves): the exact final wording of the code and status; what a POST for a reference that is already `COLLECTED` or `CANCELLED` returns (today a `CANCELLED` request is re-opened by a repeat POST and a `COLLECTED` one frees the key; we avoid both by looking first, but only for held or uncertain cycles); whether the 409 body will carry the blocking request id or its chain for the key's own requests; whether `FOLLOW_UP_OPEN` can be returned for a cycle whose reference already exists (we then adopt that request instead of retrying); whether the lookup (`GET ...?source=SMART_BIN&source_id=...`, newest 100) will still contain the finished requests of this bin; and the migration 010 and 011 numbering.
+
+### 11.14 What is not verified
 
 LOCAL: the rules, the sender, the poller and the lifecycle against a fake that mirrors Member 2's verified behaviour, her real routes driven in-process, the SQL in PGlite, the dashboard in a render harness. **Not done**: migrations 008 and 009 on any Supabase project,
 a real two-service run, real concurrency across connections, a browser run of the panel against the real backend, any flashed hardware. The panel itself was exercised in Chrome (2026-12-20) against **controlled fake API answers** (every stage, retry, cancel with a reason, a refused cancel, the re-arm confirmation, a manual request, integration off, a failed load, 390 px width); that found and fixed an empty "kg" for a request waiting for a weight and a Details column spilling under the Actions column. See [HOSTED_VERIFICATION_CHECKLIST.md](HOSTED_VERIFICATION_CHECKLIST.md).
