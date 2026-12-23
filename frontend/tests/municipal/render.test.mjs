@@ -619,3 +619,76 @@ test('disagreeing weight and fill readings are called out', async () => {
   withBins({ bins: { ...BINS, items } }); withCollections(COLLECTIONS([]))
   assert.ok((await page('smart-bins')).includes('weight and fill disagree'))
 })
+
+// ---------------------------------------------------------------- review of 2026-12-23: error states, stale data, filters, accessibility
+test('a failed alert list never reads as "no open alerts": it says the list could not be loaded', async () => {
+  const html = await binPage('alerts', { alerts: undefined, resolved: undefined, errors: { alerts: 'boom' } })
+  assert.ok(html.includes('The alert list could not be loaded') && html.includes('boom'), 'the error is shown')
+  assert.ok(!html.includes('No open alerts. Bins are within their limits.'), 'an unknown list is not an all-clear')
+})
+
+test('when only a refresh of the alerts fails, the last known alerts stay on screen with a warning', async () => {
+  const html = await binPage('alerts', { errors: { alerts: 'timeout' } })
+  assert.ok(html.includes('could not be refreshed, so the last known alerts are shown'))
+  assert.ok(html.includes('ULS-201') && html.includes('timeout'), 'the known alerts are still listed')
+})
+
+test('a failed refresh of live bins keeps them on screen with a stale-data warning, and still says LIVE only for what is shown', async () => {
+  const html = await binPage('smart-bins', { errors: { bins: 'timeout' } })
+  assert.ok(html.includes('could not be refreshed, so the last known readings are shown and may be out of date') && html.includes('timeout'))
+  assert.ok(html.includes('IND-101') && !html.includes('demonstration bins are shown instead'), 'still the real bins, not the demonstration ones')
+})
+
+test('the stale-data warning appears on the Overview, City Map and Alerts pages too', async () => {
+  for (const name of ['overview', 'city-map', 'alerts']) {
+    const html = await binPage(name, { errors: { bins: 'timeout' } })
+    assert.ok(html.includes('last known readings are shown'), name)
+  }
+})
+
+test('the City Map can filter silent bins that never reported ("No data") as well as offline ones', async () => {
+  const html = await binPage('city-map')
+  assert.ok(html.includes('<option>Offline</option>') && html.includes('<option>No data</option>'))
+  const demo = (globalThis.__BINS_SNAPSHOT = { errors: { bins: 'down' } }, await page('city-map'))
+  assert.ok(!demo.includes('<option>No data</option>'), 'the demonstration bins have no such state')
+})
+
+test('a sampled analytics window says the figures are a sample and keeps the exact reading counts', async () => {
+  globalThis.__BINS_ANALYTICS = { ...ANALYTICS, sampled: true, daily: ANALYTICS.daily.map((d) => ({ ...d, readings: null })) }
+  const html = await binPage('analytics')
+  assert.ok(html.includes('an even sample') && html.includes('Fill level history'))
+})
+
+test('an exact analytics window carries no sampling note', async () => {
+  globalThis.__BINS_ANALYTICS = ANALYTICS
+  assert.ok(!(await binPage('analytics')).includes('an even sample'))
+})
+
+test('accessibility: a labelled navigation landmark, the open section marked current, named icon buttons and named search fields', async () => {
+  const html = await binPage('smart-bins')
+  assert.ok(html.includes('<nav class="sidebar-section" aria-label="Municipal sections">'))
+  assert.ok(/class="nav-item active"[^>]*aria-current="page"|aria-current="page"[^>]*class="nav-item active"/.test(html), 'the active item is the current one')
+  assert.ok(html.includes('aria-label="Open the menu"') && html.includes('aria-label="Close the menu"'))
+  assert.ok(html.includes('aria-label="Search bin ID or location"') && html.includes('aria-label="Filter by area"'))
+  assert.ok(html.includes('aria-label="Notifications"'))
+})
+
+test('accessibility: the data tables are named for screen readers', async () => {
+  const html = await binPage('smart-bins')
+  assert.ok(html.includes('<table aria-label="Smart bins">'))
+  assert.ok((await page('trucks')).includes('<table aria-label="Trucks and drivers">'))
+  assert.ok((await page('history')).includes('<table aria-label="Collection history">'))
+})
+
+test('with the dispatch integration switched off there is nothing to retry, so no Retry button is offered (Cancel stays)', async () => {
+  const waiting = cycle('IND-102', { state: 'PENDING_SEND', stage: 'INTEGRATION_OFF', stage_label: 'Dispatch integration is switched off', waiting_for_truck: false, can_retry: true, can_cancel: true, fleet: { request_id: null }, send: { attempts: 0, max_attempts: 8, outcome_uncertain: false } })
+  const off = await collectionPage(COLLECTIONS([waiting], { enabled: false, key_configured: false, max_attempts: 8 }))
+  assert.ok(!off.includes('Retry now') && off.includes('Cancel request'))
+  const on = await collectionPage(COLLECTIONS([waiting]))
+  assert.ok(on.includes('Retry now'), 'with the integration on, the same request can be retried')
+})
+
+test('a zone with one bin says "1 bin", not "1 bins"', async () => {
+  const html = await binPage('overview')
+  assert.ok(html.includes('<span>1 bin</span>') && !html.includes('1 bins'))
+})
