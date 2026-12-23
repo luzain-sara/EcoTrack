@@ -44,6 +44,15 @@ BUSINESS, NETWORK, TIMEOUT, UPSTREAM, AUTH, CONTRACT = (
 
 _CODE = re.compile(r"^[A-Z][A-Z0-9_]{2,59}$")
 _SAFE_EXTRA_KEYS = {"available_kg", "required_kg", "current_version", "status", "max_actual_kg"}
+# Member 2's finalized SMART_BIN answers (migration 010 contract, docs/member2/MIGRATION_010_CONTRACT_EXAMPLES.json) carry these in `extra`:
+#   FOLLOW_UP_OPEN         {reason: OPEN_FOLLOW_UP | CHAIN_TOO_DEEP | CHAIN_MALFORMED, open_follow_ups?}
+#   ACTIVE_REQUEST_EXISTS  {request_id, status, reference}
+#   REFERENCE_AMBIGUOUS    {matches}
+# Each is kept only in its strict shape (a code-shaped word, a non-negative integer, a DR-<n> id, a short cleaned string); anything else is dropped,
+# so an unexpected value can neither crash the caller nor reach an official. Member 1's sender reads `reason` to tell a temporary hold from a
+# condition that needs an investigation.
+_SAFE_COUNT_KEYS = {"open_follow_ups", "matches"}
+_REQUEST_ID = re.compile(r"^DR-[0-9]{1,12}$")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
 
 # Codes whose meaning is "the recommendation we hold can no longer be used".
@@ -169,6 +178,14 @@ def _safe_extra(extra) -> dict:
             reasons = clean_reasons(value)
             if reasons:
                 out["reasons"] = reasons
+        elif key == "reason" and isinstance(value, str) and _CODE.match(value):            # FOLLOW_UP_OPEN: which kind of hold
+            out["reason"] = value
+        elif key in _SAFE_COUNT_KEYS and isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 1_000_000:
+            out[key] = value
+        elif key == "request_id" and isinstance(value, str) and _REQUEST_ID.match(value):   # ACTIVE_REQUEST_EXISTS: the other cycle's request
+            out["request_id"] = value
+        elif key == "reference" and isinstance(value, str) and value.strip():
+            out["reference"] = clean_text(value, 64)
     return out
 
 
@@ -324,6 +341,26 @@ def interpret_fleet_status(body) -> dict:
         "underway": assignment_status in UNDERWAY_ASSIGNMENT_STATUSES or request_status == "IN_PROGRESS",
         "awaiting": request_status in AWAITING_REQUEST_STATUSES,
     }
+
+
+def _count(value) -> int | None:
+    """A non-negative whole number, or None. A bool, a string, a float, a negative or an absurd number is NOT a count."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 1_000_000 else None
+
+
+def interpret_follow_ups(body) -> dict:
+    """The finalized follow-up counts of Member 2's GET /requests/{id} (docs/member2/API_CONTRACT.md section 18-19): how many descendants
+    of this request (leftover / driver-assistance requests, any depth) are still open and how many an official cancelled.
+
+      open       descendants not yet COLLECTED / CANCELLED: waste is still owed or on its way
+      cancelled  descendants an official CANCELLED: that waste will not be collected by the fleet
+      known      True only when BOTH numbers are present and valid. A missing or malformed number is never read as 0: a caller that needs
+                 to know "nothing is left" must refuse to act when `known` is False.
+
+    Counts only: no child id or detail is ever exposed by the fleet service, and none is read here. Never raises."""
+    body = body if isinstance(body, dict) else {}
+    opened, cancelled = _count(body.get("open_follow_ups")), _count(body.get("cancelled_follow_ups"))
+    return {"open": opened, "cancelled": cancelled, "known": opened is not None and cancelled is not None}
 
 
 def interpret_fleet_identity(body) -> dict:
