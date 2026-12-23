@@ -48,7 +48,7 @@ Written 2026-12-23 for branch `rach-m3`. Owner: Rachana (Member 3). The design a
 | Upload | magic-byte check, 5 MB cap read in bounded form, server-generated names, private buckets | no defect found |
 | Privilege escalation | role read from `profiles` on every request; profile update schema refuses `role`, `is_incident_officer` and `id` | no defect found |
 | Integration endpoint | constant-time key comparison, 503 when unset, separate from user tokens | no defect found |
-| Rate limits | count then insert: two simultaneous submissions could both pass the check at the limit | **Not fixed**; low severity (a per-user hourly cap of 10 could be exceeded by a few under deliberate concurrency); would need a database-side counter |
+| Rate limits | count then insert: two simultaneous submissions could both pass the check at the limit | **Fixed** (2026-12-23, `app/services/rate_limit.py`): after the insert the rows are counted again with the new row included; if the count is above the limit the new row (and its photo) is withdrawn and the request answers 429 before any history or notification is written. No migration. Tested deterministically (12 tests, 5 fail if the recount is removed) and with simultaneous requests on a throwaway local PostgreSQL: a control run without the recount stored up to 5 against a limit of 3, with it never more than 3. **Trade-off**: under simultaneous requests at the limit, a request can be refused although fewer than the limit remain (about 1 round in 5 in the test) and a tracking number can be skipped; a failure of the recount or the withdrawal keeps the stored submission. Not covered: PostgREST, several processes, hosted Supabase |
 | Performance | every authenticated request makes one Supabase Auth round trip plus one profile query; the notification badge polls every 30 s as a fallback to Realtime; list endpoints are capped (200 complaints, 100 incidents) | **Not changed**: caching tokens would delay revocation; the cost is the documented "2 to 4 seconds on the free plan" |
 | Stats | `/complaints/my/stats` counts all of a citizen's complaints while `/complaints/my` returns the newest 200 | cosmetic, only above 200 complaints |
 
@@ -57,13 +57,16 @@ Written 2026-12-23 for branch `rach-m3`. Owner: Rachana (Member 3). The design a
 * **Luzain**: migrations 005 (ours) and 006 (hers) are not applied to the shared project, so the real dispatch path is unverified end to end; eight Member 3 integration tests are skipped until her additive fields (`truck_id`, assignment status) are in her pushed shape.
 * **Supabase**: the *Confirm email ON* path, "sign out everywhere" behaviour, leaked-password protection (Pro plan) and reading the live policy catalog were not tested.
 * **Devices**: GPS and a real phone browser were not tested.
+* **Concurrency evidence**: the complaint and incident limit race was run on a local PostgreSQL through a psycopg adapter in threads. PostgREST, multiple processes, Supabase Auth and Storage (stubbed) and the hosted project were not involved.
 
 ## 4. Checks run on `rach-m3` on 2026-12-23 (all local)
 
 | Check | Result |
 |---|---|
-| Backend `pytest` | 433 passed, 9 skipped (the skips wait for Luzain's additive fields or her real routes) |
+| Backend `pytest` | 445 passed, 14 skipped (9 wait for Luzain's additive fields or her real routes; 5 are the opt-in real-PostgreSQL tests, which pass under `node run.mjs`) |
 | SQL tests (PGlite) | 50 of 50 |
 | Frontend `npm test` | 80 of 80 (61 render, 19 session) |
 | `npm run lint` / `npm run build` | exit 0 / built |
 | Real browser (headless Chrome, 390 px and 1280 px) against the real FastAPI routes over the in-memory database, Supabase stubbed | 37 of 37: file upload, fake-image refusal, cross-user refusal, admin review and verify, officer incident with private note, session ended, 17 page loads without overflow or console error |
+| Reproducible browser harness (`frontend/tests/browser`, `npm run test:browser -- member3`), loopback only, Supabase and the database stubbed and labelled as such | 37 of 37 (exit 0 only when exactly 37 pass) |
+| Real PostgreSQL 17, local and throwaway (`supabase/tests/realpg`, `node run.mjs`) | 5 of 5 complaint and incident limit tests, three runs |
