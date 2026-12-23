@@ -2,6 +2,8 @@
 
 Safety properties (each has a test):
   * a retried POST with the same device timestamp is a duplicate (database unique index): nothing is counted or alerted twice;
+  * so is a retried POST with the same `reading_id` (the firmware keeps it unchanged across retries), which also covers a device whose clock was never set;
+    this needs the reading-identity column and is applied only when BIN_READING_ID_STORAGE is on (see settings.py);
   * a late or out-of-order reading is stored in the history but never moves the bin's "latest" state backwards;
   * the level change is made with a conditional update, so two readings racing each other raise ONE alert;
   * if updating the state fails after the reading was stored, the stored reading is removed again so the device's retry
@@ -18,6 +20,7 @@ from app.smartbins.settings import get_bin_settings
 from app.smartbins.validation import Reading
 
 log = logging.getLogger("smartbins.ingest")
+ATTEMPTS = 6      # decisions per reading when other readings of the same bin keep changing its state first (a device posts one at a time, so 1 is normal)
 
 
 def _fresh(db, bin_uuid: str) -> dict:
@@ -25,9 +28,12 @@ def _fresh(db, bin_uuid: str) -> dict:
 
 
 def accept(db, bin_row: dict, device_id: str | None, reading: Reading, received_at: datetime) -> dict:
+    keyed = bool(reading.reading_id) and get_bin_settings().bin_reading_id_storage
     row = {"bin_id": bin_row["id"], "device_id": device_id, "received_at": clock.iso(received_at),
            "measured_at": clock.iso(reading.measured_at) if reading.measured_at else None,
            "fill_level_percent": reading.fill_level_percent, "weight_kg": reading.weight_kg, "distance_cm": reading.distance_cm}
+    if keyed:
+        row["device_reading_id"] = reading.reading_id          # unique per (bin, id): a repeat is refused by the database, whichever worker it reaches
     try:
         stored = db.table("smart_bin_readings").insert(row).execute().data[0]
     except APIError as error:
@@ -43,7 +49,10 @@ def accept(db, bin_row: dict, device_id: str | None, reading: Reading, received_
             log.exception("could not remove the reading after a failed update")
         raise
     outcome["collection"] = _evaluate_collection(db, bin_row, outcome, received_at)
-    return {"status": "accepted", "bin_id": bin_row["bin_id"], "received_at": clock.iso(received_at), **outcome}
+    answer = {"status": "accepted", "bin_id": bin_row["bin_id"], "received_at": clock.iso(received_at), **outcome}
+    if reading.reading_id:
+        answer["reading_id_dedupe"] = keyed        # tells a bench user whether the repeat protection is actually on
+    return answer
 
 
 def _evaluate_collection(db, bin_row: dict, outcome: dict, received_at: datetime) -> str | None:
@@ -63,8 +72,9 @@ def _apply(db, bin_row: dict, reading: Reading, received_at: datetime) -> dict:
     cfg = get_bin_settings()
     effective = reading.measured_at or received_at
     bin_state = bin_row
-    for _ in range(3):
+    for _ in range(ATTEMPTS):
         previous_level, previous_alarm = bin_state.get("level_state"), bool(bin_state.get("weight_alarm"))
+        previous_stamp = bin_state.get("last_reading_at")
         last_effective = clock.parse(bin_state.get("last_reading_at"))
         latest = last_effective is None or effective >= last_effective
         previous_received = clock.parse(bin_state.get("last_received_at"))
@@ -95,6 +105,9 @@ def _apply(db, bin_row: dict, reading: Reading, received_at: datetime) -> dict:
             changes["weight_alarm"] = alarm
         query = db.table("smart_bins").update(changes).eq("id", bin_state["id"]).eq("weight_alarm", previous_alarm)
         query = query.is_("level_state", "null") if previous_level is None else query.eq("level_state", previous_level)
+        # The state we decided from must still be the state in the database. Without this a slower, OLDER reading that raced a newer one
+        # could overwrite last_reading_at (and the latest values) with its own, because level and alarm had not changed. The loser decides again.
+        query = query.is_("last_reading_at", "null") if previous_stamp is None else query.eq("last_reading_at", previous_stamp)
         if query.execute().data:
             break
         bin_state = _fresh(db, bin_state["id"])                       # another reading changed the state first: decide again from it

@@ -6,6 +6,7 @@ Contract (docs/SMART_BIN_BACKEND.md, section 3), matching what the ESP32 sketch 
 """
 import json
 import math
+import re
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -13,7 +14,8 @@ from app.smartbins import clock
 from app.smartbins.domain import normalise_bin_id
 from app.smartbins.errors import BinError
 
-FIELDS = {"bin_id", "weight_kg", "fill_level_percent", "distance_cm", "timestamp"}
+FIELDS = {"bin_id", "weight_kg", "fill_level_percent", "distance_cm", "timestamp", "reading_id"}   # reading_id is optional (older firmware never sends it)
+READING_ID = re.compile(r"[A-Za-z0-9._-]{1,40}")       # what the firmware makes: "<8 hex>-<number>"; kept loose so another client can use its own scheme
 MIN_DISTANCE_CM, MAX_DISTANCE_CM = 2.0, 400.0     # HC-SR04 range (the same limits the firmware applies)
 
 
@@ -25,6 +27,7 @@ class Reading:
     distance_cm: float | None
     measured_at: datetime | None          # the device time, only when it was valid and plausible
     timestamp_ignored: str | None = None  # why a supplied timestamp was not used
+    reading_id: str | None = None         # the device's identity of this reading, unchanged on every retry (optional)
 
 
 def _number(value, field, errors, *, low, high, integer=False):
@@ -78,6 +81,10 @@ def validate(body: dict, bin_row: dict, *, now: datetime, tolerance_seconds: int
                        "message": f"weight_kg {weight:g} plus the {tare:g} kg tare is above this bin's load cell rating of {rated:g} kg (a sensor fault, not a heavy bin)"})
     fill = _number(body.get("fill_level_percent"), "fill_level_percent", errors, low=0, high=100, integer=True)
     distance = _number(body.get("distance_cm"), "distance_cm", errors, low=MIN_DISTANCE_CM, high=MAX_DISTANCE_CM)
+    reading_id = body.get("reading_id")
+    if reading_id is not None and not (isinstance(reading_id, str) and READING_ID.fullmatch(reading_id)):
+        errors.append({"field": "reading_id", "code": "INVALID_READING_ID",
+                       "message": "reading_id must be 1-40 characters: letters, digits, dot, underscore or hyphen (or null)"})
     if all(body.get(f) is None for f in ("weight_kg", "fill_level_percent", "distance_cm")) and not errors:
         errors.append({"field": "weight_kg,fill_level_percent,distance_cm", "code": "NO_MEASUREMENT",
                        "message": "At least one of weight_kg, fill_level_percent or distance_cm is required"})
@@ -94,4 +101,4 @@ def validate(body: dict, bin_row: dict, *, now: datetime, tolerance_seconds: int
             ignored = "too_far_from_server_time"        # an unsynchronised device clock: the receipt time is used instead
         else:
             measured_at = parsed
-    return Reading(bin_id, weight, fill, distance, measured_at, ignored)
+    return Reading(bin_id, weight, fill, distance, measured_at, ignored, reading_id)

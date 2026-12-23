@@ -27,6 +27,12 @@ class BinSettings(BaseSettings):
     # history can never look back further than this.
     bin_reading_retention_days: int = 0
     bin_retention_batch: int = 2000                # rows deleted per hourly pass (a backlog is worked off over several passes)
+    # Retry de-duplication that does not need a clock. The firmware gives every reading a `reading_id` ("<boot nonce>-<number>") that stays the same on every
+    # retry. It is STORED, and used to refuse a repeat, only when this is true, and it may only be switched on AFTER the additive reading-identity migration
+    # (docs/proposals/smart_bin_reading_identity.proposal.sql) has been applied; otherwise the column does not exist and every reading that carries an id would
+    # fail. False (the DEFAULT) = a reading_id is accepted and ignored, which is exactly the behaviour before it existed. Clients that never send one are
+    # unaffected either way.
+    bin_reading_id_storage: bool = False
     # Collection detection in analytics: a fall of at least this many percentage points between readings.
     bin_collection_drop_points: int = 40
 

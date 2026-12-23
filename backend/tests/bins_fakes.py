@@ -20,7 +20,9 @@ from tests.fake_supabase import FakeDatabase, _Query
 UNIQUE = {
     "smart_bins": [(("bin_id",), None)],
     "smart_bin_devices": [(("key_hash",), None)],
-    "smart_bin_readings": [(("bin_id", "measured_at"), lambda r: r.get("measured_at") is not None)],
+    "smart_bin_readings": [(("bin_id", "measured_at"), lambda r: r.get("measured_at") is not None),
+                           # docs/proposals/smart_bin_reading_identity.proposal.sql (not a migration; only rows that carry an id are constrained)
+                           (("bin_id", "device_reading_id"), lambda r: r.get("device_reading_id") is not None)],
     "smart_bin_alerts": [(("bin_id", "alert_type"), lambda r: r["status"] == "OPEN")],
     # migration 009: one OPEN cycle per bin, a unique number and key, one cycle per fleet request
     "smart_bin_collection_cycles": [(("bin_id",), lambda r: r.get("closed_at") is None), (("bin_id", "cycle_no"), None), (("cycle_key",), None),

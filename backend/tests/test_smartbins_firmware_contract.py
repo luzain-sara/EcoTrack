@@ -33,7 +33,9 @@ def render(weight="3.21", fill="65", distance="14.0", stamp="null", bin_id="IND-
 
 
 def test_the_sketch_sends_exactly_the_fields_the_server_accepts():
-    assert set(render()) == FIELDS == {"bin_id", "weight_kg", "fill_level_percent", "distance_cm", "timestamp"}
+    # the single-bin sketch (hash-pinned, never changed) sends five fields; the server also accepts an OPTIONAL sixth, reading_id, that only the two-bin
+    # firmware sends (tests/test_smartbins_dual_firmware.py). Old clients simply do not send it.
+    assert set(render()) == FIELDS - {"reading_id"} == {"bin_id", "weight_kg", "fill_level_percent", "distance_cm", "timestamp"}
 
 
 @pytest.mark.parametrize("values", [
