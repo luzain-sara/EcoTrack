@@ -14,6 +14,7 @@ const stub = read('./supabase_stub.sql')
 const m001 = read('../migrations/001_member3_citizen_portal.sql')
 const m002 = read('../migrations/002_member2_fleet_dispatch.sql')
 const m003 = read('../migrations/003_member2_fleet_operations.sql')
+const m010 = read('../migrations/010_member2_smart_bin_request_identity.sql')
 const seed = read('../seed/fleet_demo_seed.sql')
 
 // Older Supabase projects auto-grant everything on new objects (and newer ones nothing).
@@ -175,7 +176,8 @@ for (const [label, setup] of [['with automatic grants', AUTO_GRANTS], ['without 
         // once collected, the bin can be requested again
         await db.exec(`update public.fleet_collection_requests set status = 'COLLECTED' where source_id = 'BIN-X' and source_type = 'SMART_BIN'`)
         await newRequest('BIN-X')
-        // idempotent upsert must repeat the index predicate
+        // idempotent upsert must repeat the index predicate (THIS database is 001-003 only; with migration 010 the predicate is the
+        // SMART_BIN-aware one: see the last test of this block and fleet_smart_bin_010.test.mjs)
         await db.query(`insert into public.fleet_collection_requests (source_type, source_id, lat, lon, category, estimated_kg)
           values ('SMART_BIN', 'BIN-X', 12, 77, 'OTHER', 10)
           on conflict (source_type, source_id) where status <> 'COLLECTED' do nothing`)
@@ -313,6 +315,23 @@ for (const [label, setup] of [['with automatic grants', AUTO_GRANTS], ['without 
         assert.equal((await one(`select has_function_privilege('service_role', '${sig}', 'execute') as ok`)).ok, true)
       }
       await assert.rejects(as('authenticated', 'select * from public.fleet_check_invariants()'), /permission denied/)
+    })
+
+    test('with migration 010 on top of 001-003 the idempotent upsert must repeat the NEW predicate (the old one is no longer inferred)', async () => {
+      const fresh = new PGlite()
+      try {
+        await fresh.exec(stub); await fresh.exec(setup)
+        for (const m of [m001, m002, m003, m010]) await fresh.exec(m)
+        const upsert = (predicate, id) => fresh.query(`insert into public.fleet_collection_requests (source_type, source_id, lat, lon, category, estimated_kg)
+          values ('SMART_BIN', $1, 12, 77, 'OTHER', 10) on conflict (source_type, source_id) where ${predicate} do nothing`, [id])
+        await assert.rejects(upsert(`status <> 'COLLECTED'`, 'BIN-X'), (e) => e.code === '42P10')
+        await upsert(`status <> 'COLLECTED' and not (source_type = 'SMART_BIN' and status = 'CANCELLED')`, 'BIN-X')
+        await upsert(`status <> 'COLLECTED' and not (source_type = 'SMART_BIN' and status = 'CANCELLED')`, 'BIN-X')      // idempotent: still one row
+        assert.equal((await fresh.query(`select count(*)::int n from public.fleet_collection_requests where source_id = 'BIN-X'`)).rows[0].n, 1)
+        await fresh.exec(`update public.fleet_collection_requests set status = 'CANCELLED' where source_id = 'BIN-X'`)
+        await upsert(`status <> 'COLLECTED' and not (source_type = 'SMART_BIN' and status = 'CANCELLED')`, 'BIN-X')      // a cancelled bin row no longer holds the key
+        assert.equal((await fresh.query(`select count(*)::int n from public.fleet_collection_requests where source_id = 'BIN-X'`)).rows[0].n, 2)
+      } finally { await fresh.close() }
     })
   })
 }

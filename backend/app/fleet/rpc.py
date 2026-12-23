@@ -49,6 +49,9 @@ CODE_STATUS: dict[str, int] = {
     "CAPACITY_BELOW_COMMITMENTS": 409, "DRIVER_ALREADY_ASSIGNED": 409, "TRUCK_HAS_ACTIVE_ASSIGNMENTS": 409,
     "REQUEST_ALREADY_COLLECTED": 409, "REQUEST_IN_PROGRESS": 409, "TRY_AGAIN": 409, "CONFLICT": 409,
     "CALLBACK_NOT_PENDING": 409, "CALLBACK_CHANGED": 409, "CALLBACK_NOT_PARKED": 409, "CALLBACK_NOT_REQUEUEABLE": 409,   # migration 007
+    # migration 010 (SMART_BIN request identity). FOLLOW_UP_OPEN with extra.reason OPEN_FOLLOW_UP is a TEMPORARY blocked condition (it clears when the
+    # leftover is collected or cancelled): a sender must wait and ask again. CHAIN_TOO_DEEP / CHAIN_MALFORMED never clear by themselves (data repair).
+    "FOLLOW_UP_OPEN": 409, "ACTIVE_REQUEST_EXISTS": 409, "REFERENCE_AMBIGUOUS": 409,
 }
 
 _RETRYABLE = {"40P01", "40001"}      # deadlock detected, serialization failure

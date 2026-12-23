@@ -8,19 +8,20 @@ import { readFileSync } from 'node:fs'
 import { after, before, describe, test } from 'node:test'
 
 const read = (f) => readFileSync(new URL(f, import.meta.url), 'utf8')
-const [stub, m001, m002, m003, m004, m005, m006, m007, seed] = [
+const [stub, m001, m002, m003, m004, m005, m006, m007, m010, seed] = [
   './supabase_stub.sql', '../migrations/001_member3_citizen_portal.sql', '../migrations/002_member2_fleet_dispatch.sql',
   '../migrations/003_member2_fleet_operations.sql', '../migrations/004_member2_dispatch_engine.sql',
-  '../migrations/005_member3_dispatch_sync.sql', '../migrations/006_member2_cancel_guard.sql', '../migrations/007_member2_quote_guard_and_callback_recovery.sql', '../seed/fleet_demo_seed.sql'].map(read)
+  '../migrations/005_member3_dispatch_sync.sql', '../migrations/006_member2_cancel_guard.sql', '../migrations/007_member2_quote_guard_and_callback_recovery.sql', '../migrations/010_member2_smart_bin_request_identity.sql',
+  '../seed/fleet_demo_seed.sql'].map(read)
 
 const AUTO_GRANTS = `
   alter default privileges in schema public grant all on tables to anon, authenticated, service_role;
   alter default privileges in schema public grant execute on functions to anon, authenticated;`
 const NEW_COLUMNS = ['dispatch_meta', 'dispatch_cancel_status', 'dispatch_cancel_attempts', 'dispatch_cancel_error', 'dispatch_cancelled_at']
 const ORDERS = {
-  'in numeric order (001, 002, 003, 004, 005, 006, 007)': (run) => [m001, m002, m003, m004, m005, m006, m007].reduce((p, m) => p.then(() => run(m)), Promise.resolve()),
-  '005 before the fleet migrations (001, 005, 002, 003, 004, 006, 007)': (run) => [m001, m005, m002, m003, m004, m006, m007].reduce((p, m) => p.then(() => run(m)), Promise.resolve()),
-  'the hosted order (001-004 live, then 006, 007, 005)': (run) => [m001, m002, m003, m004, m006, m007, m005].reduce((p, m) => p.then(() => run(m)), Promise.resolve()),
+  'in numeric order (001, 002, 003, 004, 005, 006, 007, 010)': (run) => [m001, m002, m003, m004, m005, m006, m007, m010].reduce((p, m) => p.then(() => run(m)), Promise.resolve()),
+  '005 before the fleet migrations (001, 005, 002, 003, 004, 006, 007, 010)': (run) => [m001, m005, m002, m003, m004, m006, m007, m010].reduce((p, m) => p.then(() => run(m)), Promise.resolve()),
+  'the hosted order (001-004 live, then 006, 007, 005, 010)': (run) => [m001, m002, m003, m004, m006, m007, m005, m010].reduce((p, m) => p.then(() => run(m)), Promise.resolve()),
 }
 
 for (const [grants, setup] of [['with automatic grants', AUTO_GRANTS], ['without automatic grants', '']]) {
@@ -42,8 +43,8 @@ for (const [grants, setup] of [['with automatic grants', AUTO_GRANTS], ['without
         assert.equal((await rows(`select count(*)::int n from public.fleet_trucks`))[0].n, 3)
       })
 
-      test('re-running 004, 005, 006 and 007 changes nothing and breaks nothing', async () => {
-        await db.exec(m004); await db.exec(m005); await db.exec(m006); await db.exec(m007)
+      test('re-running 004, 005, 006, 007 and 010 changes nothing and breaks nothing', async () => {
+        await db.exec(m004); await db.exec(m005); await db.exec(m006); await db.exec(m007); await db.exec(m010)
         assert.deepEqual(await rows('select * from public.fleet_check_invariants()'), [])
         assert.equal((await rows(`select count(*)::int n from public.fleet_trucks`))[0].n, 3)
       })
@@ -79,6 +80,33 @@ for (const [grants, setup] of [['with automatic grants', AUTO_GRANTS], ['without
         assert.notEqual((await staleKeyApprove()).code, 'STALE_RECOMMENDATION')
         await db.exec(m007)                                             // ... and 007 restores the guard
         assert.equal((await staleKeyApprove()).code, 'STALE_RECOMMENDATION')
+        assert.deepEqual(await rows('select * from public.fleet_check_invariants()'), [])
+      })
+
+      test('the 010 identity rules are live in the full chain; re-running 003 restores the OLD create (which then fails against the new index), re-running 010 puts it back', async () => {
+        const create = async (ref) => {
+          await db.exec('begin')
+          try {
+            await db.exec('set local role service_role')
+            return (await rows(`select public.fleet_create_request('SMART_BIN', 'CHAIN-010', $1, 12.97, 77.6, 'Indiranagar', null, 'OVERFLOWING_BIN', 'MEDIUM', 50, 'PROVIDED', 'INTEGRATION') as r`, [ref]))[0].r
+          } finally { await db.exec('rollback') }
+        }
+        assert.equal((await create('CHAIN-010-C1')).ok, true)
+        await db.exec('begin')
+        try {                                                          // a keyed competing cycle is an explicit conflict (the 010 block is live)
+          await db.exec('set local role service_role')
+          await rows(`select public.fleet_create_request('SMART_BIN', 'CHAIN-010', 'CHAIN-010-C1', 12.97, 77.6, null, null, 'OVERFLOWING_BIN', 'MEDIUM', 50, 'PROVIDED', 'INTEGRATION')`)
+          const conflict = (await rows(`select public.fleet_create_request('SMART_BIN', 'CHAIN-010', 'CHAIN-010-C2', 12.97, 77.6, null, null, 'OVERFLOWING_BIN', 'MEDIUM', 50, 'PROVIDED', 'INTEGRATION') as r`))[0].r
+          assert.equal(conflict.code, 'ACTIVE_REQUEST_EXISTS')
+        } finally { await db.exec('rollback') }
+        const lockedAssistance = async () => (await rows(`select pg_get_functiondef(p.oid) d from pg_proc p where p.proname = 'fleet_create_assistance'`))[0].d.includes('fleet_chain_root(a.request_id), a.request_id')
+        assert.equal(await lockedAssistance(), true, '010 replaces fleet_create_assistance with the lock-first version')
+        await db.exec(m003)                                            // the documented hazard: 003 again puts 003's create back ...
+        await assert.rejects(create('CHAIN-010-C1'), (e) => e.code === '42P10')
+        assert.equal(await lockedAssistance(), false, '... and the unlocked assistance function')
+        await db.exec(m010)                                            // ... and 010 restores both
+        assert.equal(await lockedAssistance(), true)
+        assert.equal((await create('CHAIN-010-C1')).ok, true)
         assert.deepEqual(await rows('select * from public.fleet_check_invariants()'), [])
       })
 

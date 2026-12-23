@@ -9,6 +9,7 @@ ranked candidates and the rejected trucks with reasons. NO_TRUCK_AVAILABLE is an
 does (fleet_approve_assignment, which revalidates everything under locks). The truck quoted to a KEY
 caller is the one a body-less approve reserves (BR-16); a dashboard refresh never changes it.
 """
+import re
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Query, Response
@@ -98,6 +99,32 @@ def _allowed(caller: Caller, source_type: str) -> bool:
     return caller.integration.may_use_source(source_type)
 
 
+_CYCLE_DIGITS = re.compile(r"[0-9]{1,9}")
+
+
+def is_cycle_key(source_id: str, reference: str | None) -> bool:
+    """The finalized collection-cycle key contract: exactly '<source_id>-C<1-9 ASCII digits>' (case and zeros significant).
+    Mirrors migration 010's v_keyed test, which is what makes a retry of a finished cycle a replay instead of a new request."""
+    prefix = f"{source_id}-C"
+    return reference is not None and reference.startswith(prefix) and _CYCLE_DIGITS.fullmatch(reference[len(prefix):]) is not None
+
+
+def _require_bin_identity_and_weight(body: DispatchRequestCreate) -> None:
+    """Phase 6C.2: a SMART_BIN request made with FLEET_MEMBER1_KEY MUST carry its collection-cycle key as `reference` and an explicit
+    `estimated_quantity_kg`: without the key a delayed retry cannot be recognised as a replay, and without the weight a 120 kg category
+    default would silently be reserved for a bin that holds a few kilograms. 422 in the standard validation shape, before any database
+    call. (A weight that is present but out of range was already refused by the request model: 0.01 <= kg <= 2000, two decimals.)"""
+    errors = []
+    if body.reference is None or not is_cycle_key(body.source_id, body.reference):
+        errors.append({"type": "value_error", "loc": ["reference"],
+                       "msg": f"a SMART_BIN request must carry its collection-cycle key as reference: '<source_id>-C<digits>' (1-9 digits), here '{body.source_id}-C<digits>'"})
+    if body.estimated_quantity_kg is None:
+        errors.append({"type": "missing", "loc": ["estimated_quantity_kg"],
+                       "msg": "a SMART_BIN request must carry an explicit estimated_quantity_kg (0.01-2000); no category default is substituted"})
+    if errors:
+        raise RequestValidationError(errors)
+
+
 def _scoped_request(db, caller: Caller, request_id: str) -> dict:
     row = repo.get_request_by_public_id(db, request_id)
     if caller.kind == "INTEGRATION" and not caller.integration.may_use_source(row["source_type"]):
@@ -118,6 +145,8 @@ def create_request(response: Response, payload: dict[str, Any] = Body(...), call
         raise RequestValidationError(error.errors(include_url=False, include_context=False)) from None
     if not _allowed(caller, body.source):
         raise FleetError(403, "SOURCE_NOT_ALLOWED", "This caller may not create requests for this source")
+    if caller.kind == "INTEGRATION" and body.source == "SMART_BIN":
+        _require_bin_identity_and_weight(body)             # Member 1's key only: staff and every other source keep their behaviour
 
     provided = body.estimated_quantity_kg
     _, actor_kind = _actor(caller)
@@ -158,7 +187,7 @@ def list_requests(source: str | None = Query(None, max_length=20), source_id: st
         query = query.eq("status", status)
     if caller.kind == "INTEGRATION":
         query = query.in_("source_type", sorted(caller.integration.allowed_sources))
-    rows = query.order("created_at", desc=True).range(offset, offset + limit - 1).execute().data or []
+    rows = query.order("created_at", desc=True).order("id").range(offset, offset + limit - 1).execute().data or []
     return repo.request_details(db, rows)
 
 

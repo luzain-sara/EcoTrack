@@ -1,0 +1,263 @@
+"""Pure rules of the SMART_BIN collection cycle: no database, no HTTP, no clock. Unit-tested directly.
+
+The vocabulary (docs/SMART_BIN_DISPATCH_PROPOSAL.md, approved by Luzain):
+
+  weight utilisation   NET waste weight / the bin's operational waste capacity (capacity_kg), as a percentage. The load cell's
+                       rated_kg is a hardware limit and is NOT the denominator. Without capacity_kg the weight signal cannot be
+                       turned into a percentage and is never guessed.
+  fill level           from the ultrasonic distance (or a percentage the device computed). Optional: a weight-only bin works.
+  collection threshold a signal at or above this triggers a cycle (default 90 % for each signal).
+  re-arm threshold     a signal must fall BELOW this before a new automatic cycle may start (default 70 %).
+  fresh                a value is used only while it is newer than the bin's offline window; an old value never triggers anything.
+"""
+import hashlib
+from dataclasses import dataclass
+from datetime import datetime
+
+from app.smartbins import clock
+
+# Member 2: estimated_quantity_kg is gt 0 and le 2000 and is stored numeric(9,2) (a value below 0.005 would round to 0.00 and violate
+# the column check), so the smallest quantity we can send is 0.01.
+MIN_ESTIMATE_KG = 0.01
+MAX_ESTIMATE_KG = 2000.0
+CATEGORY = "OVERFLOWING_BIN"        # one of the fleet's waste categories (a full bin is the documented SMART_BIN case)
+
+OPEN_STATES = ("AWAITING_WEIGHT", "PENDING_SEND", "ACTIVE", "FAILED")
+CLOSED_STATES = ("COLLECTED", "CANCELLED")
+
+
+@dataclass(frozen=True)
+class Signals:
+    """The current, usable (valid AND fresh) signals of a bin."""
+    weight_kg: float | None
+    weight_percent: float | None       # None when there is no capacity_kg
+    weight_at: datetime | None
+    fill_percent: int | None
+    fill_at: datetime | None
+
+
+@dataclass(frozen=True)
+class Crossing:
+    source: str                        # WEIGHT | FILL | WEIGHT_AND_FILL
+    weight_kg: float | None
+    weight_percent: float | None
+    fill_percent: int | None
+    signals: Signals
+
+
+def is_fresh(moment, now: datetime, window_seconds: int) -> bool:
+    """True when `moment` is not older than the window. A moment a little in the future (device clock within tolerance) is fresh."""
+    parsed = moment if isinstance(moment, datetime) else clock.parse(moment)
+    return parsed is not None and (now - parsed).total_seconds() <= window_seconds
+
+
+def signals(bin_row: dict, now: datetime) -> Signals:
+    window = bin_row["offline_after_seconds"]
+    weight, weight_at = None, None
+    raw = bin_row.get("last_weight_kg")
+    if raw is not None and is_fresh(bin_row.get("last_weight_at"), now, window):
+        weight, weight_at = float(raw), clock.parse(bin_row.get("last_weight_at"))
+    percent = None
+    capacity = bin_row.get("capacity_kg")
+    if weight is not None and capacity not in (None, 0) and float(capacity) > 0:
+        percent = round(weight / float(capacity) * 100, 2)
+    fill, fill_at = None, None
+    if bin_row.get("last_fill_percent") is not None and is_fresh(bin_row.get("last_fill_at"), now, window):
+        fill, fill_at = int(bin_row["last_fill_percent"]), clock.parse(bin_row.get("last_fill_at"))
+    return Signals(weight, percent, weight_at, fill, fill_at)
+
+
+def crossing(bin_row: dict, now: datetime) -> Crossing | None:
+    """The bin's collection threshold has been reached by a fresh valid signal (weight, fill level, or both)."""
+    sig = signals(bin_row, now)
+    weight_hit = sig.weight_percent is not None and sig.weight_percent >= bin_row["collect_weight_percent"]
+    fill_hit = sig.fill_percent is not None and sig.fill_percent >= bin_row["collect_fill_percent"]
+    if not (weight_hit or fill_hit):
+        return None
+    source = "WEIGHT_AND_FILL" if weight_hit and fill_hit else ("WEIGHT" if weight_hit else "FILL")
+    return Crossing(source, sig.weight_kg, sig.weight_percent, sig.fill_percent, sig)
+
+
+def estimate_kg(weight) -> float | None:
+    """The quantity to send: the latest valid NET waste weight, rounded to the 2 decimals the fleet stores, or None when there is
+    no usable weight. Never a capacity, never a default, never invented."""
+    if weight is None:
+        return None
+    rounded = round(float(weight), 2)
+    if rounded < MIN_ESTIMATE_KG or rounded > MAX_ESTIMATE_KG:
+        return None
+    return rounded
+
+
+def estimate_problem(weight) -> str:
+    """Why `estimate_kg` is None, in words an official can act on."""
+    if weight is None:
+        return "No valid weight reading is available. A fill-level reading alone cannot tell the fleet how many kilograms to collect."
+    if round(float(weight), 2) < MIN_ESTIMATE_KG:
+        return ("The load cell reads about 0 kg while another signal says the bin is full. Check the load cell, its tare and its wiring "
+                "before requesting a truck.")
+    return f"The reported weight is above the fleet service's limit of {MAX_ESTIMATE_KG:g} kg."
+
+
+def priority_for(crossing_: Crossing) -> str:
+    """MEDIUM at the collection threshold, HIGH once a signal reads at or over 100 %. Only a hint: Member 2 decides everything else."""
+    over = (crossing_.weight_percent or 0) >= 100 or (crossing_.fill_percent or 0) >= 100
+    return "HIGH" if over else "MEDIUM"
+
+
+def build_payload(bin_row: dict, cycle_key: str, kg: float, priority: str) -> dict:
+    """The body of POST /api/dispatch/requests. Built once, stored, and re-sent unchanged on every retry."""
+    payload = {"source": "SMART_BIN", "source_id": bin_row["bin_id"], "reference": cycle_key,
+               "latitude": float(bin_row["latitude"]), "longitude": float(bin_row["longitude"]),
+               "category": CATEGORY, "priority": priority, "estimated_quantity_kg": kg}
+    if bin_row.get("area"):
+        payload["area"] = bin_row["area"]
+    if bin_row.get("address"):
+        payload["address"] = bin_row["address"]
+    return payload
+
+
+def config_warnings(bin_row: dict) -> list[str]:
+    """Settings that are accepted but mean the weight trigger cannot work. Shown to officials; they never block a registration."""
+    warnings = []
+    capacity, rated = bin_row.get("capacity_kg"), bin_row.get("rated_kg")
+    if not capacity:
+        warnings.append("No waste capacity (capacity_kg) is set, so the weight signal cannot be turned into a percentage and cannot trigger a collection. "
+                        "Collection can still be triggered by the fill level.")
+    elif rated is not None:
+        tare = float(bin_row.get("tare_kg") or 0)
+        reachable = float(capacity) * bin_row.get("collect_weight_percent", 90) / 100
+        if reachable + tare > float(rated):
+            warnings.append(f"At {bin_row.get('collect_weight_percent', 90)} % of the {float(capacity):g} kg waste capacity the load cell would carry "
+                            f"{reachable + tare:g} kg including the {tare:g} kg tare, above its {float(rated):g} kg rating. Such a reading is rejected as a sensor "
+                            "fault, so the weight trigger can never fire. Lower capacity_kg or use a higher-rated load cell.")
+    return warnings
+
+
+def cycle_key(bin_id: str, number: int) -> str:
+    return f"{bin_id}-C{number}"
+
+
+def rearmed(bin_row: dict, now: datetime) -> bool:
+    """Fresh valid readings confirm the bin dropped below its re-arm thresholds. Every signal that can be judged must be below; at
+    least one must be judgeable (a silent or broken sensor can never re-arm a bin)."""
+    sig = signals(bin_row, now)
+    judged = []
+    if sig.weight_percent is not None:
+        judged.append(sig.weight_percent < bin_row["rearm_weight_percent"])
+    if sig.fill_percent is not None:
+        judged.append(sig.fill_percent < bin_row["rearm_fill_percent"])
+    return bool(judged) and all(judged)
+
+
+def still_full(bin_row: dict, now: datetime, collected_at: datetime, grace_seconds: int) -> bool:
+    """After the cycle closed as COLLECTED and the grace period passed, a fresh valid reading is again at/over the threshold."""
+    hit = crossing(bin_row, now)
+    if hit is None:
+        return False
+    newest = max((m for m in (hit.signals.weight_at, hit.signals.fill_at) if m is not None), default=None)
+    return newest is not None and (newest - collected_at).total_seconds() >= grace_seconds
+
+
+def disagreement(bin_row: dict, now: datetime, points: int) -> bool:
+    """Weight and fill level are both fresh and further apart than `points` percentage points. Informational: it never blocks a trigger."""
+    sig = signals(bin_row, now)
+    return sig.weight_percent is not None and sig.fill_percent is not None and abs(sig.weight_percent - sig.fill_percent) > points
+
+
+def backoff_seconds(attempts_made: int, base: int, cap: int) -> int:
+    """Delay before the next send after `attempts_made` attempts: base, 2*base, 4*base ... capped. No random jitter, so it is testable."""
+    return int(min(cap, base * (2 ** max(0, attempts_made - 1))))
+
+
+def poll_backoff_seconds(failures: int, interval: int, cap: int) -> int:
+    return int(min(cap, interval * (2 ** max(0, failures))))
+
+
+def utilisation(bin_row: dict, now: datetime) -> dict:
+    """What the dashboard shows for the two signals, with their freshness."""
+    sig = signals(bin_row, now)
+    return {"weight_percent": sig.weight_percent, "fill_percent": sig.fill_percent,
+            "weight_fresh": sig.weight_kg is not None, "fill_fresh": sig.fill_percent is not None,
+            "weight_capacity_known": bool(bin_row.get("capacity_kg"))}
+
+
+def digest(payload: dict) -> str:
+    """Short fingerprint of a frozen payload (tests and logs compare payloads without printing them)."""
+    import json
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:12]
+
+
+# ---------------------------------------------------------------- words for officials
+STAGE_LABELS = {
+    "AWAITING_WEIGHT": "Waiting for a weight reading",
+    "WAITING_TO_SEND": "Waiting to be sent to the fleet",
+    "RETRYING": "Sending to the fleet is being retried",
+    "SEND_FAILED": "Could not be sent to the fleet",
+    "INTEGRATION_OFF": "Dispatch integration is switched off",
+    "RECOMMENDING": "Fleet is preparing a recommendation",
+    "NO_TRUCK": "No truck available",
+    "PENDING_APPROVAL": "Waiting for a fleet officer to approve a truck",
+    "ASSIGNED": "Truck assigned",
+    "EN_ROUTE": "Truck on its way",
+    "COLLECTED": "Collected",
+    "CANCELLED": "Cancelled",
+}
+
+
+def stage(cycle: dict, enabled: bool) -> str:
+    state = cycle["state"]
+    if state == "AWAITING_WEIGHT":
+        return "AWAITING_WEIGHT"
+    if state == "FAILED":
+        return "SEND_FAILED"
+    if state == "PENDING_SEND":
+        if not enabled:
+            return "INTEGRATION_OFF"
+        return "RETRYING" if cycle.get("attempts") else "WAITING_TO_SEND"
+    if state in CLOSED_STATES:
+        return state
+    status, assignment = cycle.get("fleet_status"), cycle.get("fleet_assignment_status")
+    if status == "IN_PROGRESS" or assignment in ("EN_ROUTE", "ARRIVED"):
+        return "EN_ROUTE"
+    if status == "NO_TRUCK_AVAILABLE":
+        return "NO_TRUCK"
+    if status == "PENDING_APPROVAL":
+        return "PENDING_APPROVAL"
+    if status == "ASSIGNED":
+        return "ASSIGNED"
+    return "RECOMMENDING"
+
+
+def message(cycle: dict, stage_: str, bin_row: dict | None = None) -> str:
+    """One plain sentence that tells an official what is happening and, when it needs them, what to do."""
+    error = cycle.get("last_error_message")
+    if stage_ == "AWAITING_WEIGHT":
+        return (error or "The bin reached its collection threshold on the fill level, but no valid weight is available, so no request has been "
+                         "sent. It will be sent as soon as a valid weight arrives. If this bin has no load cell, enter the quantity yourself.")
+    if stage_ == "WAITING_TO_SEND":
+        return "The request is saved and will be sent to the fleet service in a moment."
+    if stage_ == "INTEGRATION_OFF":
+        return "The fleet dispatch integration is switched off on this server. The request is saved and will be sent when it is switched on."
+    if stage_ == "RETRYING":
+        return (error or "The fleet service did not answer.") + " The same request will be retried automatically."
+    if stage_ == "SEND_FAILED":
+        return (error or "The request could not be sent.") + " Fix the cause, then press Retry."
+    if stage_ == "RECOMMENDING":
+        return "The fleet service has the request and is preparing a truck recommendation."
+    if stage_ == "NO_TRUCK":
+        return "The fleet service has no truck that can take this collection right now. A fleet officer has been shown the request; no truck is reserved."
+    if stage_ == "PENDING_APPROVAL":
+        return "A truck is recommended. A fleet officer must approve it in the fleet dashboard; nothing is assigned automatically."
+    if stage_ == "ASSIGNED":
+        return "A truck is assigned and has not started yet." + (" The assignment changed %d time(s)." % cycle["truck_changes"] if cycle.get("truck_changes") else "")
+    if stage_ == "EN_ROUTE":
+        return "The truck is on its way to the bin or is at the bin."
+    if stage_ == "COLLECTED":
+        if cycle.get("still_full_at"):
+            return ("The fleet reports the waste collected, but the bin still reports full. Check whether the truck left waste behind "
+                    "or the sensor needs attention; no new request is created automatically until the bin has been seen below its re-arm level.")
+        return "The fleet reports this collection as done."
+    if stage_ == "CANCELLED":
+        return "This request was cancelled. No new request is created automatically until the bin has been seen below its re-arm level."
+    return ""

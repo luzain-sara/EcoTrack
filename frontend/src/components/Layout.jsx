@@ -10,7 +10,7 @@ function linksFor(profile) {
       ['/incidents', 'Incidents']]
   }
   if (profile.role === 'admin') {
-    const links = [['/admin/complaints', 'Complaint review'], ['/fleet', 'Fleet']]
+    const links = [['/admin/complaints', 'Complaint review'], ['/fleet', 'Fleet'], ['/municipal', 'Municipal']]
     if (profile.is_incident_officer) links.push(['/admin/incidents', 'Serious incidents'])
     return links
   }
@@ -54,6 +54,8 @@ function useUnreadCount(userId) {
 export default function Layout() {
   const { profile, logout } = useAuth()
   const unread = useUnreadCount(profile.id)
+  // the municipal dashboard has its own sidebar and wide tables: give it the full width under the same header
+  const wide = useLocation().pathname.startsWith('/municipal')
 
   async function handleLogout() {
     await logout()
@@ -91,7 +93,7 @@ export default function Layout() {
           ))}
         </nav>
       </header>
-      <main className="mx-auto max-w-5xl px-4 py-5">
+      <main className={wide ? 'w-full' : 'mx-auto max-w-5xl px-4 py-5'}>
         <Outlet />
       </main>
       <footer className="px-4 pb-6 text-center text-xs text-slate-400">

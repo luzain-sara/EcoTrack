@@ -2,6 +2,6 @@
   "name": "smartwaste-db-tests",
   "private": true,
   "type": "module",
-  "scripts": { "test": "node --liftoff-only --test migration.test.mjs dispatch_sync.test.mjs fleet.test.mjs fleet_ops.test.mjs fleet_engine.test.mjs fleet_guard.test.mjs fleet_withdraw.test.mjs fleet_recovery.test.mjs fleet_smart_bin.test.mjs fleet_chain.test.mjs" },
+  "scripts": { "test": "node --liftoff-only --test migration.test.mjs dispatch_sync.test.mjs fleet.test.mjs fleet_ops.test.mjs fleet_engine.test.mjs fleet_guard.test.mjs fleet_withdraw.test.mjs fleet_recovery.test.mjs fleet_smart_bin.test.mjs fleet_smart_bin_followups.test.mjs fleet_smart_bin_010.test.mjs fleet_chain.test.mjs smart_bins.test.mjs smart_bin_dispatch.test.mjs" },
   "devDependencies": { "@electric-sql/pglite": "^0.3.0" }
 }

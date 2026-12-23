@@ -1,7 +1,8 @@
+import { lazy, Suspense } from 'react'
 import { BrowserRouter, Link, Navigate, Route, Routes } from 'react-router-dom'
 import Layout from './components/Layout'
 import ProtectedRoute from './components/ProtectedRoute'
-import { Alert, Empty } from './components/ui'
+import { Alert, Empty, Spinner } from './components/ui'
 import AuthProvider from './context/AuthProvider'
 import { useAuth } from './context/auth'
 import { isConfigured } from './lib/supabase'
@@ -22,6 +23,10 @@ import NewComplaint from './pages/citizen/NewComplaint'
 import ReportIncident from './pages/citizen/ReportIncident'
 import Notifications from './pages/Notifications'
 import Profile from './pages/Profile'
+
+// Member 1's municipal dashboard: loaded only when an admin opens /municipal (it brings charts, icons and,
+// further on, Leaflet, none of which the other pages need)
+const MunicipalDashboard = lazy(() => import('./pages/municipal/MunicipalDashboard'))
 
 /** "/" shows something different for each role. */
 function Home() {
@@ -64,6 +69,10 @@ export function AppRoutes() {
           {/* Member 2: fleet module (placeholders until Phases 4-5) */}
           <Route element={<ProtectedRoute roles={['admin']} />}>
             <Route path="/fleet" element={<FleetDashboard />} />
+          </Route>
+          {/* Member 1: municipal dashboard (admin only) */}
+          <Route element={<ProtectedRoute roles={['admin']} />}>
+            <Route path="/municipal" element={<Suspense fallback={<Spinner text="Loading the municipal dashboard…" />}><MunicipalDashboard /></Suspense>} />
           </Route>
           <Route element={<ProtectedRoute roles={['driver']} />}>
             <Route path="/driver" element={<DriverHome />} />

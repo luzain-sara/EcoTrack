@@ -142,7 +142,7 @@ def test_member3_create_payload_is_accepted_and_no_eligible_truck_is_an_explicit
 
 def test_a_provided_estimate_is_used_and_labelled(client, sdb):
     sdb.script("fleet_create_request", {"ok": True, "is_new": True, "request": request_json(estimated_kg=75, estimated_kg_source="PROVIDED")})
-    client.post("/api/dispatch/requests", json=member3_create_payload(source="SMART_BIN", estimated_quantity_kg=75), headers=key(M1_KEY))
+    client.post("/api/dispatch/requests", json=member3_create_payload(source="SMART_BIN", source_id="bin-1", reference="bin-1-C1", estimated_quantity_kg=75), headers=key(M1_KEY))
     sent = sdb.last("fleet_create_request")
     assert (sent["p_estimated_kg"], sent["p_estimated_kg_source"]) == (75, "PROVIDED")
 

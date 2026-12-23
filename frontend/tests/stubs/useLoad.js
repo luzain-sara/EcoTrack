@@ -31,6 +31,9 @@ function sample(url) {
   if (url.startsWith('/admin/complaints')) return { items: [complaint], total: 1 }
   if (url.startsWith('/incidents/my') || url.startsWith('/admin/incidents')) return [incident]
   if (url.startsWith('/incidents/')) return incidentDetail
+  if (url.startsWith('/smart-bins/analytics')) {
+    return globalThis.__BINS_ANALYTICS || { window_days: 7, sampled: false, summary: { bins_total: 0, bins_online: 0, bins_offline: 0, bins_no_data: 0, critical: 0, warning: 0, normal: 0, open_alerts: 0, average_fill_percent: null, collections_detected: 0 }, bins: [], daily: [] }
+  }
   if (url.startsWith('/notifications')) {
     return { unread_count: 1, items: [{ id: 'x', title: 'Complaint verified', message: 'm', is_read: false, created_at: when }] }
   }

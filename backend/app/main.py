@@ -9,6 +9,7 @@ from storage3.exceptions import StorageApiError
 
 from app.config import get_settings
 from app.fleet import register as register_fleet
+from app.smartbins import register as register_smartbins
 from app.routers import admin_complaints, complaints, incidents, integrations, notifications, users
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,10 @@ for module in (users, complaints, admin_complaints, incidents, notifications, in
 
 # Member 2 (fleet / dispatch): one additive hook, see app/fleet/__init__.py
 register_fleet(app)
+
+# Member 1 (smart bins, telemetry, alerts): one additive hook, see app/smartbins/__init__.py.
+# GET /api/bins/{bin_id} is NOT mounted here: it runs in the separate bin service (app/smartbins/service_app.py).
+register_smartbins(app)
 
 
 @app.get("/")

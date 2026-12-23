@@ -20,6 +20,7 @@ MIGRATION = MIGRATIONS / "003_member2_fleet_operations.sql"
 MIGRATION_004 = MIGRATIONS / "004_member2_dispatch_engine.sql"
 MIGRATION_006 = MIGRATIONS / "006_member2_cancel_guard.sql"
 MIGRATION_007 = MIGRATIONS / "007_member2_quote_guard_and_callback_recovery.sql"
+MIGRATION_010 = MIGRATIONS / "010_member2_smart_bin_request_identity.sql"
 
 
 def sql_signatures() -> dict[str, tuple[str, ...]]:

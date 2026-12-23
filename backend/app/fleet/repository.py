@@ -106,15 +106,77 @@ def request_view(row: dict) -> dict:
     }
 
 
+FOLLOW_UP_MAX_DEPTH = 50          # the same cap fleet_chain_root uses; a real chain is 1-3 deep
+_FINISHED = ("COLLECTED", "CANCELLED")
+_IN_BATCH = 100
+_FOLLOW_UP_PAGE = 100
+
+
+def follow_up_counts(db, rows: list[dict]) -> dict[str, dict[str, int]]:
+    """Counts of the follow-up requests (the whole descendant chain) of each request, by internal id. COUNTS ONLY: a child's id,
+    source and details are never returned, so a source-scoped key learns nothing it may not read.
+
+    A follow-up is a request whose parent_request_id leads back to this request: the DRIVER_ASSISTANCE leftover a partial
+    collection creates, its own leftover, an EXTRA_WASTE / TRUCK_FULL assistance request while the parent is still being served.
+      open_follow_ups       descendants (any depth) not yet COLLECTED or CANCELLED: waste is still owed or on its way
+      cancelled_follow_ups  descendants (any depth) that an official CANCELLED: that leftover will not be collected by the fleet
+    The walk passes through finished intermediate requests (a CANCELLED child's own children still count). One query per level for
+    ALL requests of the page (no N+1), paginated children, a visited set, and the 50-level cap.
+    Incomplete or looping chains fail closed instead of returning a misleading zero."""
+    counts = {r["id"]: {"open_follow_ups": 0, "cancelled_follow_ups": 0} for r in rows}
+    # (request id, the listed request whose chain it belongs to). A listed request may also be the child of another listed one, so
+    # each listed request keeps its own visited set: the page's order and contents never change a request's counts.
+    frontier = {(r["id"], r["id"]) for r in rows}
+    seen = set(frontier)
+    for depth in range(FOLLOW_UP_MAX_DEPTH + 1):
+        if not frontier:
+            break
+        tops_of: dict[str, list[str]] = {}
+        for node, top in frontier:
+            tops_of.setdefault(node, []).append(top)
+        ids = sorted(tops_of)
+        found: list[dict] = []
+        for i in range(0, len(ids), _IN_BATCH):
+            offset = 0
+            while True:
+                page = (db.table("fleet_collection_requests").select("id, parent_request_id, status")
+                        .in_("parent_request_id", ids[i:i + _IN_BATCH]).order("id")
+                        .range(offset, offset + _FOLLOW_UP_PAGE - 1).execute().data or [])
+                if not page:
+                    break
+                found += page
+                offset += len(page)
+        if found and depth == FOLLOW_UP_MAX_DEPTH:
+            raise FleetError(409, "FOLLOW_UP_OPEN", "The follow-up chain exceeds the supported depth",
+                             {"reason": "CHAIN_TOO_DEEP"})
+        frontier = set()
+        for child in found:
+            for top in tops_of.get(child["parent_request_id"], []):
+                if (child["id"], top) in seen:
+                    raise FleetError(409, "FOLLOW_UP_OPEN", "The follow-up chain contains a parent loop",
+                                     {"reason": "CHAIN_MALFORMED"})
+                seen.add((child["id"], top))
+                frontier.add((child["id"], top))
+                if child["status"] == "CANCELLED":
+                    counts[top]["cancelled_follow_ups"] += 1
+                elif child["status"] not in _FINISHED:
+                    counts[top]["open_follow_ups"] += 1
+    return counts
+
+
 def request_details(db, rows: list[dict]) -> list[dict]:
     """`request_view` plus the reconciliation fields Member 3 reads (additive, Phase 6A), batched (no N+1):
       truck_id           truck of the CURRENT assignment (the active one; else the most recent one), null if never assigned
       assignment_status  that assignment's status (ASSIGNED/ACCEPTED/EN_ROUTE/ARRIVED/COMPLETED/CANCELLED/DECLINED), null if none
       cancelled_at       when the REQUEST was cancelled (status CANCELLED only), from the audit trail; null otherwise
+      collected_at       (Phase 6C.2) when this request's own collection finished: completed_at of its COMPLETED assignment, only while
+                         status is COLLECTED; null otherwise (the leftover chain is NOT included)
+      open_follow_ups / cancelled_follow_ups   counts over the whole follow-up chain (Phase 6C.2, see follow_up_counts)
     A reassignment shows up as a new truck_id, an officer cancelling an assignment as assignment_status CANCELLED
     while the request goes back to OPEN / PENDING_APPROVAL."""
     if not rows:
         return []
+    follow_ups = follow_up_counts(db, rows)
     ids = sorted({r["id"] for r in rows})
     by_request: dict[str, list[dict]] = {}
     for a in (db.table("fleet_assignments").select("*").in_("request_id", ids).order("assigned_at", desc=True)
@@ -137,10 +199,12 @@ def request_details(db, rows: list[dict]) -> list[dict]:
     for r in rows:
         mine = by_request.get(r["id"], [])
         current = next((a for a in mine if a["status"] in ACTIVE_ASSIGNMENT_STATUSES), mine[0] if mine else None)
+        done = [str(a["completed_at"]) for a in mine if a["status"] == "COMPLETED" and a.get("completed_at")]
         out.append({**request_view(r),
+                    "collected_at": max(done) if r["status"] == "COLLECTED" and done else None,
                     "truck_id": trucks.get(current["truck_id"]) if current else None,
                     "assignment_status": current["status"] if current else None,
-                    "cancelled_at": cancelled_at.get(r["id"])})
+                    "cancelled_at": cancelled_at.get(r["id"]), **follow_ups[r["id"]]})
     return out
 
 

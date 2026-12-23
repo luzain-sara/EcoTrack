@@ -1,0 +1,301 @@
+"""Collection cycles: the durable record of one "this bin needs emptying" episode (migration 009).
+
+Everything here is database work with no HTTP. Telemetry ingestion calls `on_reading` after it has stored a reading; it opens,
+completes or re-arms cycles but NEVER talks to the fleet service, so a fleet outage cannot slow or fail telemetry. The sender and
+the poller (dispatcher.py) take over from the rows written here.
+
+Rules this module guarantees (each has a test):
+  * one open cycle per bin: concurrent threshold crossings race on a database unique index, the loser adopts the winner's cycle;
+  * a cycle is created only from a FRESH valid reading, and only when the bin is armed (no previous cycle, or the previous one closed
+    and the bin was seen below its re-arm thresholds since);
+  * the quantity is the latest valid NET waste weight; a fill-only trigger waits (AWAITING_WEIGHT) instead of inventing a number;
+  * the payload is built once and frozen (the database refuses to change it);
+  * nothing here cancels, approves or reserves anything.
+"""
+import logging
+from datetime import datetime
+
+from postgrest.exceptions import APIError
+
+from app.smartbins import clock
+from app.smartbins import collection as rules
+from app.smartbins.errors import BinError
+from app.smartbins.settings import get_bin_settings
+
+log = logging.getLogger("smartbins.cycles")
+
+TABLE = "smart_bin_collection_cycles"
+
+
+# ---------------------------------------------------------------- small database helpers
+def _bin(db, bin_uuid: str) -> dict | None:
+    rows = db.table("smart_bins").select("*").eq("id", bin_uuid).limit(1).execute().data
+    return rows[0] if rows else None
+
+
+def get(db, cycle_id: str) -> dict | None:
+    rows = db.table(TABLE).select("*").eq("id", cycle_id).limit(1).execute().data
+    return rows[0] if rows else None
+
+
+def latest_cycle(db, bin_uuid: str) -> dict | None:
+    rows = db.table(TABLE).select("*").eq("bin_id", bin_uuid).order("cycle_no", desc=True).limit(1).execute().data
+    return rows[0] if rows else None
+
+
+def open_cycle(db, bin_uuid: str) -> dict | None:
+    rows = db.table(TABLE).select("*").eq("bin_id", bin_uuid).is_("closed_at", "null").limit(1).execute().data
+    return rows[0] if rows else None
+
+
+def history(db, bin_uuid: str, limit: int = 10) -> list[dict]:
+    return db.table(TABLE).select("*").eq("bin_id", bin_uuid).order("cycle_no", desc=True).limit(limit).execute().data or []
+
+
+def update(db, cycle_id: str, changes: dict, where: dict | None = None) -> dict | None:
+    """One conditional UPDATE. `where` values are matched with `=` (None means IS NULL). Returns the new row, or None when the
+    condition no longer held (somebody else changed the row first). Atomic in the database: this is the only way cycles are written."""
+    query = db.table(TABLE).update(changes).eq("id", cycle_id)
+    for column, value in (where or {}).items():
+        query = query.is_(column, "null") if value is None else query.eq(column, value)
+    rows = query.execute().data
+    return rows[0] if rows else None
+
+
+def _is_unique_violation(error: APIError) -> bool:
+    return str(getattr(error, "code", "")) == "23505"
+
+
+# ---------------------------------------------------------------- creating cycles
+def _new_row(bin_row: dict, number: int, now: datetime, *, source: str, hit: rules.Crossing | None, kg: float | None,
+             estimate_source: str | None, priority: str, problem: str | None) -> dict:
+    key = rules.cycle_key(bin_row["bin_id"], number)
+    row = {
+        "bin_id": bin_row["id"], "cycle_no": number, "cycle_key": key, "trigger_source": source, "triggered_at": clock.iso(now),
+        "trigger_weight_kg": hit.weight_kg if hit else None, "trigger_weight_percent": hit.weight_percent if hit else None,
+        "trigger_fill_percent": hit.fill_percent if hit else None,
+        "estimated_kg": None, "estimate_source": None, "payload": None, "payload_frozen_at": None,
+        "attempts": 0, "next_attempt_at": None, "last_attempt_at": None, "send_uncertain": False, "claim_token": None, "claim_until": None,
+        "last_error_code": None, "last_error_message": None, "last_http_status": None,
+        "fleet_request_id": None, "fleet_status": None, "fleet_truck_id": None, "fleet_assignment_status": None, "truck_changes": 0,
+        "last_polled_at": None, "next_poll_at": None, "poll_failures": 0,
+        "cancel_state": "NONE", "cancel_reason": None, "cancel_requested_by": None, "cancel_requested_at": None, "cancel_error_code": None,
+        "collected_at": None, "cancelled_at": None, "closed_at": None, "rearmed_at": None, "still_full_at": None,
+        "updated_at": clock.iso(now),
+    }
+    if kg is None:
+        row |= {"state": "AWAITING_WEIGHT", "last_error_code": "NO_VALID_WEIGHT", "last_error_message": problem}
+    else:
+        row |= {"state": "PENDING_SEND", "estimated_kg": kg, "estimate_source": estimate_source,
+                "payload": rules.build_payload(bin_row, key, kg, priority), "payload_frozen_at": clock.iso(now),
+                "next_attempt_at": clock.iso(now)}
+    return row
+
+
+def _create(db, bin_row: dict, now: datetime, *, source: str, hit: rules.Crossing | None, kg: float | None, estimate_source: str | None,
+            priority: str, problem: str | None) -> tuple[dict, bool]:
+    """Insert the next cycle. Returns (cycle, created). If another request opened one first, that cycle is returned with created=False."""
+    for _ in range(4):
+        existing = open_cycle(db, bin_row["id"])
+        if existing:
+            return existing, False
+        latest = latest_cycle(db, bin_row["id"])
+        number = (latest["cycle_no"] + 1) if latest else 1
+        row = _new_row(bin_row, number, now, source=source, hit=hit, kg=kg, estimate_source=estimate_source, priority=priority, problem=problem)
+        try:
+            return db.table(TABLE).insert(row).execute().data[0], True
+        except APIError as error:
+            if not _is_unique_violation(error):
+                raise
+            # either another request opened a cycle (adopted on the next loop) or took this number (retried with the next)
+    existing = open_cycle(db, bin_row["id"])
+    if existing:
+        return existing, False
+    raise BinError(503, "CYCLE_CONTENTION", "Could not open a collection cycle because of repeated concurrent updates; try again")
+
+
+def on_reading(db, bin_uuid: str, now: datetime) -> dict | None:
+    """Called by ingestion after a reading moved the bin's latest state. Returns a small summary (used by tests and logs)."""
+    bin_row = _bin(db, bin_uuid)
+    if bin_row is None or not bin_row["is_active"]:
+        return None
+    latest = latest_cycle(db, bin_row["id"])
+    if latest is not None and latest["closed_at"] is None:
+        if latest["state"] == "AWAITING_WEIGHT":
+            latest = _try_freeze(db, bin_row, latest, now) or latest
+        return {"action": "open_cycle", "cycle_id": latest["id"], "state": latest["state"]}
+    if latest is not None:
+        latest = _close_out(db, bin_row, latest, now)
+        if latest["rearmed_at"] is None:
+            return {"action": "not_rearmed", "cycle_id": latest["id"]}
+    hit = rules.crossing(bin_row, now)
+    if hit is None:
+        return None
+    kg = rules.estimate_kg(hit.weight_kg)
+    cycle, created = _create(db, bin_row, now, source=hit.source, hit=hit, kg=kg, estimate_source="SENSOR_NET_WEIGHT" if kg is not None else None,
+                             priority=rules.priority_for(hit), problem=None if kg is not None else rules.estimate_problem(hit.weight_kg))
+    return {"action": "created" if created else "adopted", "cycle_id": cycle["id"], "state": cycle["state"]}
+
+
+def _close_out(db, bin_row: dict, closed: dict, now: datetime) -> dict:
+    """Bookkeeping on the newest closed cycle: re-arm it once the bin is seen empty, flag a collection after which the bin reads full."""
+    cfg = get_bin_settings()
+    if closed["rearmed_at"] is None and rules.rearmed(bin_row, now):
+        done = update(db, closed["id"], {"rearmed_at": clock.iso(now)}, {"rearmed_at": None})
+        return done or get(db, closed["id"]) or closed
+    if closed["state"] == "COLLECTED" and closed["still_full_at"] is None and closed["rearmed_at"] is None:
+        collected_at = clock.parse(closed["collected_at"])
+        if collected_at and rules.still_full(bin_row, now, collected_at, cfg.bin_still_full_grace_seconds):
+            done = update(db, closed["id"], {"still_full_at": clock.iso(now)}, {"still_full_at": None})
+            return done or get(db, closed["id"]) or closed
+    return closed
+
+
+def evaluate_closed(db, cycle: dict, now: datetime) -> dict:
+    """Run the re-arm / still-full bookkeeping for a cycle that just closed (the poller calls this)."""
+    bin_row = _bin(db, cycle["bin_id"])
+    return _close_out(db, bin_row, cycle, now) if bin_row else cycle
+
+
+def _try_freeze(db, bin_row: dict, cycle: dict, now: datetime) -> dict | None:
+    """A cycle that triggered on the fill level waits for a weight. When a valid fresh weight is available, build and freeze the payload
+    (exactly once: the update is conditional on the cycle still waiting)."""
+    sig = rules.signals(bin_row, now)
+    kg = rules.estimate_kg(sig.weight_kg)
+    if kg is None:
+        problem = rules.estimate_problem(sig.weight_kg)
+        if cycle.get("last_error_message") != problem:
+            return update(db, cycle["id"], {"last_error_message": problem, "updated_at": clock.iso(now)}, {"state": "AWAITING_WEIGHT"})
+        return None
+    if rules.rearmed(bin_row, now):
+        text = ("A valid weight arrived, but the bin now reads below its re-arm level, so it looks emptied. No request was sent. "
+                "Cancel this collection if it is no longer needed.")
+        if cycle.get("last_error_message") != text:
+            return update(db, cycle["id"], {"last_error_message": text, "updated_at": clock.iso(now)}, {"state": "AWAITING_WEIGHT"})
+        return None
+    return _freeze(db, bin_row, cycle, kg, "SENSOR_NET_WEIGHT", rules.priority_for(rules.crossing(bin_row, now)) if rules.crossing(bin_row, now) else "MEDIUM", now)
+
+
+def _freeze(db, bin_row: dict, cycle: dict, kg: float, estimate_source: str, priority: str, now: datetime) -> dict | None:
+    return update(db, cycle["id"], {
+        "state": "PENDING_SEND", "estimated_kg": kg, "estimate_source": estimate_source,
+        "payload": rules.build_payload(bin_row, cycle["cycle_key"], kg, priority), "payload_frozen_at": clock.iso(now),
+        "next_attempt_at": clock.iso(now), "last_error_code": None, "last_error_message": None, "updated_at": clock.iso(now)},
+        {"state": "AWAITING_WEIGHT"})
+
+
+# ---------------------------------------------------------------- official actions
+def manual_request(db, bin_row: dict, now: datetime, official_kg: float | None) -> tuple[dict, str]:
+    """An official asks for a collection now. Returns (cycle, outcome). The quantity is the sensor's fresh net weight, or the quantity
+    the official typed (recorded as OFFICIAL); with neither, nothing is sent."""
+    sig = rules.signals(bin_row, now)
+    sensor_kg = rules.estimate_kg(sig.weight_kg)
+    if official_kg is not None:
+        kg, source = rules.estimate_kg(official_kg), "OFFICIAL"
+        if kg is None:
+            raise BinError(422, "INVALID_QUANTITY", f"The quantity must be between {rules.MIN_ESTIMATE_KG:g} and {rules.MAX_ESTIMATE_KG:g} kg")
+    else:
+        kg, source = sensor_kg, "SENSOR_NET_WEIGHT"
+    existing = open_cycle(db, bin_row["id"])
+    if existing:
+        if existing["state"] == "AWAITING_WEIGHT" and kg is not None:
+            done = _freeze(db, bin_row, existing, kg, source, "MEDIUM", now)
+            if done:
+                return done, "payload_set"
+            existing = get(db, existing["id"]) or existing
+        raise BinError(409, "COLLECTION_ALREADY_OPEN", "This bin already has an open collection request", {"cycle_id": existing["id"], "state": existing["state"]})
+    if kg is None:
+        raise BinError(409, "NO_VALID_WEIGHT", rules.estimate_problem(sig.weight_kg) + " Enter the quantity (kg) if you know it.")
+    hit = rules.crossing(bin_row, now)
+    cycle, created = _create(db, bin_row, now, source="MANUAL", hit=hit, kg=kg, estimate_source=source, priority="MEDIUM", problem=None)
+    if not created:
+        raise BinError(409, "COLLECTION_ALREADY_OPEN", "This bin already has an open collection request", {"cycle_id": cycle["id"], "state": cycle["state"]})
+    return cycle, "created"
+
+
+def retry_now(db, cycle: dict, now: datetime) -> dict:
+    """An official presses Retry: a FAILED send (or one waiting for its next attempt) is sent again from attempt 0, with the SAME frozen payload."""
+    if cycle["state"] not in ("FAILED", "PENDING_SEND"):
+        raise BinError(409, "NOT_RETRYABLE", f"A request in state {cycle['state']} cannot be retried")
+    done = update(db, cycle["id"], {"state": "PENDING_SEND", "attempts": 0, "next_attempt_at": clock.iso(now), "updated_at": clock.iso(now)},
+                  {"state": cycle["state"]})
+    if done is None:
+        raise BinError(409, "CHANGED_MEANWHILE", "The request changed while you were looking at it; reload it")
+    return done
+
+
+def claim_is_live(cycle: dict, now: datetime) -> bool:
+    until = clock.parse(cycle.get("claim_until"))
+    return bool(cycle.get("claim_token")) and until is not None and until > now
+
+
+def cancel_locally(db, cycle: dict, admin_id: str, reason: str, now: datetime) -> dict:
+    """Cancel a cycle that has NO fleet request (waiting for weight, waiting to send, failed). Refused while a sender holds it, so a
+    POST in flight cannot create a request for a cycle we just closed."""
+    if cycle.get("fleet_request_id"):
+        raise BinError(409, "HAS_FLEET_REQUEST", "This request already exists in the fleet service and is cancelled there")
+    if claim_is_live(cycle, now):
+        raise BinError(409, "SEND_IN_PROGRESS", "The request is being sent to the fleet right now. Try again in a minute.")
+    done = update(db, cycle["id"], {
+        "state": "CANCELLED", "cancelled_at": clock.iso(now), "closed_at": clock.iso(now), "cancel_reason": reason[:200],
+        "cancel_requested_by": admin_id, "cancel_requested_at": clock.iso(now), "next_attempt_at": None, "claim_token": None, "claim_until": None,
+        "updated_at": clock.iso(now)},
+        {"state": cycle["state"], "claim_token": cycle.get("claim_token"), "fleet_request_id": None})
+    if done is None:
+        raise BinError(409, "CHANGED_MEANWHILE", "The request changed while you were looking at it; reload it")
+    return done
+
+
+# ---------------------------------------------------------------- reading
+def open_cycles_by_bin(db) -> dict[str, dict]:
+    """bin uuid -> the cycle the dashboard shows: the open one, else a collected cycle that is still not re-armed (the bin may still be full)."""
+    out: dict[str, dict] = {}
+    for row in db.table(TABLE).select("*").is_("closed_at", "null").execute().data or []:
+        out[row["bin_id"]] = row
+    for row in db.table(TABLE).select("*").eq("state", "COLLECTED").is_("rearmed_at", "null").order("cycle_no", desc=True).execute().data or []:
+        if row["bin_id"] not in out and row.get("still_full_at"):
+            out[row["bin_id"]] = row
+    return out
+
+
+def integration_status() -> dict:
+    cfg = get_bin_settings()
+    return {"enabled": bool(cfg.bin_fleet_url.strip()), "key_configured": bool(cfg.fleet_member1_key.strip()),
+            "max_attempts": cfg.bin_dispatch_max_attempts}
+
+
+def view(cycle: dict, bin_row: dict | None, now: datetime) -> dict:
+    """The cycle as officials see it. The payload, the claim token and every secret stay out; the quantity and the fleet reference are in."""
+    cfg = get_bin_settings()
+    status = integration_status()
+    enabled = status["enabled"] and status["key_configured"]
+    stage = rules.stage(cycle, enabled)
+    needs_attention = stage in ("SEND_FAILED", "AWAITING_WEIGHT") or bool(cycle.get("still_full_at")) or cycle.get("cancel_state") in ("REFUSED", "UNCERTAIN")
+    out = {
+        "cycle_id": cycle["id"], "cycle_key": cycle["cycle_key"], "cycle_no": cycle["cycle_no"],
+        "bin_id": bin_row["bin_id"] if bin_row else None, "state": cycle["state"], "stage": stage, "stage_label": rules.STAGE_LABELS[stage],
+        "message": rules.message(cycle, stage, bin_row), "needs_attention": needs_attention,
+        "trigger": {"source": cycle["trigger_source"], "at": cycle["triggered_at"], "weight_kg": _num(cycle.get("trigger_weight_kg")),
+                    "weight_percent": _num(cycle.get("trigger_weight_percent")), "fill_percent": cycle.get("trigger_fill_percent")},
+        "estimated_quantity_kg": _num(cycle.get("estimated_kg")), "estimate_source": cycle.get("estimate_source"),
+        "fleet": {"request_id": cycle.get("fleet_request_id"), "status": cycle.get("fleet_status"), "truck_id": cycle.get("fleet_truck_id"),
+                  "assignment_status": cycle.get("fleet_assignment_status"), "reassignments": cycle.get("truck_changes", 0),
+                  "last_polled_at": cycle.get("last_polled_at")},
+        "send": {"attempts": cycle["attempts"], "max_attempts": cfg.bin_dispatch_max_attempts, "next_attempt_at": cycle.get("next_attempt_at"),
+                 "last_attempt_at": cycle.get("last_attempt_at"), "outcome_uncertain": bool(cycle.get("send_uncertain"))},
+        "error": ({"code": cycle["last_error_code"], "message": cycle.get("last_error_message")} if cycle.get("last_error_code") else None),
+        "cancel": {"state": cycle.get("cancel_state", "NONE"), "reason": cycle.get("cancel_reason"), "error_code": cycle.get("cancel_error_code")},
+        "collected_at": cycle.get("collected_at"), "cancelled_at": cycle.get("cancelled_at"), "closed_at": cycle.get("closed_at"),
+        "rearmed_at": cycle.get("rearmed_at"), "still_full": bool(cycle.get("still_full_at")), "still_full_at": cycle.get("still_full_at"),
+        "waiting_for_truck": stage in ("RECOMMENDING", "NO_TRUCK", "PENDING_APPROVAL"),
+        "leftover_status": "NOT_VISIBLE_TO_THIS_KEY" if cycle["state"] == "COLLECTED" else None,
+        "can_retry": cycle["state"] in ("FAILED", "PENDING_SEND"), "can_cancel": cycle["closed_at"] is None,
+    }
+    if bin_row is not None and cycle["closed_at"] is None:
+        out["current"] = {"weight_kg": _num(bin_row.get("last_weight_kg")), **rules.utilisation(bin_row, now),
+                          "signals_disagree": rules.disagreement(bin_row, now, cfg.bin_signal_disagree_points)}
+    return out
+
+
+def _num(value):
+    return None if value is None else float(value)

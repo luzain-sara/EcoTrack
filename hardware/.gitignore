@@ -1,0 +1,6 @@
+# Wi-Fi passwords and device keys: never commit
+secrets.h
+**/secrets.h
+*.bin
+*.elf
+build/
