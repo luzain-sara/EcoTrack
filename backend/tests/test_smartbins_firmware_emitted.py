@@ -63,7 +63,9 @@ def test_every_payload_the_firmware_builds_is_accepted_byte_for_byte(api, bdb, t
         response = post(api, two_bins, bin_id, payload)
         assert response.status_code == 201, f"{scenario}: {response.status_code} {response.text}"
         sent += 1
-    assert sent == 9 and len(bdb.rows("smart_bin_readings")) == 9
+    # the five identity scenarios use the same bin/number on purpose (A#1 and B#1 share an id string): with the repeat protection OFF (the default)
+    # nothing is refused, with it ON they must still all be stored because the id is scoped by bin and the boot nonce differs after a restart
+    assert sent == len([p for _, p in emitted.values() if p is not None]) and len(bdb.rows("smart_bin_readings")) == sent and sent >= 14
 
 
 def test_when_nothing_is_usable_the_firmware_sends_nothing(emitted):

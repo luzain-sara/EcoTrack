@@ -202,6 +202,59 @@ int main() {
   { char l[] = "c tare"; Command c; CHECK(parseCommand(l, &c) == ParseResult::UNKNOWN); }
   { char l[] = "   "; Command c; CHECK(parseCommand(l, &c) == ParseResult::EMPTY); }
 
+  // ---- reading identity: what makes a retry recognisable without a clock
+  { // nothing changes while telemetry is off: no id is offered and the payload is the old one, byte for byte
+    ReadingIdentity ids; char rid[24]; CHECK(!ids.peek(0, rid, sizeof rid));
+    Calibration c = calibrated(); Reading r = good();
+    char before[PAYLOAD_MAX], after[PAYLOAD_MAX];
+    CHECK(buildPayload(before, sizeof before, "IND-001", r, c, nullptr));
+    CHECK(buildPayload(after, sizeof after, "IND-001", r, c, nullptr, nullptr));
+    STREQ(before, after);
+    STREQ(before, "{\"bin_id\":\"IND-001\",\"weight_kg\":3.21,\"fill_level_percent\":88,\"distance_cm\":14.0,\"timestamp\":null}");
+    CHECK(strstr(before, "reading_id") == nullptr); }
+  { // the identity is "<nonce>-<n>", per bin, and only commit() uses a number
+    ReadingIdentity ids; ids.begin(0x9f3a51c2u); char a[24], b[24], a2[24];
+    CHECK(ids.peek(0, a, sizeof a)); STREQ(a, "9f3a51c2-1");
+    CHECK(ids.peek(0, a2, sizeof a2)); STREQ(a2, "9f3a51c2-1");                 // peeking twice does not use the number
+    ids.commit(0);
+    CHECK(ids.peek(0, a, sizeof a)); STREQ(a, "9f3a51c2-2");
+    CHECK(ids.peek(1, b, sizeof b)); STREQ(b, "9f3a51c2-1");                    // bin B counts on its own
+    ids.commit(1); ids.commit(1); ids.commit(1);
+    CHECK(ids.peek(1, b, sizeof b)); STREQ(b, "9f3a51c2-4");
+    CHECK(ids.peek(0, a, sizeof a)); STREQ(a, "9f3a51c2-2");                    // and bin A did not move
+    CHECK(!ids.peek(2, a, sizeof a) && !ids.peek(-1, a, sizeof a));             // only the two bins exist
+    char tiny[8]; CHECK(!ids.peek(0, tiny, sizeof tiny)); }                      // a buffer that is too small is refused, never truncated
+  { // a restart or an erased flash gets a new nonce, so an old identity can never come back
+    ReadingIdentity boot1, boot2; boot1.begin(0x11111111u); boot2.begin(0x22222222u);
+    for (int i = 0; i < 5; i++) boot1.commit(0);
+    char a[24], b[24]; boot1.peek(0, a, sizeof a); boot2.peek(0, b, sizeof b);
+    STREQ(a, "11111111-6"); STREQ(b, "22222222-1");
+    boot1.begin(0x33333333u); boot1.peek(0, a, sizeof a); STREQ(a, "33333333-1"); }
+  { // the identity rides INSIDE the payload, which the queue stores once: every retry re-sends exactly the same bytes
+    ReadingIdentity ids; ids.begin(0xdeadbeefu); Calibration c = calibrated(); Reading r = good();
+    char rid[24], payload[PAYLOAD_MAX];
+    CHECK(ids.peek(0, rid, sizeof rid)); CHECK(buildPayload(payload, sizeof payload, "IND-001", r, c, nullptr, rid)); ids.commit(0);
+    CHECK(strstr(payload, "\"reading_id\":\"deadbeef-1\"") != nullptr);
+    STREQ(payload, "{\"bin_id\":\"IND-001\",\"weight_kg\":3.21,\"fill_level_percent\":88,\"distance_cm\":14.0,\"timestamp\":null,\"reading_id\":\"deadbeef-1\"}");
+    PayloadQueue q; q.clear(); CHECK(q.push(payload, 1000));
+    std::string first = q.slot[q.head];
+    for (uint32_t t = 2000; t < 200000; t += 7000) {                         // many failed attempts and retries
+      if (q.mayTrySend(t)) { q.failedAttempt(t); }
+      CHECK(first == q.slot[q.head]);                                        // the stored text never changes
+    }
+    // the next reading of the same bin is a NEW identity; a reading that could not be built used none
+    Reading none; clearReading(&none); char skipped[PAYLOAD_MAX];
+    CHECK(ids.peek(0, rid, sizeof rid)); CHECK(!buildPayload(skipped, sizeof skipped, "IND-001", none, c, nullptr, rid));
+    CHECK(ids.peek(0, rid, sizeof rid)); STREQ(rid, "deadbeef-2"); }
+  { // the longest payload there can be still fits the queue slot with an identity (40 character bin id, 22 character time, big numbers)
+    ReadingIdentity ids; ids.begin(0xffffffffu); for (int i = 0; i < 100; i++) ids.commit(0);
+    ids.seq[0] = 4294967294u;                                               // last numbers of a 32 bit counter
+    char rid[24]; CHECK(ids.peek(0, rid, sizeof rid)); STREQ(rid, "ffffffff-4294967295");
+    Calibration c = calibrated(1000.0f); Reading r = good(); r.weightKg = 999.99f;
+    std::string longBin(40, 'A'); char payload[PAYLOAD_MAX];
+    CHECK(buildPayload(payload, sizeof payload, longBin.c_str(), r, c, "2026-12-20T10:15:30.123Z", rid));
+    CHECK(strlen(payload) < PAYLOAD_MAX - 1); }
+
   if (failures == 0) std::printf("test_dual_core: all checks passed\n");
   else std::printf("test_dual_core: %d FAILED\n", failures);
   return failures == 0 ? 0 : 1;

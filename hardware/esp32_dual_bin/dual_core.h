@@ -107,7 +107,10 @@ inline void fmtOrNull(char* out, size_t cap, float v, int decimals) {
 // Builds the telemetry JSON for ONE bin. `isoUtc` is nullptr while the device clock is not set (the backend then uses the receive time).
 // Returns false and writes nothing when neither signal is usable, so an empty or invented reading is never sent.
 // An unusable signal is sent as null, so the backend never mistakes it for a measurement; the distance travels with the fill level only.
-inline bool buildPayload(char* out, size_t cap, const char* binId, const Reading& r, const Calibration& c, const char* isoUtc) {
+// `readingId` (optional, nullptr = omitted) is the identity of THIS reading, made once by ReadingIdentity below and carried inside the queued payload, so
+// every retry of a lost answer sends exactly the same bytes and the backend can recognise the repeat even when the clock was never set.
+inline bool buildPayload(char* out, size_t cap, const char* binId, const Reading& r, const Calibration& c, const char* isoUtc,
+                         const char* readingId = nullptr) {
   const bool sendFill = fillUsable(r, c), sendWeight = weightUsable(r, c);
   if (!sendFill && !sendWeight) return false;
   char w[16], f[16], d[16], ts[32];
@@ -115,12 +118,38 @@ inline bool buildPayload(char* out, size_t cap, const char* binId, const Reading
   fmtOrNull(f, sizeof f, sendFill ? roundf(r.fillPct) : NAN, 0);
   fmtOrNull(d, sizeof d, sendFill ? r.distanceCm : NAN, 1);
   if (isoUtc && isoUtc[0]) snprintf(ts, sizeof ts, "\"%s\"", isoUtc); else snprintf(ts, sizeof ts, "null");
+  char rid[48];
+  if (readingId && readingId[0]) snprintf(rid, sizeof rid, ",\"reading_id\":\"%s\"", readingId); else rid[0] = '\0';
   int n = snprintf(out, cap,
-                   "{\"bin_id\":\"%s\",\"weight_kg\":%s,\"fill_level_percent\":%s,\"distance_cm\":%s,\"timestamp\":%s}",
-                   binId, w, f, d, ts);
+                   "{\"bin_id\":\"%s\",\"weight_kg\":%s,\"fill_level_percent\":%s,\"distance_cm\":%s,\"timestamp\":%s%s}",
+                   binId, w, f, d, ts, rid);
   if (n < 0 || (size_t)n >= cap) { if (cap > 0) out[0] = '\0'; return false; }
   return true;
 }
+
+// ------------------------------------------------------------------ reading identity (retry de-duplication without a clock)
+// Each reading gets "<boot nonce, 8 hex digits>-<sequence of that bin, decimal>", for example "9f3a51c2-17".
+//   * The sequence is per bin, so the two bins never share an identity space (the backend also scopes it by bin).
+//   * The nonce is random per boot, so a restart, a power cut, or an erased flash can never repeat an earlier identity (2^-32 chance of
+//     meeting an old nonce) and nothing has to be saved to flash: no wear, no state to lose.
+//   * peek() formats the NEXT identity without using it; commit() uses it. A reading that could not be built (no usable signal) therefore
+//     does not burn a number, and a retry never asks for a new one: it re-sends the already queued payload.
+// Until begin() is called (telemetry is off) peek() returns false and the payload is the same as before this field existed.
+constexpr int ID_BINS = 2;
+struct ReadingIdentity {
+  uint32_t nonce;
+  uint32_t seq[ID_BINS];
+  bool     ready;
+  ReadingIdentity() { reset(); }
+  void reset() { nonce = 0; ready = false; for (int i = 0; i < ID_BINS; i++) seq[i] = 0; }
+  void begin(uint32_t bootNonce) { reset(); nonce = bootNonce; ready = true; }
+  bool peek(int bin, char* out, size_t cap) const {
+    if (!ready || bin < 0 || bin >= ID_BINS || !out || cap < 21) return false;
+    const int n = snprintf(out, cap, "%08lx-%lu", (unsigned long)nonce, (unsigned long)(seq[bin] + 1));
+    return n > 0 && (size_t)n < cap;
+  }
+  void commit(int bin) { if (ready && bin >= 0 && bin < ID_BINS) seq[bin]++; }
+};
 
 // ------------------------------------------------------------------ ping guard: the ONLY place that decides when a ping may start
 // One ping in the air at a time; PING_GAP_MS between pings of one sensor; BIN_SWITCH_GAP_MS between the last ping of one bin and the
