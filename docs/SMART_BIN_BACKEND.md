@@ -77,7 +77,9 @@ agreed order 006, 007, 005 (008 anywhere after 001; suggested last).
 * Rotation: issue a second key, put it on the device, then `DELETE /api/smart-bins/{bin_id}/devices/{device_id}` the old one
   (idempotent). A revoked key stops working on its next request.
 * Abuse limits: body at most 2048 bytes (413), at most 60 requests a minute per key (429 with `Retry-After`; in-process, see
-  section 10). Limits are `BIN_MAX_BODY_BYTES`, `BIN_DEVICE_RATE_PER_MINUTE` in `.env`.
+  section 10). Limits are `BIN_MAX_BODY_BYTES`, `BIN_DEVICE_RATE_PER_MINUTE` in `.env`. Besides that per-process limiter there is a **cross-worker limit**: a bin that already has
+  `BIN_DEVICE_RATE_PER_MINUTE` readings *stored* in the last 60 s gets `429 RATE_LIMITED` with `Retry-After: 30` whatever worker the request lands on (one count query per request;
+  retries and duplicates are not stored so they never count; with many truly simultaneous requests it can overshoot by the number in flight).
 
 ## 4. API contract
 
@@ -154,11 +156,17 @@ refreshes and other officials see it.
 
 ## 7. Offline detection
 
-A bin is offline when its last reading is older than `offline_after_seconds` (default 3 x the 30 s interval). There is **no
-background scheduler**: the check runs whenever an official lists bins, alerts or analytics, and on `POST /sweep`; the OFFLINE
-alert is stamped at the moment the bin became overdue, not when someone looked. A reading from an offline bin resolves the alert.
-The dashboard polls every 15 s, so while it is open this is effectively continuous. If an alert must also fire with nobody
-looking, call `POST /api/smart-bins/sweep` from a scheduler (Render cron, Supabase pg_cron through a function, etc.).
+A bin is offline when its last reading is older than `offline_after_seconds` (default 3 x the 30 s interval). The status shown on any
+read is **computed from the last reading**, so it is right whether or not anything ran in the background. The OFFLINE *alert* is created by a sweep, and the sweep
+runs (1) whenever an official lists bins, alerts or analytics, (2) on `POST /sweep`, and (3) in an **independent background watcher** (`offline_watch.py`, started by the
+application lifespan next to the dispatch scheduler; `BIN_OFFLINE_SWEEP_SECONDS`, default 60, minimum 15, `0` = off) so an alert is raised with nobody looking. The alert is stamped
+at the moment the bin became overdue, not when someone looked. A reading from an offline bin resolves the alert.
+
+**Episodes.** One silence is one alert. If an official resolves the OFFLINE alert while the bin is still silent, no later poll, analytics call or sweep reopens it; when the bin
+reports again and then goes silent a second time, that is a new episode and a new alert. A sweep makes no INSERT for a bin that already has an alert for the current silence.
+
+The watcher is in-process: with several workers each runs it, which is harmless (the unique index makes the alert idempotent) but not coordinated. If you want exactly one, set
+`BIN_OFFLINE_SWEEP_SECONDS=0` on all but one worker or call `POST /sweep` from a cron.
 
 ## 8. History and analytics
 
@@ -168,11 +176,19 @@ per bin the number of readings, average and maximum fill and weight, **availabil
 its interval) and alerts opened; a daily series; and **collections detected** (a fall of >= 40 percentage points between
 consecutive readings; a heuristic, not a record of a truck visit).
 
+**Big windows.** Readings are counted first. At most 20000 rows are used per bin; when the window holds more (7 days at 30 s is about 20160), 24 equal time slices are read so the whole
+window is represented (the earlier code kept the oldest 20000 and silently dropped the newest data). Then `sampled` is `true`, `readings` and `availability_percent` use the true count,
+`daily[].readings` is `null`, and the dashboard says so. Aggregating in SQL or keeping a roll-up table would remove the cap but needs a migration (see section 10, proposals).
+
+**Retention (opt-in).** `BIN_READING_RETENTION_DAYS` (default `0` = keep everything; if set, at least 30) makes the background watcher delete readings older than that, hourly, in batches of
+`BIN_RETENTION_BATCH` (2000). Nothing references reading rows, alerts and cycles are kept. Sizing: 2,880 rows a day per bin at 30 s, so 30 days is about 86,400 rows per bin.
+
 ## 9. Firmware integration (ESP32)
 
-Nothing below was compiled or run on a board: no toolchain was available and the parts have not arrived. The contract test
-`backend/tests/test_smartbins_firmware_contract.py` reads the firmware sources and checks they match this server (field names,
-header, path, key prefix, defaults), and the host unit test in `hardware/tests/` covers the arithmetic (also not run here).
+Not run on a board (the parts have not arrived). What *has* been verified: both sketches compile (arduino-cli 1.6.1, esp32:esp32 4.0.0, HX711 0.7.0; see `docs/HARDWARE_SETUP.md` section 12.1); the host unit tests in
+`hardware/tests/` pass; `backend/tests/test_smartbins_firmware_contract.py` and `test_smartbins_dual_firmware.py` check the sources against this server; and
+`backend/tests/test_smartbins_firmware_emitted.py` compiles the **real** `dual_core.h` payload builder (`hardware/tests/emit_payloads.cpp`) and posts the bytes it produces to the real routes
+(skipped when no C++ compiler is installed; set `ZIG=<path>` to use `zig c++`).
 
 1. **Register the bin** (admin): `POST /api/smart-bins` with `bin_id` `IND-001` (the same as `BIN_ID` in
    `hardware/esp32_sensor_test/config.h`), location, `rated_kg` 5 or 10 (the load cell you actually bought), `capacity_kg`.
@@ -201,9 +217,15 @@ Device behaviour on errors: a `4xx` other than 408/429 drops the reading with a 
   the alert model are proposals.
 * **Automatic dispatch exists now (section 11), switched off by default** (`BIN_FLEET_URL` empty). It has been exercised only against a fake of Member 2's
   service and against her real routes driven in-process with scripted database calls. **No two-service run, no hosted run.** Open contract questions are in section 11.12.
-* **No retention policy** for `smart_bin_readings` (at 30 s a bin adds about 2,880 rows a day); decide on a purge or roll-up.
-* **The rate limiter is in-process**: with several API workers the limit is per worker.
-* **Offline detection is lazy** (section 7).
+* **Retention is opt-in and off** (`BIN_READING_RETENTION_DAYS`, section 8); at 30 s a bin adds about 2,880 rows a day. Pick a number before a long deployment.
+* **Rate limiting**: the in-process limiter is per worker; the shared limit counts stored readings and can overshoot by the number of simultaneous requests (section 3).
+* **Offline detection** has an independent in-process watcher (section 7); it is not leader-elected across workers.
+* **Not covered by any test**: true concurrency against a real PostgreSQL (PGlite is a single connection). Two truly simultaneous readings from one bin could let the older overwrite `last_reading_at`
+  (the conditional update only protects level and weight alarms); a device posts sequentially so the window is tiny, but it is unproven.
+* **Readings without a device time** (sent before the clock is set) have `measured_at` null and the duplicate rule is `(bin_id, measured_at) where measured_at is not null`, so a retry of such a reading
+  after a lost answer is stored twice. Harmless for averages; fixing it needs a different key (migration proposal below).
+* **Migration proposals (no number allocated; nothing is applied or written):** (a) SQL aggregation or a daily roll-up table for analytics and for retention (keeps history after raw rows are purged);
+  (b) a dedupe key for readings with no device time (for example a device sequence number). Neither is needed for the current behaviour. Migration 010 is Luzain's.
 * **HTTPS from the device** needs the root CA of the host; `http://` is refused unless a lab switch is set.
 * **The bin service must be deployed** and `BIN_API_URL`/`BIN_API_KEY` set on Member 3's side (both empty today).
 

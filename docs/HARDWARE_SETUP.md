@@ -17,7 +17,7 @@ Read this table before trusting anything else in this document.
 | Firmware `hardware/esp32_sensor_test/` | **Compiled (2026-12-20), NOT flashed, NOT run** | `arduino-cli compile --fqbn esp32:esp32:esp32` succeeded with arduino-cli 1.6.1, board package esp32:esp32 4.0.0, library HX711 0.7.0 (bogde): 349242 bytes (26 % of flash), 24876 bytes of RAM (7 %), no warnings. Compiling proves the syntax and the library calls, nothing about the sensors |
 | `hardware/tests/test_bin_math.cpp` | **Compiled and run, passes** (zig c++ 0.17.1, C++11 and C++17) | PC unit test of the arithmetic; the expected numbers were calculated independently in Python |
 | Telemetry example `telemetry.h` | **Proposed example, off by default; compiles** | not connected to any endpoint |
-| Dual-bin firmware `hardware/esp32_dual_bin/` (section 12) | **Compiled (default build and telemetry-enabled dry-run build), NOT flashed, NOT run on a board** | approved by Luzain; the single-bin sketch is unchanged; its contract tests pass against the backend code, which proves agreement on paper only |
+| Dual-bin firmware `hardware/esp32_dual_bin/` (section 12) | **Compiled (default, telemetry dry-run and the two live-send variants), host-tested, NOT flashed, NOT run on a board** | approved by Luzain; the single-bin sketch is unchanged; its real payload bytes are accepted by the backend routes in a test (compiler + fake database), which proves agreement in software only |
 | Physical behaviour (readings, calibration, mounting, noise, range) | **NOT tested** | nothing has been assembled |
 | Telemetry contract | **Proposed, now implemented in the backend (unreviewed)** | `feature/member1-backend` implements it ([SMART_BIN_BACKEND.md](SMART_BIN_BACKEND.md)) and a test checks the firmware sources against the server; Vaishnavi has not confirmed it, and nothing has been run end to end with a device |
 
@@ -364,8 +364,9 @@ physically tested**; the status table in section 1 applies to it as well.
 
 | Item | Status |
 |---|---|
-| `hardware/esp32_dual_bin/` sketch, `dual_core.h`, `telemetry.h`, `config.h` | **Compiled 2026-12-20** (arduino-cli 1.6.1, board package esp32:esp32 4.0.0, library HX711 0.7.0 (bogde)). Default build: 352478 bytes (26 % of flash), 24924 bytes of RAM (7 %), no warnings. With `ENABLE_TELEMETRY 1` (dry run, placeholder `secrets.h` copied from the example): 1008682 bytes (76 %), 55796 bytes of RAM (17 %), no warnings. The default binary contains no `bdk_`, no URL and no Wi-Fi call. **Not flashed, not run** |
-| `hardware/tests/test_dual_core.cpp` (PC unit test of the decisions) | **Compiled and run, all checks pass** (zig c++ 0.17.1, `-std=c++11` and `-std=c++17`, `-Wall -Wextra`, no warnings; a deliberately broken ping guard makes it fail) |
+| `hardware/esp32_dual_bin/` sketch, `dual_core.h`, `telemetry.h`, `config.h` | **Re-compiled 2026-12-23 from clean output folders** (arduino-cli 1.6.1, board package esp32:esp32 4.0.0, library HX711 0.7.0 (bogde), `--warnings all`, exit 0, no warnings). Default build: 352494 bytes (26 % of flash). With `ENABLE_TELEMETRY 1` and `TELEMETRY_DRY_RUN 1`: 1008742 bytes (76 %), 55804 bytes of RAM (17 %). The dry-run binary has its send path optimised away, so the **live** variants were compiled too (`TELEMETRY_DRY_RUN 0` with `TELEMETRY_ALLOW_PLAIN_HTTP` and with `TELEMETRY_ROOT_CA`, placeholder keys, compile only): 1131217 and 1131341 bytes (86 %), exit 0. The default binary contains no `bdk_`, no URL, no `X-Device-Key` and no Wi-Fi or HTTP call (checked with `nm` and `strings`). **Not flashed, not run** |
+| `hardware/tests/test_dual_core.cpp` (PC unit test of the decisions) | **Compiled and run, all checks pass** (zig c++ 0.17.1, `-std=c++11` and `-std=c++17`, `-Wall -Wextra -Wpedantic`, no warnings; a deliberately broken ping guard makes it fail). 2026-12-23: it found and now guards a **real bug**: after 24.8 days of uptime (`millis()` above 2^31) the telemetry queue would stop sending until `millis()` wrapped at 49.7 days. Fixed in `dual_core.h` (`PayloadQueue::deferred`, `pickBinToSend`); the old formula fails the new tests. A 400-step scripted outage shows bin B delivering every reading while bin A fails, recovers and is then revoked (401: dropped, not retried) |
+| `hardware/tests/emit_payloads.cpp` + `backend/tests/test_smartbins_firmware_emitted.py` | **Run, passes** | compiles the real `dual_core.h` payload builder, prints the payload for 10 sensor situations (both signals on a 5 kg and a 10 kg bin, device time, ultrasonic failed, load cell failed, both failed = nothing sent, small negative = 0.00, clearly negative = null, edge values) and posts each to the real backend routes with the right key |
 | `backend/tests/test_smartbins_dual_firmware.py` | **Runs and passes.** It reads the firmware sources, runs a Python mirror of the decision rules and feeds the result to the real backend code (fake database). It proves the two sides agree on paper; it does not prove the firmware compiles |
 | GPIO 27, 34, 35, 16 for bin B | **Proposed**; confirm on the actual board (a compile-time check already refuses duplicate, strapping, flash and serial pins and output on an input-only pin) |
 | Wiring, dividers, mounting, power, crosstalk, timing | **NOT tested**; nothing has been assembled |
@@ -423,7 +424,7 @@ If the HC-SR04 modules are the 3.3 V type (HC-SR04P), connect ECHO directly and 
 Each bin's load cell is **5 kg or 10 kg and they may differ**. Enter each rating once: `a rated 5`, `b rated 10`, then `save`. Until a bin's rating is entered the firmware sends **no weight** for that bin
 (the fill level still goes), because every threshold in this section is a share of the rating. The backend registers the same value as `rated_kg` for that bin.
 
-### 12.6 Build and upload (installation commands, nothing was run)
+### 12.6 Build and upload (compile and host test were run 2026-12-23; upload was not)
 
 ```
 arduino-cli core update-index
@@ -433,7 +434,7 @@ arduino-cli compile --fqbn esp32:esp32:esp32 hardware/esp32_dual_bin          # 
 arduino-cli upload  --fqbn esp32:esp32:esp32 -p COM3 hardware/esp32_dual_bin   # your port; PENDING
 ```
 
-Optional PC check of the decision code (any C++11 compiler): `g++ -std=c++11 -Wall -Wextra -o test_dual_core hardware/tests/test_dual_core.cpp && ./test_dual_core` (**PENDING, not run**).
+PC check of the decision code (any C++11 compiler): `g++ -std=c++11 -Wall -Wextra -o test_dual_core hardware/tests/test_dual_core.cpp && ./test_dual_core` (**run 2026-12-23 with zig c++, passes**; ends with "all checks passed").
 Compiled with arduino-cli 1.6.1, board package esp32:esp32 4.0.0, library HX711 0.7.0 (bogde). The core was installed from `https://espressif.github.io/arduino-esp32/package_esp32_index.json` (`arduino-cli core update-index --additional-urls ...`). Telemetry additionally needs `secrets.h` copied from `secrets.example.h`, with **two different** device keys (one per bin); see [HARDWARE_INTEGRATION.md](HARDWARE_INTEGRATION.md) section 8.
 
 ### 12.7 Serial commands, calibration and saved data (per bin)
@@ -462,7 +463,7 @@ One bin's failure never stops the other: each bin has its own flags, health, que
 A single `PingGuard` is the only code that decides when a ping may start: one ping in the air at a time, 60 ms between pings of one sensor, **at least 100 ms of silence between bin A's last ping and bin B's first**.
 A cycle is ping A (5 pings), ping B (5 pings), then both load cells: about 2.6 s when healthy, so the measurement interval is 3 s (a compile-time check refuses less). The telemetry interval is per bin and unchanged (30 s).
 
-### 12.10 Two-bin test checklist (all **NOT RUN**; bench tests need hardware)
+### 12.10 Two-bin test checklist (all **NOT RUN**; bench tests need hardware; T1 is done, see 12.1)
 
 | # | Check | Pass when |
 |---|---|---|
@@ -480,3 +481,42 @@ A cycle is ping A (5 pings), ping B (5 pings), then both load cells: about 2.6 s
 | T12 | Send B's reading with A's key (test setup only) | 403 `BIN_MISMATCH` |
 | T13 | Revoke B's key | B reports 401 and stops; A continues |
 | T14 | Wi-Fi outage of 2 minutes | queues deliver afterwards (readings older than 4 minutes are dropped) |
+
+### 12.11 Bring-up and demonstration procedure (written 2026-12-23; **nothing in it has been done on hardware**)
+
+Do the steps in order and stop at the first step that fails. Write the result of each step in the checklist (12.10); do not mark one done that you did not do.
+
+**A. Before power**
+1. Check each load cell against its manufacturer's diagram (3.4), then wire both HX711 boards. Wire the two HC-SR04 with their **own** 1 kΩ + 2 kΩ dividers (12.3).
+2. With the ESP32 **unplugged**, power the HC-SR04 from 5 V and measure each divider junction while the sensor pings: about 3.3 V, never above 3.6 V. Only then connect it to GPIO 26 / 34.
+3. Mount the load cell so only the platform load passes through it (4.2, 12.4). Keep the two bins' platforms mechanically separate.
+
+**B. Upload (the default build sends nothing)**
+```
+arduino-cli compile --fqbn esp32:esp32:esp32 hardware/esp32_dual_bin
+arduino-cli upload  --fqbn esp32:esp32:esp32 -p <your COM port> hardware/esp32_dual_bin
+arduino-cli monitor -p <your COM port> -c baudrate=115200
+```
+`ENABLE_TELEMETRY` is `0` and no `secrets.h` is needed: the board only prints readings. The default binary contains no Wi-Fi or HTTP call (checked with `nm`).
+
+**C. Sensors, one bin at a time (type `help` to list commands)**
+1. Bin A only plugged in: `a show`. The ultrasonic distance should move when you move a hand 20-100 cm in front of it; the raw HX711 value (`a raw`) should change when you press the platform.
+2. Calibrate bin A with the **other bin's platform empty and still**: `a rated 5` (or `10`, the cell you bought), empty platform: `a tare`; put a known mass on it, for example 1.000 kg from a kitchen scale: `a cal 1.0`; measure the empty distance with a ruler: put the bin lid sensor at its mounting height, `a empty`; fill to the level that counts as 100 % and `a full`; then `a save`.
+3. Check: with the known mass the weight should read within about 1 % of the cell's rating (5 kg cell: within 0.05 kg); remove it: back to 0.00 (a little below zero is normal and is sent as 0.00).
+4. Repeat 1-3 for `b ...`. Then check that touching bin B's platform does not change bin A's reading, and that `a show` still shows A's calibration (checklist T5, T7).
+5. Power-cycle: both calibrations must come back (T8). Covering one HC-SR04 must not change the other bin's readings.
+6. Failure tests (T9): unplug bin B's HC-SR04: B keeps showing weight only, A is unaffected. Plug it in and unplug B's load cell: B shows fill only. Unplug both: B sends nothing, A is unaffected.
+
+**D. Telemetry, first as a dry run, then against a local TEST backend only**
+1. Register two **test** bins on your **local** backend (never the shared project): `IND-001` (`rated_kg` 5 or 10 to match) and `IND-002`, then issue one key for each (`POST /api/smart-bins/{bin_id}/devices`); the key is shown once. Use **two different** keys.
+2. Copy `secrets.example.h` to `secrets.h` (git-ignored): Wi-Fi, `TELEMETRY_URL` of the machine running the backend, the two keys. Never commit it and never paste keys into chat.
+3. Set `ENABLE_TELEMETRY 1`, keep `TELEMETRY_DRY_RUN 1`, upload, and read the serial output: two JSON lines, each with its own `bin_id`, matching the shapes in 12.8 (T10).
+4. Only then set `TELEMETRY_DRY_RUN 0`. A plain `http://` URL on a lab network additionally needs `TELEMETRY_ALLOW_PLAIN_HTTP`; a public HTTPS host needs `TELEMETRY_ROOT_CA`. Upload again: both bins appear in the municipal dashboard with independent values (T11).
+5. Failure tests: swap the keys in `secrets.h` (a reading with the other bin's key is refused, 403 `BIN_MISMATCH`, T12); revoke bin B's key (B logs 401 and stops, A continues, T13); switch the router off for 2 minutes (both queues deliver afterwards, T14).
+
+**E. Dual-bin demonstration (10 minutes, after C and D passed once in private)**
+1. Show the two bins side by side with their `IND-001` / `IND-002` labels and say what each sensor measures (ultrasonic = how full, load cell = how heavy).
+2. Dashboard, Smart Bins: both rows show LIVE values. Put a 1 kg mass in bin A: its weight moves, bin B's does not. Cover bin B's ultrasonic sensor: B's fill changes, A's does not.
+3. Raise bin A's fill to 75 % (WARNING) and then 90 % (CRITICAL; it clears again below 70 %): an alert appears and the collection threshold (90 % of fill, or of `capacity_kg` for weight) opens a collection cycle. The request is sent to the fleet service only when the dispatch integration is deliberately enabled on a test setup (`BIN_FLEET_URL`); with it off, say so: the cycle is recorded and shown, nothing is sent.
+4. Unplug bin B's load cell on camera: B keeps reporting fill, the dashboard shows weight "No data" for B, bin A is unaffected. Unplug bin B's power or Wi-Fi for longer than 3 reporting intervals: bin B turns OFFLINE with an alert, bin A stays online.
+5. Close with what is **not** proven: long-term accuracy, temperature drift, outdoor ultrasonic range and waterproofing, a power measurement.
