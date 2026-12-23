@@ -1,6 +1,8 @@
 """Registry, device keys, history, analytics, the separate bin service, unauthorised access and compatibility with Members 2 and 3."""
 from datetime import timedelta
 
+import re
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -290,3 +292,46 @@ def test_member_twos_and_threes_existing_routes_are_untouched(api, bdb):
                      ("GET", "/api/admin/complaints"), ("POST", "/api/complaints/{complaint_id}/dispatch/approve")]:
         assert expected in routes, expected
     assert ("POST", "/api/telemetry/readings") in routes and ("GET", "/api/smart-bins") in routes
+
+
+# ================================================================ generated completeness check
+def _operations(prefix):
+    from app.main import app
+    for path, ops in app.openapi()["paths"].items():
+        if path.startswith(prefix):
+            for method in ops:
+                if method.upper() in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+                    yield method.lower(), path
+
+
+def _call(api, method, path, headers):
+    url = path.replace("{bin_id}", "IND-001")
+    url = re.sub(r"\{[^}]+\}", "00000000-0000-0000-0000-000000000000", url)
+    return getattr(api, method)(url, headers=headers, **({"json": {}} if method in {"post", "put", "patch"} else {}))
+
+
+def _shape(path):
+    return re.sub(r"\{[^}]+\}", "{}", path.replace("IND-001", "{}")).replace("/x", "/{}")
+
+
+def test_the_generated_route_list_covers_the_hand_written_one():
+    generated = {(m, _shape(p)) for m, p in _operations("/api/smart-bins")}
+    handwritten = {(m, _shape(p)) for m, p in ADMIN_ROUTES}
+    assert handwritten <= generated, sorted(handwritten - generated)
+    assert len(generated) > len(handwritten)           # the module has more routes than the list names (collection, cycles, ...)
+
+
+@pytest.mark.parametrize("method, path", sorted(_operations("/api/smart-bins")))
+def test_every_smart_bin_route_the_application_exposes_is_admin_only(api, bdb, method, path):
+    """Not a list somebody has to remember to extend: a route added later without require_admin fails here."""
+    register_bin(api)
+    for headers, expected in ((None, 401), ({"Authorization": "Bearer nobody"}, 401), (CITIZEN, 403), (DRIVER, 403)):
+        response = _call(api, method, path, headers or {})
+        assert response.status_code == expected, (method, path, headers, response.text)
+
+
+@pytest.mark.parametrize("method, path", sorted(_operations("/api/telemetry")))
+def test_every_telemetry_route_needs_a_device_key_not_a_user_token(api, bdb, method, path):
+    register_bin(api)
+    for headers in ({}, ADMIN, CITIZEN, {"X-Device-Key": "bdk_" + "a" * 43}):
+        assert _call(api, method, path, headers).status_code == 401, (method, path, headers)
