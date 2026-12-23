@@ -9,7 +9,54 @@ import pytest
 
 from app.smartbins import clock, devices
 from app.smartbins.settings import get_bin_settings
-from tests.realpg.conftest import burst, make_bin, make_key
+from fastapi.testclient import TestClient
+
+from tests.realpg.support import simultaneously
+
+TABLES = ("smart_bin_alerts", "smart_bin_collection_cycles", "smart_bin_readings", "smart_bin_devices", "smart_bins")
+
+
+@pytest.fixture
+def pgdb(pg_dsn, monkeypatch):
+    from app.db import get_db
+    from app.main import app
+    from tests.realpg.pg_adapter import PgDatabase
+
+    db = PgDatabase(pg_dsn)
+    db.execute(f"truncate {', '.join('public.' + t for t in TABLES)} restart identity cascade")
+    monkeypatch.setattr(get_bin_settings(), "bin_device_rate_per_minute", 100000)     # the rate limit is tested on purpose in one test, not by accident
+    devices.limiter.reset()
+    app.dependency_overrides[get_db] = lambda: db
+    yield db
+    app.dependency_overrides.clear()
+    db.close()
+
+
+def make_bin(db, bin_id="IND-001", **overrides):
+    row = {"bin_id": bin_id, "label": "Test bin", "latitude": 12.9719, "longitude": 77.6412, "capacity_kg": 10, "rated_kg": 20, **overrides}
+    return db.table("smart_bins").insert(row).execute().data[0]
+
+
+def make_key(db, bin_row):
+    plain, prefix, digest = devices.new_key()
+    db.table("smart_bin_devices").insert({"bin_id": bin_row["id"], "key_prefix": prefix, "key_hash": digest, "label": "realpg", "status": "ACTIVE"}).execute()
+    return plain
+
+
+def burst(bodies, key):
+    """POST every body at (as nearly as possible) the SAME moment, each from its own thread with its own client and therefore its own database
+    connection. Returns a list of (status_code, json) in the order of `bodies`."""
+    from app.main import app
+
+    def one(body):
+        def call():
+            response = TestClient(app, raise_server_exceptions=False).post("/api/telemetry/readings", headers={"X-Device-Key": key}, json=body)
+            try:
+                return response.status_code, response.json()
+            except ValueError:
+                return response.status_code, {"raw": response.text}
+        return call
+    return simultaneously([one(b) for b in bodies])
 
 THREADS = 12
 ROUNDS = 8
