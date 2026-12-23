@@ -1,0 +1,501 @@
+[
+  {
+    "name": "OPEN_FOLLOW_UP",
+    "method": "POST",
+    "path": "/api/dispatch/requests",
+    "payload": {
+      "source": "SMART_BIN",
+      "source_id": "IND-001",
+      "reference": "IND-001-C1",
+      "latitude": 12.9719,
+      "longitude": 77.6412,
+      "category": "OVERFLOWING_BIN",
+      "priority": "HIGH",
+      "estimated_quantity_kg": 3.4
+    },
+    "rpc_result": {
+      "ok": false,
+      "code": "FOLLOW_UP_OPEN",
+      "message": "An earlier collection of this bin still has an open follow-up request",
+      "extra": {
+        "reason": "OPEN_FOLLOW_UP",
+        "open_follow_ups": 1
+      }
+    },
+    "setup": null,
+    "http_status": 409,
+    "response": {
+      "detail": "An earlier collection of this bin still has an open follow-up request",
+      "code": "FOLLOW_UP_OPEN",
+      "extra": {
+        "reason": "OPEN_FOLLOW_UP",
+        "open_follow_ups": 1
+      }
+    }
+  },
+  {
+    "name": "CHAIN_TOO_DEEP",
+    "method": "POST",
+    "path": "/api/dispatch/requests",
+    "payload": {
+      "source": "SMART_BIN",
+      "source_id": "IND-001",
+      "reference": "IND-001-C1",
+      "latitude": 12.9719,
+      "longitude": 77.6412,
+      "category": "OVERFLOWING_BIN",
+      "priority": "HIGH",
+      "estimated_quantity_kg": 3.4
+    },
+    "rpc_result": {
+      "ok": false,
+      "code": "FOLLOW_UP_OPEN",
+      "message": "An earlier collection of this bin still has an open follow-up request",
+      "extra": {
+        "reason": "CHAIN_TOO_DEEP",
+        "open_follow_ups": 0
+      }
+    },
+    "setup": null,
+    "http_status": 409,
+    "response": {
+      "detail": "An earlier collection of this bin still has an open follow-up request",
+      "code": "FOLLOW_UP_OPEN",
+      "extra": {
+        "reason": "CHAIN_TOO_DEEP",
+        "open_follow_ups": 0
+      }
+    }
+  },
+  {
+    "name": "CHAIN_MALFORMED",
+    "method": "POST",
+    "path": "/api/dispatch/requests",
+    "payload": {
+      "source": "SMART_BIN",
+      "source_id": "IND-001",
+      "reference": "IND-001-C1",
+      "latitude": 12.9719,
+      "longitude": 77.6412,
+      "category": "OVERFLOWING_BIN",
+      "priority": "HIGH",
+      "estimated_quantity_kg": 3.4
+    },
+    "rpc_result": {
+      "ok": false,
+      "code": "FOLLOW_UP_OPEN",
+      "message": "An earlier collection of this bin still has an open follow-up request",
+      "extra": {
+        "reason": "CHAIN_MALFORMED",
+        "open_follow_ups": 0
+      }
+    },
+    "setup": null,
+    "http_status": 409,
+    "response": {
+      "detail": "An earlier collection of this bin still has an open follow-up request",
+      "code": "FOLLOW_UP_OPEN",
+      "extra": {
+        "reason": "CHAIN_MALFORMED",
+        "open_follow_ups": 0
+      }
+    }
+  },
+  {
+    "name": "ACTIVE_REQUEST_EXISTS",
+    "method": "POST",
+    "path": "/api/dispatch/requests",
+    "payload": {
+      "source": "SMART_BIN",
+      "source_id": "IND-001",
+      "reference": "IND-001-C2",
+      "latitude": 12.9719,
+      "longitude": 77.6412,
+      "category": "OVERFLOWING_BIN",
+      "priority": "HIGH",
+      "estimated_quantity_kg": 3.4
+    },
+    "rpc_result": {
+      "ok": false,
+      "code": "ACTIVE_REQUEST_EXISTS",
+      "message": "This bin already has an active collection request for a different collection cycle",
+      "extra": {
+        "request_id": "DR-5001",
+        "status": "ASSIGNED",
+        "reference": "IND-001-C1"
+      }
+    },
+    "setup": null,
+    "http_status": 409,
+    "response": {
+      "detail": "This bin already has an active collection request for a different collection cycle",
+      "code": "ACTIVE_REQUEST_EXISTS",
+      "extra": {
+        "request_id": "DR-5001",
+        "status": "ASSIGNED",
+        "reference": "IND-001-C1"
+      }
+    }
+  },
+  {
+    "name": "REFERENCE_AMBIGUOUS",
+    "method": "POST",
+    "path": "/api/dispatch/requests",
+    "payload": {
+      "source": "SMART_BIN",
+      "source_id": "IND-001",
+      "reference": "IND-001-C2",
+      "latitude": 12.9719,
+      "longitude": 77.6412,
+      "category": "OVERFLOWING_BIN",
+      "priority": "HIGH",
+      "estimated_quantity_kg": 3.4
+    },
+    "rpc_result": {
+      "ok": false,
+      "code": "REFERENCE_AMBIGUOUS",
+      "message": "More than one request of this bin carries this collection reference",
+      "extra": {
+        "matches": 2
+      }
+    },
+    "setup": null,
+    "http_status": 409,
+    "response": {
+      "detail": "More than one request of this bin carries this collection reference",
+      "code": "REFERENCE_AMBIGUOUS",
+      "extra": {
+        "matches": 2
+      }
+    }
+  },
+  {
+    "name": "historical_COLLECTED",
+    "method": "POST",
+    "path": "/api/dispatch/requests",
+    "payload": {
+      "source": "SMART_BIN",
+      "source_id": "IND-001",
+      "reference": "IND-001-C1",
+      "latitude": 12.9719,
+      "longitude": 77.6412,
+      "category": "OVERFLOWING_BIN",
+      "priority": "HIGH",
+      "estimated_quantity_kg": 3.4
+    },
+    "rpc_result": {
+      "ok": true,
+      "is_new": false,
+      "reopened": false,
+      "request": {
+        "id": "00000000-0000-4000-8000-000000005001",
+        "request_id": "DR-5001",
+        "status": "COLLECTED",
+        "estimated_kg": 3.4,
+        "estimated_kg_source": "PROVIDED",
+        "lat": 12.9719,
+        "lon": 77.6412,
+        "category": "ROAD_DUMPING",
+        "priority": "MEDIUM"
+      }
+    },
+    "setup": null,
+    "http_status": 200,
+    "response": {
+      "request_id": "DR-5001",
+      "status": "COLLECTED",
+      "is_new": false,
+      "recommended_truck": null,
+      "estimated_quantity_kg": 3.4,
+      "estimated_quantity_source": "PROVIDED",
+      "candidates": [],
+      "rejected": [],
+      "routing_method": null,
+      "routing_fallback_reason": null,
+      "recommendation_version": 0,
+      "recommended_at": null
+    }
+  },
+  {
+    "name": "historical_CANCELLED",
+    "method": "POST",
+    "path": "/api/dispatch/requests",
+    "payload": {
+      "source": "SMART_BIN",
+      "source_id": "IND-001",
+      "reference": "IND-001-C1",
+      "latitude": 12.9719,
+      "longitude": 77.6412,
+      "category": "OVERFLOWING_BIN",
+      "priority": "HIGH",
+      "estimated_quantity_kg": 3.4
+    },
+    "rpc_result": {
+      "ok": true,
+      "is_new": false,
+      "reopened": false,
+      "request": {
+        "id": "00000000-0000-4000-8000-000000005001",
+        "request_id": "DR-5001",
+        "status": "CANCELLED",
+        "estimated_kg": 3.4,
+        "estimated_kg_source": "PROVIDED",
+        "lat": 12.9719,
+        "lon": 77.6412,
+        "category": "ROAD_DUMPING",
+        "priority": "MEDIUM"
+      }
+    },
+    "setup": null,
+    "http_status": 200,
+    "response": {
+      "request_id": "DR-5001",
+      "status": "CANCELLED",
+      "is_new": false,
+      "recommended_truck": null,
+      "estimated_quantity_kg": 3.4,
+      "estimated_quantity_source": "PROVIDED",
+      "candidates": [],
+      "rejected": [],
+      "routing_method": null,
+      "routing_fallback_reason": null,
+      "recommendation_version": 0,
+      "recommended_at": null
+    }
+  },
+  {
+    "name": "reference___MISSING__",
+    "method": "POST",
+    "path": "/api/dispatch/requests",
+    "payload": {
+      "source": "SMART_BIN",
+      "source_id": "IND-001",
+      "latitude": 12.9719,
+      "longitude": 77.6412,
+      "category": "OVERFLOWING_BIN",
+      "priority": "HIGH",
+      "estimated_quantity_kg": 3.4
+    },
+    "rpc_result": null,
+    "setup": null,
+    "http_status": 422,
+    "response": {
+      "detail": [
+        {
+          "type": "value_error",
+          "loc": [
+            "reference"
+          ],
+          "msg": "a SMART_BIN request must carry its collection-cycle key as reference: '<source_id>-C<digits>' (1-9 digits), here 'IND-001-C<digits>'"
+        }
+      ]
+    }
+  },
+  {
+    "name": "reference_IND-002-C1",
+    "method": "POST",
+    "path": "/api/dispatch/requests",
+    "payload": {
+      "source": "SMART_BIN",
+      "source_id": "IND-001",
+      "reference": "IND-002-C1",
+      "latitude": 12.9719,
+      "longitude": 77.6412,
+      "category": "OVERFLOWING_BIN",
+      "priority": "HIGH",
+      "estimated_quantity_kg": 3.4
+    },
+    "rpc_result": null,
+    "setup": null,
+    "http_status": 422,
+    "response": {
+      "detail": [
+        {
+          "type": "value_error",
+          "loc": [
+            "reference"
+          ],
+          "msg": "a SMART_BIN request must carry its collection-cycle key as reference: '<source_id>-C<digits>' (1-9 digits), here 'IND-001-C<digits>'"
+        }
+      ]
+    }
+  },
+  {
+    "name": "reference_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "method": "POST",
+    "path": "/api/dispatch/requests",
+    "payload": {
+      "source": "SMART_BIN",
+      "source_id": "IND-001",
+      "reference": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "latitude": 12.9719,
+      "longitude": 77.6412,
+      "category": "OVERFLOWING_BIN",
+      "priority": "HIGH",
+      "estimated_quantity_kg": 3.4
+    },
+    "rpc_result": null,
+    "setup": null,
+    "http_status": 422,
+    "response": {
+      "detail": [
+        {
+          "type": "string_too_long",
+          "loc": [
+            "reference"
+          ],
+          "msg": "String should have at most 64 characters",
+          "input": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      ]
+    }
+  },
+  {
+    "name": "estimated_quantity_kg___MISSING__",
+    "method": "POST",
+    "path": "/api/dispatch/requests",
+    "payload": {
+      "source": "SMART_BIN",
+      "source_id": "IND-001",
+      "reference": "IND-001-C1",
+      "latitude": 12.9719,
+      "longitude": 77.6412,
+      "category": "OVERFLOWING_BIN",
+      "priority": "HIGH"
+    },
+    "rpc_result": null,
+    "setup": null,
+    "http_status": 422,
+    "response": {
+      "detail": [
+        {
+          "type": "missing",
+          "loc": [
+            "estimated_quantity_kg"
+          ],
+          "msg": "a SMART_BIN request must carry an explicit estimated_quantity_kg (0.01-2000); no category default is substituted"
+        }
+      ]
+    }
+  },
+  {
+    "name": "estimated_quantity_kg_None",
+    "method": "POST",
+    "path": "/api/dispatch/requests",
+    "payload": {
+      "source": "SMART_BIN",
+      "source_id": "IND-001",
+      "reference": "IND-001-C1",
+      "latitude": 12.9719,
+      "longitude": 77.6412,
+      "category": "OVERFLOWING_BIN",
+      "priority": "HIGH",
+      "estimated_quantity_kg": null
+    },
+    "rpc_result": null,
+    "setup": null,
+    "http_status": 422,
+    "response": {
+      "detail": [
+        {
+          "type": "missing",
+          "loc": [
+            "estimated_quantity_kg"
+          ],
+          "msg": "a SMART_BIN request must carry an explicit estimated_quantity_kg (0.01-2000); no category default is substituted"
+        }
+      ]
+    }
+  },
+  {
+    "name": "estimated_quantity_kg_0",
+    "method": "POST",
+    "path": "/api/dispatch/requests",
+    "payload": {
+      "source": "SMART_BIN",
+      "source_id": "IND-001",
+      "reference": "IND-001-C1",
+      "latitude": 12.9719,
+      "longitude": 77.6412,
+      "category": "OVERFLOWING_BIN",
+      "priority": "HIGH",
+      "estimated_quantity_kg": 0
+    },
+    "rpc_result": null,
+    "setup": null,
+    "http_status": 422,
+    "response": {
+      "detail": [
+        {
+          "type": "greater_than_equal",
+          "loc": [
+            "estimated_quantity_kg"
+          ],
+          "msg": "Input should be greater than or equal to 0.01",
+          "input": 0
+        }
+      ]
+    }
+  },
+  {
+    "name": "estimated_quantity_kg_2000.01",
+    "method": "POST",
+    "path": "/api/dispatch/requests",
+    "payload": {
+      "source": "SMART_BIN",
+      "source_id": "IND-001",
+      "reference": "IND-001-C1",
+      "latitude": 12.9719,
+      "longitude": 77.6412,
+      "category": "OVERFLOWING_BIN",
+      "priority": "HIGH",
+      "estimated_quantity_kg": 2000.01
+    },
+    "rpc_result": null,
+    "setup": null,
+    "http_status": 422,
+    "response": {
+      "detail": [
+        {
+          "type": "less_than_equal",
+          "loc": [
+            "estimated_quantity_kg"
+          ],
+          "msg": "Input should be less than or equal to 2000",
+          "input": 2000.01
+        }
+      ]
+    }
+  },
+  {
+    "name": "parent_counts",
+    "method": "GET",
+    "path": "/api/dispatch/requests/DR-5001",
+    "payload": null,
+    "rpc_result": null,
+    "setup": "one_open_one_cancelled",
+    "http_status": 200,
+    "response": {
+      "request_id": "DR-5001",
+      "source": "SMART_BIN",
+      "source_id": "IND-001",
+      "reference": null,
+      "status": "COLLECTED",
+      "category": "OTHER",
+      "priority": "LOW",
+      "estimated_quantity_kg": 50.0,
+      "estimated_quantity_source": "PROVIDED",
+      "latitude": 1.0,
+      "longitude": 1.0,
+      "area": null,
+      "address": null,
+      "created_at": "2026-12-19T09:00:00+00:00",
+      "collected_at": null,
+      "truck_id": null,
+      "assignment_status": null,
+      "cancelled_at": null,
+      "open_follow_ups": 1,
+      "cancelled_follow_ups": 1
+    }
+  }
+]
