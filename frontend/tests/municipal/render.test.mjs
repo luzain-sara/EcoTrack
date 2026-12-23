@@ -306,6 +306,25 @@ test('Settings starts from the logged-in admin and says preferences are session-
   assert.ok(!html.includes('admin@ecotrack.demo'))
 })
 
+test('Settings reports the real state of the smart bin service, never a fixed "Operational"', async () => {
+  // reached and refreshed fine
+  withBins({ errors: {} })
+  let html = await page('settings')
+  assert.ok(html.includes('<h2>Operational</h2>') && html.includes('Smart bin service reachable'))
+  // data on screen but the latest refresh failed
+  withBins({ errors: { bins: 'Network Error' } })
+  html = await page('settings')
+  assert.ok(html.includes('<h2>Degraded</h2>') && html.includes('Showing the last known readings') && !html.includes('<h2>Operational</h2>'))
+  // never reached: demonstration data
+  globalThis.__BINS_SNAPSHOT = { errors: { bins: 'Network Error' } }
+  html = await page('settings')
+  assert.ok(html.includes('<h2>Demonstration</h2>') && html.includes('demonstration data shown') && !html.includes('<h2>Operational</h2>'))
+  // still loading
+  globalThis.__BINS_SNAPSHOT = { loading: true, errors: {} }
+  html = await page('settings')
+  assert.ok(html.includes('<h2>Checking</h2>') && !html.includes('<h2>Operational</h2>'))
+})
+
 test('the sidebar shows the logged-in admin, not a hard-coded name', async () => {
   const html = await page('overview')
   assert.ok(html.includes('<strong>Test Person</strong>') && html.includes('class="avatar">TP<'))
