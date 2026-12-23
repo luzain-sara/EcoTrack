@@ -14,7 +14,7 @@ from app.db import get_db
 from app.routers.complaints import clean_text
 from app.schemas import (IncidentCreated, IncidentDetail, IncidentStatusUpdate, IncidentSummary,
                          ReferralRequest)
-from app.services import events, storage
+from app.services import events, rate_limit, storage
 from app.services.complaints import one_hour_ago
 
 router = APIRouter(tags=["incidents"])
@@ -103,6 +103,14 @@ def report_incident(
         if path:
             storage.remove_image(db, storage.EVIDENCE_BUCKET, path)
         raise
+
+    # Same two-step limit as complaints (see app/services/rate_limit.py): requests that arrive together can all pass the count above, so count again
+    # now that this report is stored and withdraw it, before any history or notification refers to it, if the limit has been passed.
+    if (rate_limit.exceeded_after_insert(db, "incidents", "reporter_id", user.id, get_settings().incidents_per_hour)
+            and rate_limit.withdraw(db, "incidents", incident_id)):
+        if path:
+            storage.remove_image(db, storage.EVIDENCE_BUCKET, path)
+        raise HTTPException(429, "Too many reports in the last hour. In an emergency call 112.")
 
     events.add_incident_history(db, incident_id, new_status="SUBMITTED", internal=False,
                                 changed_by=user.id)

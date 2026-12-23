@@ -9,7 +9,7 @@ from app.config import get_settings
 from app.constants import ComplaintCategory, ComplaintStatus
 from app.db import get_db
 from app.schemas import ComplaintCreated, ComplaintDetail, ComplaintStats, ComplaintSummary
-from app.services import events, storage
+from app.services import events, rate_limit, storage
 from app.services import complaints as service
 
 router = APIRouter(prefix="/complaints", tags=["complaints"])
@@ -67,6 +67,14 @@ def create_complaint(
         if image_path:
             storage.remove_image(db, storage.COMPLAINT_BUCKET, image_path)
         raise
+
+    # The check above and this insert are not one step: requests that arrive together can all pass it. Re-count now that the row exists and, if the
+    # limit has been passed, take this row back before anything else refers to it (app/services/rate_limit.py explains why this is sufficient).
+    if (rate_limit.exceeded_after_insert(db, "complaints", "citizen_id", user.id, get_settings().complaints_per_hour)
+            and rate_limit.withdraw(db, "complaints", complaint_id)):
+        if image_path:
+            storage.remove_image(db, storage.COMPLAINT_BUCKET, image_path)
+        raise HTTPException(429, "Too many complaints in the last hour. Please try again later.")
 
     if image_path:
         db.table("complaint_images").insert(

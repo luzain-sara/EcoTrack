@@ -109,6 +109,10 @@ class _Query:
         self.action, self.payload = "update", payload
         return self
 
+    def delete(self):
+        self.action = "delete"
+        return self
+
     def _filter(self, test):
         self.filters.append(test)
         return self
@@ -155,6 +159,10 @@ class _Query:
             return SimpleNamespace(data=[deepcopy(row)], count=None)
 
         matched = [row for row in rows if all(test(row) for test in self.filters)]
+        if self.action == "delete":
+            for row in matched:
+                rows.remove(row)
+            return SimpleNamespace(data=deepcopy(matched), count=None)
         if self.action == "update":
             for row in matched:
                 row.update(self.payload)
