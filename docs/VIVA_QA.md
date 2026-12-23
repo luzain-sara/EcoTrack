@@ -199,6 +199,20 @@ Besides that, it showed that Supabase rejects non-deliverable email domains, and
 Confirm-email setting was on (it has since been switched off for the demo and registration re-tested).
 Both are documented in `docs/SUPABASE_SETUP.md`.
 
+## G2. Added 2026-12-23
+
+**36. How do you know that every route is protected, including ones added later?**
+`backend/tests/test_authorization_matrix.py` reads the application's own route list (its OpenAPI schema) and calls every operation with no token, a forged token, a citizen, a driver, an ordinary admin and an incident officer. Only the health routes answer without a login, only the listed citizen routes work for a citizen or a driver, and the officer-only incident routes refuse an ordinary admin. A route added without a check fails the test. I checked the test by removing the admin check from one route: it failed.
+
+**37. What happens when a login stops being valid while the page is open?**
+Supabase refreshes tokens and signs the browser out when that fails. If the server stops accepting the session earlier (signed out on another device, account removed) the API answers 401. The browser now ends its local session, the router sends the user to the login page, and the page says "Your session has ended. Please log in again." once. Only a 401 from a browser that holds a session does this. Checked with unit tests and in a real browser with a stand-in session; **not** against the real Supabase project, so whether "sign out everywhere" makes the server answer 401 at once is untested.
+
+**38. Could someone get around the complaint limit by sending many requests at once?**
+Possibly by a few. The limit counts the citizen's complaints in the last hour and then inserts, so simultaneous requests at the limit can all pass the check. It needs a database-side counter to be exact. Low severity (10 an hour), documented, not fixed.
+
+**39. Why does every request ask Supabase who you are?**
+So that a signed-out or removed account stops working immediately, and the role is always read fresh from the database. The price is one Auth call and one profile query per request. Caching the token would be faster and would delay revocation; for this system I chose revocation.
+
 ## H. Limitations — say these before the examiner does
 
 - No database transactions: a status update and its history row are two separate calls. A crash
