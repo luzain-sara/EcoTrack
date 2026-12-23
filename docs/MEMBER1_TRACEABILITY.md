@@ -21,9 +21,9 @@ Legend: **Y** = done, **-** = not done, **n/a** = does not apply. Nothing in the
 |---|---|---|---|---|---|---|
 | R1 | A bin's device sends weight and fill readings with its own key; bad input is refused | Y `smartbins/validation.py`, `devices.py`, `routers.py` | Y | - | - | `test_smartbins_telemetry.py`, `test_smartbins_contract_safety.py` |
 | R2 | Weight and ultrasonic fail independently: one signal alone is accepted, none is refused | Y `validation.py`, `ingest.py` | Y | - | - | `test_smartbins_telemetry.py`, `test_smartbins_firmware_emitted.py` (real firmware output) |
-| R3 | Duplicates, retries, old and future device timestamps are handled | Y `ingest.py`, `validation.py` | Y (known gap: a retry of a reading **without** a device time is stored twice, see section 3) | - | - | `test_smartbins_telemetry.py` |
+| R3 | Duplicates, retries, old and future device timestamps are handled | Y `ingest.py`, `validation.py` | Y. A reading **without** a device time is now recognised on retry by the firmware's `reading_id`, but only when `BIN_READING_ID_STORAGE` is on, which needs the column in the proposal `docs/proposals/smart_bin_reading_identity.proposal.sql` (not applied anywhere; off by default). Without the flag, or from the single-bin sketch, a clockless retry is still stored twice | - | - | `test_smartbins_telemetry.py`, `test_smartbins_reading_identity.py`, real PostgreSQL run (below) |
 | R4 | Keys can be rotated and revoked; a revoked key stops working at once; a key writes only its own bin | Y `devices.py` | Y | - | - | `test_smartbins_telemetry.py` (rotation end to end, cross-bin 403) |
-| R5 | Abuse limits: body size, per-key rate, also across workers | Y `devices.py` | Y (the cross-worker limit counts stored readings and can overshoot under true concurrency) | - | - | `test_smartbins_telemetry.py` |
+| R5 | Abuse limits: body size, per-key rate, also across workers | Y `devices.py` | Y (the cross-worker limit counts stored readings and overshot by 0 to 3 readings per 12 simultaneous requests on real PostgreSQL, measured and left as it is) | - | - | `test_smartbins_telemetry.py` |
 | R6 | A silent bin is marked offline and an alert is raised even when nobody looks | Y `monitor.py`, `offline_watch.py` | Y | - | - | `test_smartbins_alerts.py`, `test_smartbins_offline_watch.py` |
 | R7 | Alerts open on transitions, close automatically, can be resolved by an official, and the resolution survives refresh and polling | Y `alerts.py`, `monitor.py` | Y (also in a real browser against the real API over a fake database, 19 of 19 checks) | - | - | `test_smartbins_alerts.py`, `frontend/tests/municipal/render.test.mjs` |
 | R8 | History and analytics over a chosen window, including windows larger than the row cap | Y `monitor.py` | Y | - | - | `test_smartbins_history_scale.py`, `test_smartbins_api.py` |
@@ -40,7 +40,7 @@ Legend: **Y** = done, **-** = not done, **n/a** = does not apply. Nothing in the
 | R19 | One ESP32 reads two bins (two ultrasonic sensors, two load cells) with independent calibration, queues and retry | Y `hardware/esp32_dual_bin/` | Y compiled (four variants, no warnings) and host-tested; real payloads accepted by the backend | - | **-** | `hardware/tests/test_dual_core.cpp`, `test_smartbins_dual_firmware.py`, `test_smartbins_firmware_emitted.py` |
 | R20 | One bin's sensor failing does not stop the other bin or the other sensor | Y | Y in the host test (scripted outage, key revocation, silent sensors) | - | **-** | `hardware/tests/test_dual_core.cpp` |
 | R21 | Telemetry is off by default and the default binary holds no key, URL or Wi-Fi code | Y `config.h` | Y (`nm` and `strings` on the default binary) | - | n/a | run recorded in `HARDWARE_SETUP.md` 12.1 |
-| R22 | The database objects (migrations 008, 009, 011) behave as the backend expects | Y `supabase/migrations/` | Y in PGlite (513 of 513 SQL tests); **PGlite is a single connection, so real concurrency is untested** | **-** (not applied to any project) | n/a | `supabase/tests/` |
+| R22 | The database objects (migrations 008, 009, 011) behave as the backend expects | Y `supabase/migrations/` | Y in PGlite (513 of 513 SQL tests); PGlite is a single connection, so concurrency was run separately on a throwaway local PostgreSQL 17 (`supabase/tests/realpg`, not the shared project) | **-** (not applied to any project) | n/a | `supabase/tests/` |
 
 ## 2. What was found and fixed in this verification pass (2026-12-23)
 
@@ -58,12 +58,14 @@ Legend: **Y** = done, **-** = not done, **n/a** = does not apply. Nothing in the
 
 ## 3. Known limits (not fixed, stated rather than hidden)
 
-* **Readings without a usable device time** (clock not set, or unparseable, or too far from the server clock, in which case the time is ignored and the receive time used): the duplicate rule needs `measured_at`, so a retry after a lost answer is stored twice. Averages are barely affected. Fix needs a new dedupe key.
-* **Two truly simultaneous readings from one bin** could let the older overwrite `last_reading_at`. A device posts sequentially, so the window is tiny, but there is no real-PostgreSQL concurrency test.
+* **Readings without a usable device time** (clock not set, or unparseable, or too far from the server clock): the `(bin, measured_at)` rule cannot see their retry. **Addressed in code** by a per-reading `reading_id` from the two-bin firmware (unchanged across retries, independent per bin, new random part on every boot) and `BIN_READING_ID_STORAGE` (default off). It becomes effective only after the additive column of the **proposal** is applied by someone who owns the hosted project, in the right order, then the flag is switched on. The single-bin sketch and old firmware send no id.
+* **Two simultaneous readings from one bin** overwrote `last_reading_at` and the latest values (found by the real-PostgreSQL run, which a single-connection database could not show). **Fixed**: the update is conditional on the `last_reading_at` it was decided from, and the loser decides again; removing the condition makes the test fail.
+* **What the real-PostgreSQL run does not cover**: PostgREST (replaced by a psycopg adapter), several operating-system processes (threads), Supabase Auth, a hosted project. It is opt-in and never touches Supabase.
+* **Device rate limit** under 12 simultaneous requests can store 0 to 3 more than the limit (measured, three runs). Left: an abuse limit.
 * **Analytics still loads raw rows** (up to 20000 per bin, sampled above that). A SQL aggregate or a daily roll-up table would remove the cap.
 * **Firmware**: `telemetry::tick` can block for about 10 s on a failed HTTP attempt, delaying both bins' measurements (not their delivery independence). Not measured on hardware.
 * **Dashboard**: analytics are not auto-refreshed; the notification popover does not close on an outside click; the Overview fill bars did not render in headless screenshots (probably chart animation; not confirmed either way).
-* **Migration proposals, deliberately without a number** (010 is Luzain's): (a) SQL aggregation or daily roll-up table for analytics and retention; (b) a dedupe key for readings without a device time. Neither is needed for current behaviour and neither has been written.
+* **Migration proposals, deliberately without a number** (010 is Luzain's): (a) SQL aggregation or daily roll-up table for analytics and retention; (b) the reading-identity column, written as `docs/proposals/smart_bin_reading_identity.proposal.sql` (no number, not in `supabase/migrations`, not applied). (a) has not been written.
 
 ## 4. Genuine dependencies on Luzain
 
@@ -76,9 +78,11 @@ Legend: **Y** = done, **-** = not done, **n/a** = does not apply. Nothing in the
 
 | Check | Result |
 |---|---|
-| Backend `pytest` (all of `backend/tests`, with a C++ compiler available) | 1426 passed, 8 skipped. All 8 skips are Member 3 integration tests that wait for Member 2's additive fields (`truck_id`, assignment status) in her pushed shape: a dependency on Luzain, not on this module |
-| SQL tests (PGlite) | 513 of 513 passed |
-| Frontend `npm test` | 268 of 268 passed |
+| Backend `pytest` (all of `backend/tests`, ZIG compiler set so the firmware emitter tests run) | 1459 passed, 16 skipped: 8 real-PostgreSQL tests (opt-in, they run under `node run.mjs`, where all 8 pass) and 8 that wait for Member 2's additive fields |
+| SQL tests (PGlite) | 541 of 541 passed (includes 28 for the reading-identity proposal) |
+| Frontend `npm test` | 269 of 269 passed |
+| Real PostgreSQL 17, local and throwaway (`supabase/tests/realpg`, `node run.mjs`) | 8 of 8 tests, three consecutive runs: identical retries store one, one open cycle, one open alert per (bin, type), no lost update; two mutations fail the matching test |
+| Browser harness (`frontend/tests/browser`, `npm run test:browser -- member1`) | 19 of 19; Supabase and the database are stubbed, the real FastAPI routes run |
 | `npm run lint` / `npm run build` | exit 0 / built (a 500 kB chunk-size notice only) |
 | Firmware compile, `arduino-cli` 1.6.1, `esp32:esp32` 4.0.0, HX711 0.7.0, `--warnings all` | default, dual with telemetry dry run, and two live-send variants: exit 0, no warnings (sizes in `HARDWARE_SETUP.md` 12.1) |
 | Host C++ tests, C++11 and C++17, `-Wall -Wextra -Wpedantic` | pass, no warnings |

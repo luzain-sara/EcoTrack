@@ -66,6 +66,11 @@ touches a teammate's branch, applies a migration or sends a request anywhere. Ev
 | `fill_level_percent` | integer 0-100 | HC-SR04 distance, empty and full calibration on the device | `null` when no valid distance |
 | `distance_cm` | number, cm, 1 decimal | HC-SR04 (median of 5 pings, temperature corrected) | raw, so the server can recompute the fill level with its own calibration |
 | `timestamp` | ISO-8601 UTC string, or `null` | device clock set by NTP | **`null` when the clock is not synchronised**; the device never invents a time |
+| `reading_id` | string, 1-40 of `A-Za-z0-9._-`, **optional** (two-bin firmware only, only when telemetry is enabled) | `<8 hex digits chosen at random on every boot>-<that bin's own count>`, for example `9f3a51c2-17` | the identity of **this reading**, made once and **identical on every retry** of it, so the backend can refuse a repeat even when `timestamp` is `null`. The two bins count separately (both start at `-1`; the server scopes it by bin), a restart changes the hex part, no flash state is used, and a clash needs the same 32-bit boot value twice (about 1 in 4 billion per restart). Older firmware and the single-bin sketch never send it. Sent last, after `timestamp` |
+
+**Retry identity (`reading_id`).** Without it, a reading sent before the clock is set has no `(bin, timestamp)` key, so a retry after a lost response was stored twice. With it the backend stores the id
+and a unique index per bin refuses the second copy (`200 duplicate`). That needs the additive column in `docs/proposals/smart_bin_reading_identity.proposal.sql` (a proposal, not a migration, no number) and
+`BIN_READING_ID_STORAGE=true`; with the default `false` the id is accepted and ignored and nothing changes for any client.
 
 **Interval:** 30 s. The sketch prints one payload every 30 s; with telemetry enabled it would queue and send it. At 30 s a bin produces 2880 readings a day.
 

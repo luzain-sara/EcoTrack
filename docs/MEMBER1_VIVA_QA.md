@@ -28,7 +28,7 @@ Issue a second key, put it on the device, then revoke the old one; a revoked key
 Body size is capped, each key has a per-minute limit, and a second limit counts readings already stored for the bin, so it holds even with several API workers. Known limit: under truly simultaneous requests it can overshoot by the number in flight.
 
 **8. What if the same reading is sent twice, or arrives late?**
-A reading with a valid device time is deduplicated on (bin, time). A device time that cannot be parsed, or is too far from the server's clock (an unsynchronised ESP32), is **ignored, not refused**: the reading is accepted and stamped with its receive time. Known gap: such a reading, and one sent before the ESP32 has the clock, has nothing to deduplicate on, so a retry after a lost answer is stored twice. Averages are barely affected; a fix needs a new key and therefore a migration, which is proposed but not written.
+A reading with a valid device time is deduplicated on (bin, time). A device time that cannot be parsed, or is too far from the server's clock (an unsynchronised ESP32), is **ignored, not refused**: the reading is accepted and stamped with its receive time. Such a reading, and one sent before the ESP32 has the clock, has no time to deduplicate on. The two-bin firmware therefore gives every reading an identity (`<random boot value>-<that bin's count>`, made once and resent unchanged on every retry; each bin counts separately; a restart changes the random part; no flash state). The backend can refuse a repeat of that identity, but only when `BIN_READING_ID_STORAGE` is on, and that needs an additive column that exists only as a **proposal with no migration number** (`docs/proposals/`); it is off by default and not applied anywhere. Until then, and for the single-bin sketch, such a retry is still stored twice (averages barely affected). Measured on a local PostgreSQL: 12 identical simultaneous retries store one row with the column and the flag, and twelve without.
 
 ## C. Alerts, offline and analytics
 
@@ -75,7 +75,7 @@ The HC-SR04 echoes at 5 V and ESP32 pins tolerate 3.3 V. Two 1 kΩ-2 kΩ divider
 ## F. Limits to state before the examiner finds them
 
 * Nothing was run against the shared Supabase project or any hosted service; migrations 008, 009 and 011 are not applied anywhere.
-* PGlite (the SQL test engine) is a single connection, so real concurrency is untested; two truly simultaneous readings from one bin could let an older one overwrite the "last reading" time.
+* PGlite is a single connection, so concurrency was run separately on a throwaway local PostgreSQL 17 (`supabase/tests/realpg`; threads, a psycopg adapter in place of PostgREST, never Supabase). It found a real lost update (an older reading overwriting the "last reading" time), which is fixed and guarded by a test that fails without the fix. Not covered: PostgREST, several processes, a hosted project. The per-device rate limit can still store up to 3 above its limit under 12 simultaneous requests (measured).
 * No hardware test of any kind: accuracy, drift, range, power, waterproofing, mounting.
 * Accessibility was checked with render tests and a headless browser, not a screen reader or a keyboard session.
 * The fleet side (migration 010, repeated POST of a cancelled request, expired-lease orphans) is Luzain's and unfinished.

@@ -94,6 +94,8 @@ drivers get 403, no token gets 401.
 {"bin_id": "IND-001", "weight_kg": 3.42, "fill_level_percent": 76, "distance_cm": 21.5, "timestamp": "2026-12-20T09:59:30Z"}
 ```
 
+`reading_id` is an **optional** sixth field (1-40 of `A-Za-z0-9._-`, else `422 INVALID_READING_ID`) that the two-bin firmware sends and keeps identical on every retry of one reading (section 10: "Retry identity"). Clients that do not send it are unaffected.
+
 `bin_id` is required and must equal the key's bin. At least one of `weight_kg`, `fill_level_percent`, `distance_cm`. If only
 `distance_cm` is sent the server computes the fill level from the bin's calibration. `weight_kg` may not exceed the bin's own
 `rated_kg` (a reading above the rating is a faulty sensor, `422 WEIGHT_ABOVE_RATING`; one at 90% of it raises a
@@ -103,9 +105,9 @@ server's receive time is always kept.
 | Answer | Meaning |
 |---|---|
 | `201 {"status":"accepted","bin_id","received_at","level_state","online":true,"alerts_opened":[...],"alerts_resolved":n}` | stored |
-| `200 {"status":"duplicate",...}` | same `(bin, timestamp)` seen before; nothing changed (safe to drop from the queue) |
+| `200 {"status":"duplicate",...}` | same `(bin, timestamp)` seen before, or (only with `BIN_READING_ID_STORAGE` on) the same `(bin, reading_id)`; nothing changed (safe to drop from the queue). A reading that carried an id is answered with `reading_id_dedupe: true/false`, which says whether the repeat protection is on |
 | `401` / `403` / `413` / `429` | see section 3 |
-| `422 VALIDATION_ERROR` + `errors[]` (`INVALID_BIN_ID`, `NOT_A_NUMBER`, `NOT_FINITE`, `NOT_AN_INTEGER`, `OUT_OF_RANGE`, `UNKNOWN_FIELD`, `NO_MEASUREMENT`, `WEIGHT_ABOVE_RATING`) | nothing stored; a retry can never succeed |
+| `422 VALIDATION_ERROR` + `errors[]` (`INVALID_BIN_ID`, `NOT_A_NUMBER`, `NOT_FINITE`, `NOT_AN_INTEGER`, `OUT_OF_RANGE`, `UNKNOWN_FIELD`, `NO_MEASUREMENT`, `WEIGHT_ABOVE_RATING`, `INVALID_READING_ID`) | nothing stored; a retry can never succeed |
 | `400 INVALID_JSON` | not JSON |
 
 ### Admin (`/api/smart-bins`)
@@ -218,14 +220,17 @@ Device behaviour on errors: a `4xx` other than 408/429 drops the reading with a 
 * **Automatic dispatch exists now (section 11), switched off by default** (`BIN_FLEET_URL` empty). It has been exercised only against a fake of Member 2's
   service and against her real routes driven in-process with scripted database calls. **No two-service run, no hosted run.** Open contract questions are in section 11.12.
 * **Retention is opt-in and off** (`BIN_READING_RETENTION_DAYS`, section 8); at 30 s a bin adds about 2,880 rows a day. Pick a number before a long deployment.
-* **Rate limiting**: the in-process limiter is per worker; the shared limit counts stored readings and can overshoot by the number of simultaneous requests (section 3).
+* **Rate limiting**: the in-process limiter is per worker; the shared limit counts stored readings, then stores (check, then insert), so it can overshoot by the number of requests in flight. **Measured** on real PostgreSQL (limit 5 a minute, 12 simultaneous readings, three runs of 8 rounds): 0-3 readings above the limit per round (means 1.1, 0.2, 0.4). Left as it is: an abuse limit, not a safety limit.
 * **Offline detection** has an independent in-process watcher (section 7); it is not leader-elected across workers.
-* **Not covered by any test**: true concurrency against a real PostgreSQL (PGlite is a single connection). Two truly simultaneous readings from one bin could let the older overwrite `last_reading_at`
-  (the conditional update only protects level and weight alarms); a device posts sequentially so the window is tiny, but it is unproven.
-* **Readings without a device time** (sent before the clock is set) have `measured_at` null and the duplicate rule is `(bin_id, measured_at) where measured_at is not null`, so a retry of such a reading
-  after a lost answer is stored twice. Harmless for averages; fixing it needs a different key (migration proposal below).
-* **Migration proposals (no number allocated; nothing is applied or written):** (a) SQL aggregation or a daily roll-up table for analytics and for retention (keeps history after raw rows are purged);
-  (b) a dedupe key for readings with no device time (for example a device sequence number). Neither is needed for the current behaviour. Migration 010 is Luzain's.
+* **Real concurrency is now tested, opt-in** (`supabase/tests/realpg/`: a throwaway local PostgreSQL 17 started by `node run.mjs`, the real routes over a psycopg adapter, one connection per thread; never Supabase). It found and the code now fixes
+  a **lost update**: two simultaneous readings from one bin could let the older overwrite `last_reading_at` and the latest values (the conditional update only protected level and weight alarm). The update now also requires `last_reading_at` to be
+  what the decision was made from, and the loser decides again (6 attempts; the test fails if the condition is removed). What the harness does **not** prove: PostgREST (replaced by the adapter), several processes (threads in one), a hosted project.
+  Measured with 12 simultaneous readings: exactly one stored for identical retries, exactly one open collection cycle, exactly one open alert per (bin, type).
+* **Retry identity (`reading_id`).** A reading without a device time has `measured_at` null, so the `(bin_id, measured_at)` index cannot recognise its retry. The two-bin firmware now sends `reading_id`; with `BIN_READING_ID_STORAGE=true` it is stored and a unique
+  `(bin_id, device_reading_id)` index refuses the second copy, whichever worker it reaches (measured: 12 identical simultaneous retries store one; without the id they store 12). **It stays off by default** and needs the additive column of
+  `docs/proposals/smart_bin_reading_identity.proposal.sql`, a **proposal with no migration number** (tested on PGlite after 008/009/011 and on real PostgreSQL; not applied anywhere). Switching the flag on before the column exists makes every reading that carries an id fail with 502.
+  The single-bin sketch and older firmware send no id, so a clockless retry from them is still stored twice (harmless for averages).
+* **Migration proposals (no number allocated; nothing is applied):** (a) SQL aggregation or a daily roll-up table for analytics and for retention (keeps history after raw rows are purged); (b) the reading-identity column above. Migration 010 is Luzain's.
 * **HTTPS from the device** needs the root CA of the host; `http://` is refused unless a lab switch is set.
 * **The bin service must be deployed** and `BIN_API_URL`/`BIN_API_KEY` set on Member 3's side (both empty today).
 
@@ -336,6 +341,7 @@ The weight-near-rating alert uses the same gross figure.
 | `BIN_DISPATCH_TIMEOUT_SECONDS` / `_MAX_ATTEMPTS` | 10 / 8 | per call timeout, attempts before `FAILED` |
 | `BIN_DISPATCH_BACKOFF_BASE_SECONDS` / `_MAX_SECONDS` | 30 / 900 | retry delay: base times 2 per attempt, capped |
 | `BIN_DISPATCH_CLAIM_SECONDS` | 120 | lease on a cycle being sent (lookup and POST); raised automatically to twice the worst-case call plus 15 s |
+| `BIN_READING_ID_STORAGE` | `false` | store a device's `reading_id` and refuse a repeat of it. **Switch on only after** the reading-identity column exists (proposal in `docs/proposals/`); with `false` an id is accepted and ignored |
 | `BIN_AUTO_REARM_AFTER_COLLECTED` | `false` | `true` lets a collected bin re-arm by itself; leave off until the fleet confirms what `COLLECTED` means for leftover work |
 | `BIN_DISPATCH_PASS_SECONDS` / `_POLL_SECONDS` / `_POLL_MAX_BACKOFF_SECONDS` | 60 / 60 / 900 | scheduler pass, status poll, poll back-off cap |
 | `BIN_DISPATCH_BATCH` | 25 | cycles handled per pass |

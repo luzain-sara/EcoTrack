@@ -91,7 +91,7 @@ sending 12 at the same instant is not normal use. The limit is never exceeded.
 * It is **threads in one Python process**, not several uvicorn workers or several machines. The database side is identical (separate connections,
   separate transactions); the in-process Python lock of the limiter is deliberately bypassed in the limit test.
 * No network latency, no Supabase connection pooler, no hosted-project settings. Supabase Auth and Storage are stubbed in the Member 3 tests.
-* Hosted behaviour is still checked by `docs/HOSTED_VERIFICATION_CHECKLIST.md`, which has not been run.
+* Hosted behaviour is still checked by the hosted verification steps (`docs/HOSTED_VERIFICATION_CHECKLIST.md` on the Member 1 branch, `docs/INTEGRATION_GUIDE.md` on the Member 3 branch), which have not been run.
 
 ## Troubleshooting
 
