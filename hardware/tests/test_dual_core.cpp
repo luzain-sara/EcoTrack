@@ -122,6 +122,49 @@ int main() {
     CHECK(q.failedAttempt(1000) && q.count == 0 && q.droppedAttempts == 1); }                                     // the last attempt drops it
   { CHECK(sendRetryDelayMs(1) == SEND_RETRY_MIN_MS && sendRetryDelayMs(2) == 2 * SEND_RETRY_MIN_MS && sendRetryDelayMs(200) == SEND_RETRY_MAX_MS); }
 
+  // ---- uptime beyond 2^31 ms (24.8 days): a queue that may send "now" must still send (regression: nextSendMs == 0 used to stall it)
+  { const uint32_t late[] = {2147483648u, 3000000000u, 4000000000u, 0xFFFFFFF0u};
+    for (uint32_t t : late) {
+      PayloadQueue q; q.clear(); q.push("p", t);
+      CHECK(q.mayTrySend(t));                                          // fresh queue, never failed
+      q.push("q", t); q.pop(); CHECK(q.mayTrySend(t));                 // after a successful send
+      q.failedAttempt(t); CHECK(!q.mayTrySend(t) && !q.mayTrySend(t + SEND_RETRY_MIN_MS - 1) && q.mayTrySend(t + SEND_RETRY_MIN_MS));   // retry delay still honoured, wrap-safe
+      q.clear(); q.push("old", t - 250000u); q.push("new", t); q.expire(t, QUEUE_MAX_AGE_MS); CHECK(q.count == 1 && q.mayTrySend(t));   // after an expiry
+      q.deferSend(t, 5000); CHECK(!q.mayTrySend(t + 4999) && q.mayTrySend(t + 5000));
+    } }
+
+  // ---- two queues, one radio: the round robin never lets one bin hold the other back
+  { PayloadQueue qs[2]; qs[0].clear(); qs[1].clear();
+    CHECK(pickBinToSend(qs, 2, 0, 1000) == -1);                        // nothing queued
+    qs[1].push("b", 1000); CHECK(pickBinToSend(qs, 2, 0, 1000) == 1);  // only bin B has something: B goes first even when A is "next"
+    qs[0].push("a", 1000); CHECK(pickBinToSend(qs, 2, 0, 1000) == 0 && pickBinToSend(qs, 2, 1, 1000) == 1);
+    qs[0].failedAttempt(1000);                                         // bin A waits for its retry delay ...
+    CHECK(pickBinToSend(qs, 2, 0, 1001) == 1);                         // ... and bin B is served at once
+    qs[1].pop(); CHECK(pickBinToSend(qs, 2, 0, 1001) == -1 && pickBinToSend(qs, 2, 0, 1000 + SEND_RETRY_MIN_MS) == 0); }
+
+  // ---- a whole outage / revocation timeline, driven exactly as telemetry::tick() drives the queues (no Arduino, a scripted server)
+  { PayloadQueue qs[2]; qs[0].clear(); qs[1].clear();
+    int nextBin = 0; uint32_t t = 100000; int sentA = 0, sentB = 0, droppedA = 0;
+    int serverA = 503, serverB = 200;                                  // bin A's key is failing at first, bin B's server is fine
+    for (int step = 0; step < 400; step++) {
+      t += 1000;
+      if (step % 5 == 0) { qs[0].push("{\"bin\":\"A\"}", t); qs[1].push("{\"bin\":\"B\"}", t); }
+      if (step == 150) serverA = 200;                                  // bin A recovers
+      if (step == 250) serverA = 401;                                  // later bin A's key is revoked
+      for (int i = 0; i < 2; i++) qs[i].expire(t, QUEUE_MAX_AGE_MS);
+      const int bin = pickBinToSend(qs, 2, nextBin, t);
+      if (bin < 0) continue;
+      nextBin = (bin + 1) % 2;
+      const int code = bin == 0 ? serverA : serverB;
+      const SendOutcome o = classifyHttp(code);
+      if (o == SendOutcome::SENT) { qs[bin].pop(); (bin == 0 ? sentA : sentB)++; }
+      else if (o != SendOutcome::RETRY) { qs[bin].pop(); if (bin == 0) droppedA++; }
+      else qs[bin].failedAttempt(t);
+    }
+    CHECK(sentB == 80);                                                // every one of bin B's 80 readings arrived, whatever happened to bin A
+    CHECK(sentA > 0 && droppedA > 0);                                  // bin A delivered after recovering and dropped (not retried) after the 401
+    CHECK(qs[0].count <= QUEUE_LEN && qs[1].count == 0); }
+
   // ---- HTTP answers: what is retried and what is dropped
   CHECK(classifyHttp(200) == SendOutcome::SENT && classifyHttp(201) == SendOutcome::SENT);
   CHECK(classifyHttp(401) == SendOutcome::DROP_KEY_REJECTED && classifyHttp(403) == SendOutcome::DROP_WRONG_BIN);

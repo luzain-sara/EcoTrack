@@ -132,11 +132,7 @@ static void tick() {
   }
 
   // Pick the next bin (round robin) that has something to send and is allowed to try now.
-  int bin = -1;
-  for (int k = 0; k < NUM_BINS; k++) {
-    const int candidate = (nextBin_ + k) % NUM_BINS;
-    if (queue_[candidate].mayTrySend(now)) { bin = candidate; break; }
-  }
+  const int bin = dualbin::pickBinToSend(queue_, NUM_BINS, nextBin_, now);
   if (bin < 0) return;
   nextBin_ = (bin + 1) % NUM_BINS;
   dualbin::PayloadQueue& q = queue_[bin];
@@ -150,7 +146,7 @@ static void tick() {
   if (why) {
     static uint32_t lastWarn[NUM_BINS] = {0, 0};
     if (lastWarn[bin] == 0 || now - lastWarn[bin] > 60000) { Serial.printf("Telemetry bin %s: not sending (%s)\n", nameFor(bin), why); lastWarn[bin] = now; }
-    q.nextSendMs = now + 5000;                     // look again later; do not spin
+    q.deferSend(now, 5000);                       // look again later; do not spin (wrap-safe)
     return;
   }
   if (WiFi.status() != WL_CONNECTED) return;      // keep the queue; retry after reconnecting

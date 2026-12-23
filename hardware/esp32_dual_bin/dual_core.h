@@ -189,9 +189,10 @@ struct PayloadQueue {
   int      head, count;
   uint32_t droppedOldest, droppedExpired, droppedAttempts;
   uint8_t  sendFailures;                     // consecutive failed attempts of the head, drives the retry delay
-  uint32_t nextSendMs;
+  uint32_t nextSendMs;                       // only meaningful while `deferred` is true
+  bool     deferred;                         // false = may send now. NEVER encode "now" as nextSendMs == 0: (int32_t)(millis() - 0) turns negative after 24.8 days of uptime and would stall the queue until millis() wraps
 
-  void clear() { head = 0; count = 0; droppedOldest = droppedExpired = droppedAttempts = 0; sendFailures = 0; nextSendMs = 0; }
+  void clear() { head = 0; count = 0; droppedOldest = droppedExpired = droppedAttempts = 0; sendFailures = 0; nextSendMs = 0; deferred = false; }
   bool empty() const { return count == 0; }
   bool push(const char* payload, uint32_t nowMs) {
     const size_t n = payload ? strlen(payload) : 0;
@@ -204,12 +205,14 @@ struct PayloadQueue {
     return true;
   }
   const char* front() const { return count > 0 ? slot[head] : nullptr; }
-  void pop() { if (count > 0) { head = (head + 1) % QUEUE_LEN; count--; sendFailures = 0; nextSendMs = 0; } }
+  void pop() { if (count > 0) { head = (head + 1) % QUEUE_LEN; count--; sendFailures = 0; nextSendMs = 0; deferred = false; } }
   // Drops the readings that are too old to be useful (their device time would be refused or their meaning stale).
   void expire(uint32_t nowMs, uint32_t maxAgeMs) {
-    while (count > 0 && (uint32_t)(nowMs - enqueuedMs[head]) > maxAgeMs) { head = (head + 1) % QUEUE_LEN; count--; droppedExpired++; sendFailures = 0; nextSendMs = 0; }
+    while (count > 0 && (uint32_t)(nowMs - enqueuedMs[head]) > maxAgeMs) { head = (head + 1) % QUEUE_LEN; count--; droppedExpired++; sendFailures = 0; nextSendMs = 0; deferred = false; }
   }
-  bool mayTrySend(uint32_t nowMs) const { return count > 0 && (int32_t)(nowMs - nextSendMs) >= 0; }
+  bool mayTrySend(uint32_t nowMs) const { return count > 0 && (!deferred || (int32_t)(nowMs - nextSendMs) >= 0); }
+  // Do not try again before `delayMs` from now (wrap-safe, see `deferred`).
+  void deferSend(uint32_t nowMs, uint32_t delayMs) { nextSendMs = nowMs + delayMs; deferred = true; }
   // After a failed attempt of the head: count it, schedule the next try, and drop the reading when its attempts are used up.
   // Returns true when the reading was dropped.
   bool failedAttempt(uint32_t nowMs);
@@ -225,9 +228,19 @@ inline bool PayloadQueue::failedAttempt(uint32_t nowMs) {
   if (count == 0) return false;
   if (attempts[head] < 255) attempts[head]++;
   if (sendFailures < 255) sendFailures++;
-  nextSendMs = nowMs + sendRetryDelayMs(sendFailures);
+  deferSend(nowMs, sendRetryDelayMs(sendFailures));
   if (attempts[head] >= SEND_MAX_ATTEMPTS) { droppedAttempts++; pop(); return true; }
   return false;
+}
+
+// Round robin: the first bin at or after `start` whose queue has something to send and may try now; -1 when none. A bin that is
+// waiting for its retry delay (or has nothing queued) is skipped, so one bin's trouble never makes the other bin wait.
+inline int pickBinToSend(const PayloadQueue* queues, int n, int start, uint32_t nowMs) {
+  for (int k = 0; k < n; k++) {
+    const int candidate = (start + k) % n;
+    if (queues[candidate].mayTrySend(nowMs)) return candidate;
+  }
+  return -1;
 }
 
 enum class SendOutcome : uint8_t { SENT, RETRY, DROP_KEY_REJECTED, DROP_WRONG_BIN, DROP_REJECTED };

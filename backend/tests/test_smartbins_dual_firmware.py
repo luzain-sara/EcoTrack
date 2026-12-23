@@ -130,7 +130,8 @@ def test_telemetry_keeps_one_queue_one_key_and_one_retry_clock_per_bin():
     assert "bin == 0 ? TELEMETRY_DEVICE_KEY_A : TELEMETRY_DEVICE_KEY_B" in TELEMETRY
     assert "postOne(keyFor(bin), q.front())" in TELEMETRY, "a bin's payload is sent with that bin's key"
     assert "dualbin::keysProblem(TELEMETRY_DEVICE_KEY_A, TELEMETRY_DEVICE_KEY_B)" in TELEMETRY
-    assert "q.failedAttempt(now)" in TELEMETRY and "const int candidate = (nextBin_ + k) % NUM_BINS" in TELEMETRY, "round robin, one request per call"
+    assert "q.failedAttempt(now)" in TELEMETRY and "dualbin::pickBinToSend(queue_, NUM_BINS, nextBin_, now)" in TELEMETRY, "round robin, one request per call"
+    assert "const int candidate = (start + k) % n" in CORE and "mayTrySend(nowMs)" in body("inline int pickBinToSend", CORE)
     assert "telemetry::submit(i, payload)" in INO and "idFor(bin)" in TELEMETRY
     assert "X-Device-Key" not in INO and "TELEMETRY_DEVICE_KEY" not in INO, "the sketch itself never touches a key"
 
