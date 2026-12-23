@@ -222,6 +222,60 @@ def test_the_sensor_coming_back_resolves_the_offline_alert(api, bdb, key, tick):
     assert api.get("/api/smart-bins/IND-001", headers=ADMIN).json()["online"] is True
 
 
+def test_an_official_resolving_an_offline_alert_is_not_reopened_by_the_next_dashboard_poll(api, bdb, key, tick):
+    """The sweep runs on every list call. Without an episode check a still-silent bin would get its alert back seconds after an
+    official resolved it (docs/SMART_BIN_BACKEND.md: a manually resolved alert is not raised again for the same episode)."""
+    send(api, key, reading(fill=30))
+    tick.advance(600)
+    api.post("/api/smart-bins/sweep", headers=ADMIN)
+    alert = alerts_of(bdb, "OPEN", "OFFLINE")[0]
+    done = api.post(f"/api/smart-bins/alerts/{alert['id']}/resolve", headers=ADMIN, json={"note": "technician is on the way"})
+    assert done.status_code == 200 and done.json()["resolution"] == "MANUAL"
+    for _ in range(3):
+        tick.advance(30)
+        assert api.get("/api/smart-bins", headers=ADMIN).status_code == 200
+        assert api.get("/api/smart-bins/alerts", headers=ADMIN).status_code == 200
+        assert api.get("/api/smart-bins/analytics", headers=ADMIN).status_code == 200
+        assert api.post("/api/smart-bins/sweep", headers=ADMIN).json()["offline_alerts_opened"] == []
+    assert not alerts_of(bdb, "OPEN", "OFFLINE") and len(alerts_of(bdb, alert_type="OFFLINE")) == 1
+    assert api.get("/api/smart-bins/IND-001", headers=ADMIN).json()["status"] == "OFFLINE"          # the bin is still SHOWN as offline
+
+
+def test_a_second_silence_after_the_sensor_came_back_is_a_new_episode_with_a_new_alert(api, bdb, key, tick):
+    send(api, key, reading(fill=30))
+    tick.advance(600)
+    api.post("/api/smart-bins/sweep", headers=ADMIN)
+    alert = alerts_of(bdb, "OPEN", "OFFLINE")[0]
+    api.post(f"/api/smart-bins/alerts/{alert['id']}/resolve", headers=ADMIN, json={})
+    send(api, key, reading(fill=31))                                       # the sensor reports again ...
+    tick.advance(600)                                                      # ... and goes silent again
+    assert api.post("/api/smart-bins/sweep", headers=ADMIN).json()["offline_alerts_opened"] == ["IND-001"]
+    assert len(alerts_of(bdb, alert_type="OFFLINE")) == 2 and len(alerts_of(bdb, "OPEN", "OFFLINE")) == 1
+
+
+def test_the_sweep_reads_the_open_offline_alerts_once_instead_of_inserting_for_every_offline_bin(api, bdb, key, tick):
+    """Every dashboard poll sweeps. A bin that is already marked offline must cost no failed INSERT (database error log noise)."""
+    send(api, key, reading(fill=30))
+    tick.advance(600)
+    api.post("/api/smart-bins/sweep", headers=ADMIN)
+    inserts = []
+    real = bdb.table
+
+    def spy(name):
+        table = real(name)
+        if name == "smart_bin_alerts":
+            original = table.insert
+            table.insert = lambda row, *a, **k: (inserts.append(row), original(row, *a, **k))[1]
+        return table
+    bdb.table = spy
+    try:
+        for _ in range(3):
+            api.get("/api/smart-bins", headers=ADMIN)
+    finally:
+        bdb.table = real
+    assert inserts == []
+
+
 def test_a_bin_that_never_reported_is_no_data_not_offline(api, bdb, key, tick):
     tick.advance(100000)
     view = api.get("/api/smart-bins/IND-001", headers=ADMIN).json()

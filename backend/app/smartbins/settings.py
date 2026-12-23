@@ -17,6 +17,16 @@ class BinSettings(BaseSettings):
     # Weight vs the load cell rating (fractions of the bin's rated_kg).
     bin_weight_alarm_fraction: float = 0.90
     bin_weight_clear_fraction: float = 0.80
+    # Offline detection without anyone looking at the dashboard: a background pass opens the OFFLINE alert of a bin that went silent.
+    # The dashboard shows a silent bin as OFFLINE on every read regardless (computed from its last reading); this pass only makes the
+    # persistent alert exist (and carry the right time) when nobody is polling. 0 switches it off; values 1..14 are raised to 15.
+    bin_offline_sweep_seconds: int = 60
+    # Raw reading retention. 0 = keep every reading forever (the DEFAULT: nothing is ever deleted unless an operator opts in). A bin reporting every
+    # 30 s adds 2 880 rows a day. When set, readings older than this many days are deleted in small batches by the background watcher; the bin's
+    # latest state, its alerts and its collection cycles are separate rows and are never touched. Values 1..29 are raised to 30. Analytics and
+    # history can never look back further than this.
+    bin_reading_retention_days: int = 0
+    bin_retention_batch: int = 2000                # rows deleted per hourly pass (a backlog is worked off over several passes)
     # Collection detection in analytics: a fall of at least this many percentage points between readings.
     bin_collection_drop_points: int = 40
 
