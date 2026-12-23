@@ -42,7 +42,7 @@ from fastapi import HTTPException
 from app.services import complaints as service
 from app.services import dispatch_state, events
 from app.services.dispatch import (BUSINESS, BUSINESS_MESSAGES, CONTRACT, DispatchError, interpret_fleet_status,
-                                   interpret_recommendation)
+                                   interpret_follow_ups, interpret_recommendation)
 
 log = logging.getLogger("dispatch.flow")
 
@@ -310,6 +310,27 @@ def withdraw_assignment(db, complaint: dict, actor_id: str, info: dict, replaced
     return True
 
 
+def _collected_report(status: str, left: dict) -> dict:
+    """What "Check fleet status" tells an officer when the fleet says COLLECTED but the complaint is not resolved. The leftover counts decide
+    whether that is a partial collection (see services/collection_reconcile.py) or a report that simply has not arrived. A count that is
+    missing is never read as "nothing left"."""
+    stuck = " The complaint is still Verified because no collection report has been applied yet; the fleet team's collection report moves it to In progress." if status == "VERIFIED" else ""
+    if not left["known"]:
+        return {"consistent": False, "message": "The fleet service says the waste was collected, but it did not say whether any leftover work remains, "
+                "so the complaint cannot be resolved from here. Ask the fleet team to resend the collection report."}
+    if left["open"]:
+        n = left["open"]
+        return {"consistent": status != "VERIFIED", "message": f"The fleet service collected part of the waste and {n} follow-up request{'s' if n != 1 else ''} for the rest "
+                f"{'are' if n != 1 else 'is'} still open. The complaint resolves automatically when all of it is collected.{stuck}"}
+    if left["cancelled"]:
+        n = left["cancelled"]
+        return {"consistent": False, "message": f"The fleet service collected part of the waste, but {n} follow-up request{'s' if n != 1 else ''} for the rest "
+                f"{'were' if n != 1 else 'was'} cancelled, so it will not collect all of it. The complaint will not resolve by itself: decide whether to resolve it "
+                f"or ask the fleet team.{stuck}"}
+    return {"consistent": False, "message": "The fleet service says the waste was collected, but the complaint is not resolved. "
+            "Ask the fleet team to resend the collection report."}
+
+
 def reconcile(db, dispatcher, complaint: dict, actor_id: str) -> dict:
     """Compare with Member 2's own record: settle a PENDING cancellation and detect a withdrawn truck.
     Returns a small report. Changes a complaint only in the two ways described in the module doc."""
@@ -318,7 +339,8 @@ def reconcile(db, dispatcher, complaint: dict, actor_id: str) -> dict:
         raise HTTPException(409, "This complaint was never sent to the dispatch service")
     if not service.has_dispatch_sync_columns(complaint):
         raise HTTPException(503, "Checking the fleet status needs database migration 005_member3_dispatch_sync.sql.")
-    info = interpret_fleet_status(dispatcher.get_status(request_id))
+    body = dispatcher.get_status(request_id)
+    info, left = interpret_fleet_status(body), interpret_follow_ups(body)
     upstream = info["request_status"]
     marker, status = complaint.get("dispatch_cancel_status"), complaint["status"]
     report = {"upstream_status": upstream, "assignment_status": info["assignment_status"], "consistent": True,
@@ -339,8 +361,7 @@ def reconcile(db, dispatcher, complaint: dict, actor_id: str) -> dict:
             report["message"] = (f"The fleet service shows the request as {upstream or 'unknown'}, so the cancellation did not take effect. "
                                  "You can try to reject or mark duplicate again.")
         if upstream == "COLLECTED" and status in {"VERIFIED", "ASSIGNED", "IN_PROGRESS"}:
-            report |= {"consistent": False, "message": "The fleet service says the waste was collected, but the complaint is not resolved. "
-                       "Ask the fleet team to resend the collection report."}
+            report |= _collected_report(status, left)
         elif info["awaiting"] and status == "ASSIGNED" and marker is None and not dispatcher.is_mock:
             # (the built-in sample client is stateless: it must never be read as "the fleet took the truck back")
             if withdraw_assignment(db, complaint, actor_id, info):

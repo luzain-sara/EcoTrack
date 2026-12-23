@@ -71,9 +71,14 @@ def collection_status(update: CollectionStatusUpdate, db=Depends(get_db), dispat
                          {**extra, **{k: v for k, v in decision.info.items() if k in {"code", "kind", "upstream_status"}}})
             return JSONResponse(status_code=409, content={"detail": decision.detail, "code": decision.code})
         collection_reconcile.adopt(db, complaint, decision.target, decision.info,
-                                   update.notes if decision.target == "RESOLVED" else None)
+                                   update.notes if decision.target == "RESOLVED" else None, reported=update.status)
         events.audit(db, None, "COLLECTION_STATUS_RECEIVED", "complaint", complaint["id"],
                      {"status": update.status, "request_id": update.request_id, "reconciled": True})
+        if decision.reason.startswith("partial_collection"):
+            # part of the waste was collected and the rest is open or was cancelled: the complaint is IN_PROGRESS, never RESOLVED
+            collection_reconcile.record_partial(db, complaint, decision, update.status)
+            if decision.code:
+                return JSONResponse(status_code=409, content={"detail": decision.detail, "code": decision.code})
         return {"status": decision.target}
     if complaint["status"] in {"SUBMITTED", "UNDER_REVIEW"}:
         events.audit(db, None, "COLLECTION_STATUS_REFUSED", "complaint", complaint["id"],
@@ -83,6 +88,23 @@ def collection_status(update: CollectionStatusUpdate, db=Depends(get_db), dispat
             "code": "COMPLAINT_NOT_ASSIGNED"})
     # ASSIGNED / IN_PROGRESS: the fleet may have swapped the truck since we stored it; show the truck that is really coming
     collection_reconcile.refresh_truck(db, dispatcher, complaint)
+
+    if (update.status == "COLLECTED" and complaint["status"] in {"ASSIGNED", "IN_PROGRESS"} and not getattr(dispatcher, "is_mock", True)
+            and not update.request_id.startswith("MOCK-")):
+        # A COLLECTED report resolves the complaint only when the fleet itself says ALL of the waste was collected (no open and no cancelled
+        # follow-up request). A partial collection moves the complaint to IN_PROGRESS and is answered 409 so the sender retries.
+        decision = collection_reconcile.check_collected(dispatcher, complaint, update.request_id)
+        if decision is not None and decision.kind == "refuse":
+            events.audit(db, None, "COLLECTION_STATUS_REFUSED", "complaint", complaint["id"],
+                         {**details, "complaint_status": complaint["status"], "reason": decision.reason,
+                          **{k: v for k, v in decision.info.items() if k in {"code", "kind", "upstream_status"}}})
+            return JSONResponse(status_code=409, content={"detail": decision.detail, "code": decision.code})
+        if decision is not None:                                          # a partial collection
+            collection_reconcile.adopt(db, complaint, "IN_PROGRESS", decision.info, None, reported=update.status)
+            events.audit(db, None, "COLLECTION_STATUS_RECEIVED", "complaint", complaint["id"],
+                         {"status": update.status, "request_id": update.request_id, "partial": True})
+            collection_reconcile.record_partial(db, complaint, decision, update.status)
+            return JSONResponse(status_code=409, content={"detail": decision.detail, "code": decision.code})
 
     target = "IN_PROGRESS" if update.status == "IN_PROGRESS" else "RESOLVED"
     if target == "IN_PROGRESS" and complaint["status"] == "RESOLVED":
