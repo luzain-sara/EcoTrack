@@ -20,6 +20,8 @@ from tests.conftest import auth
 PUBLIC = {("GET", "/"), ("GET", "/health")}
 KEY_PROTECTED_PREFIX = ("/api/integrations/",)          # header key, never a user token
 FLEET_PREFIXES = ("/api/fleet", "/api/dispatch")         # Member 2's module (separate branch): its own auth, not judged here
+DRIVER_PREFIX = ("/api/driver",)                          # Member 2's driver-role routes: a driver is meant to call them (their own checks)
+DEVICE_KEY_ROUTES = {("POST", "/api/telemetry/readings")}  # Member 1's ESP32 route: X-Device-Key, never a user token
 
 # Any signed-in user may call these; the handler then limits the data to the caller's own rows.
 CITIZEN_OK = {
@@ -75,6 +77,11 @@ def test_nothing_answers_without_a_valid_token(client, method, path):
 def test_citizens_and_drivers_reach_only_the_citizen_routes(client, method, path, who):
     if (method, path) in PUBLIC or (method, path) in CITIZEN_OK or path.startswith(FLEET_PREFIXES + KEY_PROTECTED_PREFIX):
         return
+    if (method, path) in DEVICE_KEY_ROUTES:
+        assert call(client, method, path, who=who).status_code == 401, "a user token must not open a device route"
+        return
+    if who == "driver" and path.startswith(DRIVER_PREFIX):
+        return                                            # drivers are the audience of these routes; a citizen is still refused below
     status = call(client, method, path, who=who).status_code
     assert status == 403, f"{who} got {status} on {method} {path}: add an authorisation check or list it in CITIZEN_OK"
 
