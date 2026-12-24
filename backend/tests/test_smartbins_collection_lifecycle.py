@@ -190,7 +190,7 @@ def test_a_partial_collection_leaves_the_bin_unarmed_until_it_is_seen_empty(live
         push(live, weight=weight)
     assert len(rows(live)) == 1 and cycle(live)["rearmed_at"] is None
     shown = live.api.get(f"{API}/IND-001/collection", headers=ADMIN).json()
-    assert shown["current"]["leftover_status"] == "NOT_VISIBLE_TO_THIS_KEY" and shown["current"]["rearm"]["held"] is True
+    assert shown["current"]["leftover_status"] == "NONE" and shown["current"]["rearm"]["held"] is True        # the fleet reported 0 open / 0 cancelled follow-ups
 
 
 def test_a_leftover_request_created_by_a_driver_is_not_visible_to_this_key_so_the_bin_must_read_empty_first(live, enabled):

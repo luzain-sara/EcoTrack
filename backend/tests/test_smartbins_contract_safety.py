@@ -68,8 +68,10 @@ def test_an_earlier_cycles_request_is_never_adopted_even_when_it_is_the_only_one
     assert [p["reference"] for p in enabled.calls_of("POST")] == ["IND-001-C1", "IND-001-C2", "IND-001-C2"]
 
 
-def test_a_request_with_another_cycles_reference_that_the_fleet_returns_is_not_tracked_as_ours(unit, enabled, auto_rearm):
-    """Member 2's create is idempotent per (source, source_id) while a request is open, so a POST can answer with a request of ANOTHER cycle."""
+def test_a_request_with_another_cycles_reference_that_an_older_fleet_returns_is_not_tracked_as_ours(unit, enabled, auto_rearm):
+    """BEFORE migration 010 Member 2's create was idempotent per (source, source_id) while a request is open, so a POST could answer with a request
+    of ANOTHER cycle. The finalized fleet answers ACTIVE_REQUEST_EXISTS instead (next test); this keeps the defence against the old answer."""
+    enabled.legacy_idempotency = True
     push(unit, weight=9.5)
     run(unit, enabled)
     assert cycle(unit)["fleet_request_id"] == "DR-5001"
@@ -83,6 +85,31 @@ def test_a_request_with_another_cycles_reference_that_the_fleet_returns_is_not_t
     enabled.collect("DR-5001")                                                                  # once that request is finished the next attempt creates cycle 2's own
     run(unit, enabled, advance=31)
     assert rows(unit)[1]["fleet_request_id"] == "DR-5002" and rows(unit)[1]["state"] == "ACTIVE"
+
+
+def test_the_finalized_fleet_refuses_a_second_live_request_and_it_is_parked_untouched_until_an_official_retries(unit, enabled, auto_rearm):
+    """ACTIVE_REQUEST_EXISTS: cycle 2's create while the fleet still holds cycle 1's request open. Nothing is adopted, overwritten or cancelled, the
+    cycle is parked FAILED with a dedicated code (no automatic retry), the message names the other request, and an official's Retry later sends the
+    very same frozen payload."""
+    push(unit, weight=9.5)
+    run(unit, enabled)
+    one = rows(unit)[0]
+    one.update(state="COLLECTED", closed_at=clock.iso(unit.tick.now()), collected_at=clock.iso(unit.tick.now()), rearmed_at=clock.iso(unit.tick.now()))
+    push(unit, weight=9.6)
+    frozen = dict(rows(unit)[1]["payload"])
+    run(unit, enabled)
+    two = rows(unit)[1]
+    assert two["state"] == "FAILED" and two["last_error_code"] == "FLEET_ACTIVE_REQUEST_EXISTS" and two["fleet_request_id"] is None
+    assert "DR-5001" in two["last_error_message"] and "earlier collection" in two["last_error_message"] and two["attempts"] == 1
+    assert len(enabled.requests) == 1 and enabled.requests[0]["reference"] == "IND-001-C1" and enabled.requests[0]["status"] == "PENDING_APPROVAL"
+    assert not enabled.calls_of("CANCEL")
+    posts = len(enabled.calls_of("POST"))
+    run(unit, enabled, advance=3600)
+    assert len(enabled.calls_of("POST")) == posts, "a parked cycle is never retried automatically"
+    enabled.collect("DR-5001")
+    assert unit.api.post(f"{API}/IND-001/collection/retry", headers=ADMIN).status_code == 200
+    two = rows(unit)[1]
+    assert two["fleet_request_id"] == "DR-5002" and two["state"] == "ACTIVE" and two["payload"] == frozen
 
 
 def test_an_open_request_carrying_another_cycles_reference_is_neither_adopted_nor_overwritten_by_this_cycles_post(unit, enabled):
@@ -110,11 +137,27 @@ def test_a_failed_lookup_never_leads_to_a_blind_second_post(unit, enabled):
     assert cycle(unit)["fleet_request_id"] == "DR-5001" and len(enabled.requests) == 1 and len(enabled.calls_of("POST")) == 1
 
 
-def test_a_request_that_cannot_be_attributed_blocks_the_retry_instead_of_being_guessed(unit, enabled):
+def test_an_open_request_with_no_reference_is_another_collection_and_blocks_the_post(unit, enabled):
+    """Under the finalized contract this key's create ALWAYS carries the cycle key, so an unreferenced open request is somebody else's (staff,
+    an older contract): it is never adopted, and no create is sent into a bin that holds it."""
     push(unit, weight=9.5)
     enabled.fail("POST", timeout())                                                             # nothing was created
     run(unit, enabled)
-    foreign_request(enabled, unit.tick, reference=None)                                         # created later, no reference: whose is it?
+    foreign_request(enabled, unit.tick, reference=None)
+    run(unit, enabled, advance=31)
+    assert len(enabled.calls_of("POST")) == 1 and cycle(unit)["state"] == "PENDING_SEND"
+    assert cycle(unit)["last_error_code"] == "FLEET_OTHER_OPEN_REQUEST" and cycle(unit)["fleet_request_id"] is None
+
+
+def test_a_listed_request_that_cannot_even_be_placed_blocks_the_retry_instead_of_being_guessed(unit, enabled):
+    push(unit, weight=9.5)
+    enabled.fail("POST", timeout())
+    run(unit, enabled)
+    enabled.requests.append({"request_id": "DR-9400", "source": "SMART_BIN", "source_id": None, "reference": None, "status": "OPEN",
+                             "estimated_quantity_kg": 3.0, "created_at": clock.iso(unit.tick.now()), "truck_id": None, "assignment_status": None, "cancelled_at": None})
+    enabled.requests[-1]["source_id"] = "IND-001"
+    real = enabled.list_page
+    enabled.list_page = lambda source_id, limit=50, offset=0: [{**r, "source_id": None} if r["request_id"] == "DR-9400" else r for r in real(source_id, limit, offset)]
     run(unit, enabled, advance=31)
     assert len(enabled.calls_of("POST")) == 1 and cycle(unit)["state"] == "PENDING_SEND"
     assert cycle(unit)["last_error_code"] == "FLEET_LOOKUP_UNDECIDABLE" and cycle(unit)["fleet_request_id"] is None
@@ -159,7 +202,7 @@ def test_by_default_a_collected_bin_is_not_rearmed_even_when_it_reads_empty(unit
     assert len(rows(unit)) == 1 and rows(unit)[0]["rearmed_at"] is None and len(enabled.requests) == 1
     shown = unit.api.get(f"{API}/IND-001/collection", headers=ADMIN).json()["current"]
     assert shown["stage"] == "COLLECTED" and shown["rearm"]["held"] is True and shown["needs_attention"] is True
-    assert shown["leftover_status"] == "NOT_VISIBLE_TO_THIS_KEY" and "driver-assistance" in shown["message"]
+    assert shown["leftover_status"] == "NONE" and "driver-assistance" in shown["message"]
 
 
 def test_the_listing_shows_a_collected_bin_that_waits_for_confirmation(unit, enabled):
@@ -381,11 +424,12 @@ def test_a_cycle_cancelled_locally_cannot_be_overwritten_by_a_late_sender(unit, 
     row = dict(cycle(unit))
     enabled.during_post = lambda: cycle(unit).update(state="CANCELLED", closed_at=clock.iso(unit.tick.now()), cancelled_at=clock.iso(unit.tick.now()),
                                                      claim_token=None, claim_until=None)
-    assert dispatcher.send_one(unit.db, enabled, dict(row), unit.tick.now()) == "lost_claim"
-    assert cycle(unit)["state"] == "CANCELLED" and cycle(unit)["fleet_request_id"] is None
-    # `cancel_locally` refuses while a lease is live, so this needs an expired lease; the request the late POST created is then an orphan in the
-    # fleet that the log names (docs/SMART_BIN_BACKEND.md section 11.12) and a fleet officer can cancel. It is never auto-cancelled from here.
-    assert len(enabled.requests) == 1 and ("CANCEL", ("DR-5001", "")) not in enabled.calls
+    assert dispatcher.send_one(unit.db, enabled, dict(row), unit.tick.now()) == "orphaned"
+    # `cancel_locally` refuses while a lease is live, so this needs an expired lease. The request the late POST created is NOT left behind: it is
+    # recorded on the cancelled cycle and cancelled through the fleet's own (guarded) cancel API; the cycle itself stays CANCELLED and unchanged.
+    assert cycle(unit)["state"] == "CANCELLED" and len(enabled.requests) == 1
+    assert cycle(unit)["fleet_request_id"] == "DR-5001" and enabled.requests[0]["status"] == "CANCELLED" and len(enabled.calls_of("CANCEL")) == 1
+    assert cycle(unit)["cancel_state"] == "DONE" and cycle(unit)["last_error_code"] is None
 
 
 # ================================================================ 6. independent sensor failures and safe re-arm

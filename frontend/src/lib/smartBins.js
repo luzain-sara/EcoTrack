@@ -92,7 +92,7 @@ export function binRows(items = []) {
 
 // ---------------------------------------------------------------- collection requests (SMART_BIN requests to the fleet service)
 const STAGE_TONE = { SEND_FAILED: 'bad', AWAITING_WEIGHT: 'bad', NO_TRUCK: 'wait', PENDING_APPROVAL: 'wait', RECOMMENDING: 'wait', WAITING_TO_SEND: 'wait',
-  RETRYING: 'wait', BLOCKED_BY_FOLLOW_UP: 'wait', INTEGRATION_OFF: 'wait', ASSIGNED: 'info', EN_ROUTE: 'info', COLLECTED: 'ok', CANCELLED: 'idle' }
+  RETRYING: 'wait', BLOCKED_BY_FOLLOW_UP: 'wait', NEEDS_INVESTIGATION: 'bad', COMPETING_REQUEST: 'bad', REQUEST_LEFT_IN_FLEET: 'bad', INTEGRATION_OFF: 'wait', ASSIGNED: 'info', EN_ROUTE: 'info', COLLECTED: 'ok', CANCELLED: 'idle' }
 
 /** A quantity an official MEASURED (0.01 to 2000 kg, two decimals), checked here the way the server checks it. Returns the number, or null. */
 export function measuredQuantity(text) {
@@ -117,6 +117,7 @@ export function collectionRows(items = []) {
     message: c.message, needsAttention: c.needs_attention === true, waiting: c.waiting_for_truck === true,
     kg: trim(c.estimated_quantity_kg), kgSource: c.estimate_source, trigger: c.trigger?.source || null,
     enteredAt: c.estimate_entry?.entered_at || null, enteredNote: c.estimate_entry?.note || null, canEnterQuantity: c.can_enter_quantity === true,
+    openFollowUps: c.follow_up?.open_follow_ups ?? null, leftoverStatus: c.leftover_status || null, leftovers: c.leftovers || null,
     blocked: c.follow_up?.blocked === true, blockedSince: c.follow_up?.since || null, blockedChecks: c.follow_up?.checks ?? 0, nextCheck: c.follow_up?.next_check_at || null,
     fleetId: c.fleet?.request_id || null, truck: c.fleet?.truck_id || null, assignment: c.fleet?.assignment_status || null, reassignments: c.fleet?.reassignments || 0,
     attempts: c.send?.attempts ?? 0, maxAttempts: c.send?.max_attempts ?? null, uncertain: c.send?.outcome_uncertain === true, nextAttempt: c.send?.next_attempt_at || null,
@@ -129,7 +130,7 @@ export const collectionByBin = (rows = []) => Object.fromEntries(rows.map((r) =>
 export function collectionStats(rows = []) {
   const count = (test) => rows.filter(test).length
   return { open: count((r) => r.state !== 'COLLECTED'), needsAttention: count((r) => r.needsAttention), waitingForTruck: count((r) => r.waiting),
-    enRoute: count((r) => r.stage === 'EN_ROUTE'), failed: count((r) => r.stage === 'SEND_FAILED'), awaitingRearm: count((r) => r.rearmHeld),
+    enRoute: count((r) => r.stage === 'EN_ROUTE'), failed: count((r) => ['SEND_FAILED', 'NEEDS_INVESTIGATION', 'COMPETING_REQUEST', 'REQUEST_LEFT_IN_FLEET'].includes(r.stage)), awaitingRearm: count((r) => r.rearmHeld),
     blocked: count((r) => r.blocked) }
 }
 

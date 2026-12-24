@@ -590,6 +590,36 @@ test('a request held because an earlier collection still has follow-up work open
   assert.ok(!/NaN|>undefined<|undefined kg/.test(html))
 })
 
+test('a held request shows how many follow-up requests the fleet named', async () => {
+  const held = cycle('IND-102', { state: 'PENDING_SEND', stage: 'BLOCKED_BY_FOLLOW_UP', stage_label: 'Waiting for earlier follow-up work to close', waiting_for_truck: false, can_retry: true,
+    message: 'Waiting.', fleet: { request_id: null }, send: { attempts: 0, max_attempts: 8, outcome_uncertain: false },
+    follow_up: { blocked: true, since: '2026-12-20T10:00:00+00:00', checks: 2, open_follow_ups: 3, next_check_at: '2026-12-20T10:05:00+00:00' } })
+  const html = await collectionPage(COLLECTIONS([held]))
+  assert.ok(html.includes('3 open follow-up request(s); held 2 times since'))
+})
+
+test('structural fleet problems read as needing an investigation, not as a wait, and are counted as needing attention', async () => {
+  const parked = (stage, label, code) => cycle('IND-102', { state: 'FAILED', stage, stage_label: label, needs_attention: true, can_retry: true, waiting_for_truck: false,
+    message: 'Ask the fleet team.', fleet: { request_id: null }, send: { attempts: 1, max_attempts: 8, outcome_uncertain: false }, error: { code, message: 'x' } })
+  for (const [stage, label, code] of [['NEEDS_INVESTIGATION', 'Fleet service needs an official investigation', 'FLEET_FOLLOW_UP_CHAIN_TOO_DEEP'],
+    ['COMPETING_REQUEST', 'Another open request exists for this bin', 'FLEET_ACTIVE_REQUEST_EXISTS'], ['REQUEST_LEFT_IN_FLEET', 'Cancelled here, but a request exists in the fleet', 'FLEET_ORPHANED_REQUEST']]) {
+    const html = await collectionPage(COLLECTIONS([parked(stage, label, code)]))
+    assert.ok(html.includes(label) && html.includes('stage-chip bad') && html.includes('<span>Needs attention</span><strong>1</strong>'), stage)
+    assert.ok(html.includes(code) && !html.includes('stage-chip wait') && !/NaN|>undefined</.test(html), stage)
+  }
+})
+
+test('a collected bin shows the fleet\'s follow-up counts, or says they were not reported', async () => {
+  const collected = (extra) => cycle('IND-102', { state: 'COLLECTED', stage: 'COLLECTED', stage_label: 'Collected', can_retry: false, can_cancel: false, waiting_for_truck: false,
+    message: 'Done.', rearm: { held: true, can_confirm: true }, ...extra })
+  const open = await collectionPage(COLLECTIONS([collected({ leftover_status: 'OPEN', leftovers: { open: 2, cancelled: 1, read_at: '2026-12-20T10:00:00+00:00' } })]))
+  assert.ok(open.includes('fleet follow-up requests: 2 open, 1 cancelled') && open.includes('(refused while any is open)'))
+  const none = await collectionPage(COLLECTIONS([collected({ leftover_status: 'NONE', leftovers: { open: 0, cancelled: 0, read_at: '2026-12-20T10:00:00+00:00' } })]))
+  assert.ok(none.includes('fleet follow-up requests: 0 open, 0 cancelled') && !none.includes('refused while any is open'))
+  const unknown = await collectionPage(COLLECTIONS([collected({ leftover_status: 'NOT_VISIBLE_TO_THIS_KEY' })]))
+  assert.ok(unknown.includes('the fleet did not report follow-up counts') && !/NaN|>undefined</.test(unknown))
+})
+
 test('a quantity an official measured is labelled as theirs, with the time and the note; a sensor weight is labelled as the sensor\'s', async () => {
   const official = cycle('IND-102', { estimate_source: 'OFFICIAL', estimated_quantity_kg: 12.35, estimate_entry: { entered_by: 'u9', entered_at: '2026-12-20T09:30:00+00:00', note: 'depot scale' } })
   const html = await collectionPage(COLLECTIONS([official]))
@@ -613,7 +643,7 @@ test('a collected bin that waits for an official shows the leftover warning and 
     message: 'The fleet reports this collection as done. If the truck left waste behind, the fleet may have opened a driver-assistance request that this system cannot see.',
     rearm: { held: true, automatic: false, rearmed_at: null, can_confirm: false } })
   const html = await collectionPage(COLLECTIONS([held]))
-  assert.ok(html.includes('Confirm and re-arm') && html.includes('driver-assistance request') && html.includes('leftover work that is not visible here'))
+  assert.ok(html.includes('Confirm and re-arm') && html.includes('driver-assistance request') && html.includes('the fleet did not report follow-up counts'))
   assert.ok(html.includes('<span>Awaiting re-arm</span><strong>1</strong>') && html.includes('<span>Needs attention</span><strong>1</strong>'))
   assert.ok(!html.includes('Re-arm bin<'), 'the confirmation step is not shown until the official opens it')
 })

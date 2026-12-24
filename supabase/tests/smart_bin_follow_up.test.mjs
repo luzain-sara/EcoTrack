@@ -92,18 +92,27 @@ for (const [label, setup] of [['with automatic grants', AUTO_GRANTS], ['without 
       assert.equal((await row(cancelled)).follow_up_checks, 1)
     })
 
-    test('an official quantity is always attributed: OFFICIAL needs the time it was entered, and nothing else may carry attribution', async () => {
+    test('a NEW official quantity is always attributed, and nothing but an official quantity may carry attribution', async () => {
       const bin = await newBin()
       await rejects(`insert into public.smart_bin_collection_cycles (bin_id, cycle_no, cycle_key, state, trigger_source, estimated_kg, estimate_source, payload, payload_frozen_at, next_attempt_at)
-                     values ($1, 1, 'A-1', 'PENDING_SEND', 'MANUAL', 5, 'OFFICIAL', $2::jsonb, now(), now())`, [bin, PAYLOAD], /smart_bin_cycles_official_quantity_attributed/)
+                     values ($1, 1, 'A-1', 'PENDING_SEND', 'MANUAL', 5, 'OFFICIAL', $2::jsonb, now(), now())`, [bin, PAYLOAD], /an official quantity records when it was entered/)
       await rejects(`insert into public.smart_bin_collection_cycles (bin_id, cycle_no, cycle_key, state, trigger_source, estimated_kg, estimate_source, payload, payload_frozen_at, next_attempt_at, estimate_entered_at)
-                     values ($1, 1, 'A-1', 'PENDING_SEND', 'WEIGHT', 5, 'SENSOR_NET_WEIGHT', $2::jsonb, now(), now(), now())`, [bin, PAYLOAD], /smart_bin_cycles_official_quantity_attributed/)
+                     values ($1, 1, 'A-1', 'PENDING_SEND', 'WEIGHT', 5, 'SENSOR_NET_WEIGHT', $2::jsonb, now(), now(), now())`, [bin, PAYLOAD], /smart_bin_cycles_attribution_only_official/)
       await rejects(`insert into public.smart_bin_collection_cycles (bin_id, cycle_no, cycle_key, state, trigger_source, estimate_entered_at) values ($1, 1, 'A-2', 'AWAITING_WEIGHT', 'FILL', now())`,
-        [bin], /smart_bin_cycles_official_quantity_attributed/)                                  // a NULL source must not slip through the check
+        [bin], /smart_bin_cycles_attribution_only_official/)                                     // a NULL source must not slip through the check
       await rejects(`insert into public.smart_bin_collection_cycles (bin_id, cycle_no, cycle_key, state, trigger_source, estimate_note) values ($1, 1, 'A-3', 'AWAITING_WEIGHT', 'FILL', 'note')`,
-        [bin], /smart_bin_cycles_official_quantity_attributed/)
+        [bin], /smart_bin_cycles_attribution_only_official/)
       const ok = await pending(bin, 1, { cols: 'estimate_entered_at, estimate_note', source: "'OFFICIAL'", vals: "now(), 'weighed on the depot scale'" })
       assert.equal((await row(ok)).estimate_source, 'OFFICIAL')
+    })
+
+    test('a waiting cycle that GAINS the official source must be attributed at the same time', async () => {
+      const id = await waiting(await newBin())
+      await rejects(`update public.smart_bin_collection_cycles set state='PENDING_SEND', estimated_kg=5, estimate_source='OFFICIAL', payload=$2::jsonb, payload_frozen_at=now(), next_attempt_at=now() where id=$1`,
+        [id, PAYLOAD], /an official quantity records when it was entered/)
+      await q(`update public.smart_bin_collection_cycles set state='PENDING_SEND', estimated_kg=5, estimate_source='OFFICIAL', estimate_entered_at=now(), payload=$2::jsonb, payload_frozen_at=now(), next_attempt_at=now() where id=$1`,
+        [id, PAYLOAD])
+      assert.equal((await row(id)).estimate_source, 'OFFICIAL')
     })
 
     test('the note is limited to 200 characters', async () => {
@@ -202,8 +211,9 @@ describe('migration 011 in the chain (it depends on 009 only; 010 is Luzain\'s a
       try {
         await db.exec(order.map((k) => M[k]).join('\n'))                                          // and a full re-run of the whole chain
         const cols = (await db.query(`select count(*)::int n from information_schema.columns where table_name='smart_bin_collection_cycles'
-                                      and column_name in ('follow_up_blocked_since','follow_up_checks','estimate_entered_by','estimate_entered_at','estimate_note')`)).rows[0].n
-        assert.equal(cols, 5)
+                                      and column_name in ('follow_up_blocked_since','follow_up_checks','estimate_entered_by','estimate_entered_at','estimate_note',
+                                      'follow_up_open_count','fleet_open_follow_ups','fleet_cancelled_follow_ups','fleet_follow_ups_read_at')`)).rows[0].n
+        assert.equal(cols, 9)
         assert.equal((await db.query(`select count(*)::int n from pg_trigger where tgname='smart_bin_cycles_guard'`)).rows[0].n, 1)
         assert.equal((await db.query(`select count(*)::int n from information_schema.tables where table_schema='public' and table_name like 'smart_bin%'`)).rows[0].n, 5)
       } finally { await db.close() }
@@ -222,7 +232,7 @@ describe('migration 011 in the chain (it depends on 009 only; 010 is Luzain\'s a
   test('applying 011 leaves every 008 and 009 constraint and index exactly as it was', async () => {
     const snapshot = async (db) => ({
       constraints: (await db.query(`select conrelid::regclass::text t, conname, pg_get_constraintdef(oid) d from pg_constraint
-        where conrelid::regclass::text like 'smart_bin%' and conname not in ('smart_bin_cycles_official_quantity_attributed','smart_bin_cycles_follow_up_pair')
+        where conrelid::regclass::text like 'smart_bin%' and conname not in ('smart_bin_cycles_attribution_only_official','smart_bin_cycles_follow_up_pair')
         and conname not like '%follow_up%' and conname not like '%estimate_entered%' and conname not like '%estimate_note%' order by 1,2`)).rows,
       indexes: (await db.query(`select indexname, indexdef from pg_indexes where tablename like 'smart_bin%' order by 1`)).rows,
     })

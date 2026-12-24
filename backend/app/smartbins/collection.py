@@ -23,9 +23,25 @@ MAX_ESTIMATE_KG = 2000.0
 CATEGORY = "OVERFLOWING_BIN"        # one of the fleet's waste categories (a full bin is the documented SMART_BIN case)
 
 # The fleet's answer to the create call of a NEW cycle while an earlier collection of the bin still has an open descendant request: HTTP 409
-# with the structured code FOLLOW_UP_OPEN (provisional contract, docs/SMART_BIN_BACKEND.md 11.13). It is stored on the cycle as last_error_code.
+# with the structured code FOLLOW_UP_OPEN. Its `extra.reason` (finalized contract, migration 010) says WHAT kind of hold it is, and the three
+# kinds are handled differently:
+#   OPEN_FOLLOW_UP    a leftover / driver-assistance request is still open: temporary, the cycle waits and asks again (FLEET_FOLLOW_UP_OPEN)
+#   CHAIN_TOO_DEEP    the earlier collection's follow-up chain is deeper than the fleet will walk: a structural problem, an official must have it
+#   CHAIN_MALFORMED   investigated (FLEET_FOLLOW_UP_CHAIN_*): the cycle is parked FAILED and is NOT retried automatically
+#   anything else     (no reason, an unknown word): never guessed at, parked the same way (FLEET_FOLLOW_UP_UNKNOWN_REASON)
+# Each code is stored on the cycle as last_error_code.
 FOLLOW_UP_OPEN = "FOLLOW_UP_OPEN"
 FOLLOW_UP_ERROR_CODE = "FLEET_FOLLOW_UP_OPEN"
+FOLLOW_UP_TOO_DEEP_CODE = "FLEET_FOLLOW_UP_CHAIN_TOO_DEEP"
+FOLLOW_UP_MALFORMED_CODE = "FLEET_FOLLOW_UP_CHAIN_MALFORMED"
+FOLLOW_UP_UNKNOWN_CODE = "FLEET_FOLLOW_UP_UNKNOWN_REASON"
+# The bin already holds a live request that is not this cycle's (409 ACTIVE_REQUEST_EXISTS), or more than one request carries this cycle's
+# reference (409 REFERENCE_AMBIGUOUS): never adopted, never overwritten, parked for an official.
+ACTIVE_REQUEST_CODE = "FLEET_ACTIVE_REQUEST_EXISTS"
+REFERENCE_AMBIGUOUS_CODE = "FLEET_REFERENCE_AMBIGUOUS"
+# A request was created in the fleet for a cycle that had been cancelled / replaced while its POST was in flight (lease expired).
+ORPHAN_CODE = "FLEET_ORPHANED_REQUEST"
+INVESTIGATION_CODES = frozenset({FOLLOW_UP_TOO_DEEP_CODE, FOLLOW_UP_MALFORMED_CODE, FOLLOW_UP_UNKNOWN_CODE, REFERENCE_AMBIGUOUS_CODE})
 
 OPEN_STATES = ("AWAITING_WEIGHT", "PENDING_SEND", "ACTIVE", "FAILED")
 CLOSED_STATES = ("COLLECTED", "CANCELLED")
@@ -204,6 +220,9 @@ STAGE_LABELS = {
     "AWAITING_WEIGHT": "Waiting for a weight reading",
     "WAITING_TO_SEND": "Waiting to be sent to the fleet",
     "BLOCKED_BY_FOLLOW_UP": "Waiting for earlier follow-up work to close",
+    "NEEDS_INVESTIGATION": "Fleet service needs an official investigation",
+    "COMPETING_REQUEST": "Another open request exists for this bin",
+    "REQUEST_LEFT_IN_FLEET": "Cancelled here, but a request exists in the fleet",
     "RETRYING": "Sending to the fleet is being retried",
     "SEND_FAILED": "Could not be sent to the fleet",
     "INTEGRATION_OFF": "Dispatch integration is switched off",
@@ -222,13 +241,18 @@ def stage(cycle: dict, enabled: bool) -> str:
     if state == "AWAITING_WEIGHT":
         return "AWAITING_WEIGHT"
     if state == "FAILED":
-        return "SEND_FAILED"
+        code = cycle.get("last_error_code")
+        if code in INVESTIGATION_CODES:
+            return "NEEDS_INVESTIGATION"
+        return "COMPETING_REQUEST" if code == ACTIVE_REQUEST_CODE else "SEND_FAILED"
     if state == "PENDING_SEND":
         if not enabled:
             return "INTEGRATION_OFF"
         if cycle.get("last_error_code") == FOLLOW_UP_ERROR_CODE:
             return "BLOCKED_BY_FOLLOW_UP"
         return "RETRYING" if cycle.get("attempts") else "WAITING_TO_SEND"
+    if state == "CANCELLED" and cycle.get("last_error_code") == ORPHAN_CODE:
+        return "REQUEST_LEFT_IN_FLEET"
     if state in CLOSED_STATES:
         return state
     status, assignment = cycle.get("fleet_status"), cycle.get("fleet_assignment_status")
@@ -257,6 +281,16 @@ def message(cycle: dict, stage_: str, bin_row: dict | None = None, rearm_held: b
         return ("An earlier collection of this bin still has follow-up work open in the fleet service, so the fleet service will not take a new "
                 "request for this bin yet. This request is saved under its original reference and is sent automatically once that work is closed; "
                 "nothing needs to be entered again. Cancel it only if the collection is no longer needed.")
+    if stage_ == "NEEDS_INVESTIGATION":
+        return ((error or "The fleet service reported a problem with this bin's earlier collections.")
+                + " The request is saved exactly as it is and is NOT retried automatically. Ask the fleet team to look into it; then press Retry.")
+    if stage_ == "COMPETING_REQUEST":
+        return ((error or "The fleet service already has another open request for this bin.")
+                + " Nothing was sent and that request was not touched. Once it is closed or cancelled in the fleet dashboard, press Retry: the same "
+                  "request is sent again.")
+    if stage_ == "REQUEST_LEFT_IN_FLEET":
+        return ((error or "A request was created in the fleet service while this collection was being cancelled.")
+                + " It must be closed in the fleet dashboard; this page keeps showing it until the fleet service reports it closed.")
     if stage_ == "INTEGRATION_OFF":
         return "The fleet dispatch integration is switched off on this server. The request is saved and will be sent when it is switched on."
     if stage_ == "RETRYING":
@@ -279,9 +313,15 @@ def message(cycle: dict, stage_: str, bin_row: dict | None = None, rearm_held: b
                     "or the sensor needs attention; no new request is created automatically until an official confirms that no related work "
                     "remains and the bin has been seen below its re-arm level.")
         if rearm_held:
-            return ("The fleet reports this collection as done. If the truck left waste behind, the fleet may have opened a driver-assistance "
-                    "request that this system cannot see. The bin will not raise another automatic request until an official confirms that no "
-                    "related work remains.")
+            opened, cancelled = cycle.get("fleet_open_follow_ups"), cycle.get("fleet_cancelled_follow_ups")
+            if opened:
+                return (f"The fleet reports this collection as done, but {opened} follow-up request(s) from it are still open in the fleet service. "
+                        "The bin will not be re-armed until they are closed; the fleet service refuses the confirmation while any is open.")
+            if cancelled:
+                return (f"The fleet reports this collection as done. No follow-up request is open, but {cancelled} cancelled one(s) mean some waste may "
+                        "not have been collected. Check the bin; an official may then confirm and re-arm it.")
+            return ("The fleet reports this collection as done. The bin will not raise another automatic request until an official confirms that "
+                    "no related (leftover or driver-assistance) work remains; the fleet service is asked for its follow-up counts when they confirm.")
         return "The fleet reports this collection as done."
     if stage_ == "CANCELLED":
         return "This request was cancelled. No new request is created automatically until the bin has been seen below its re-arm level."

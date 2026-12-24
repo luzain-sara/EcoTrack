@@ -15,14 +15,21 @@ Design (docs/SMART_BIN_DISPATCH_PROPOSAL.md, approved by Luzain):
   * The lease covers the lookup AND the POST, so it is longer than twice the worst-case HTTP call, and a send that has used too much of it
     does not start its POST. Every claim is conditional on the row as it was read (state, token and attempt count), so a stale batch row
     can neither skip a backoff nor send twice.
-  * FOLLOW_UP_OPEN (provisional fleet contract, docs/SMART_BIN_BACKEND.md 11.13): HTTP 409 with that structured code means "a new
-    collection cycle may not start while an earlier collection of this bin has an open descendant request". It is NOT a failure and NOT
-    a refusal of this cycle: the cycle stays PENDING_SEND under its original key and frozen payload (it keeps the row, the reference and
-    the idempotency identity), its hold is stored in the row (last_error_code, follow_up_*, next_attempt_at, so it survives a restart of any
-    process), the retry delay grows on the existing backoff schedule up to its existing cap, and the attempt counter is NOT consumed (a hold
-    never exhausts the retries). Before EVERY later POST of a cycle that was ever held the fleet is asked what it already holds, so a cycle
-    whose request exists (even COLLECTED or CANCELLED) is adopted and closed, never created a second time and never reopened. Any other 409
-    keeps its own meaning. Only the code is read from the answer: no other field of it is interpreted.
+  * FOLLOW_UP_OPEN (finalized fleet contract, migration 010): HTTP 409 with that code and `extra.reason`. The reason decides everything:
+      OPEN_FOLLOW_UP  a leftover / driver-assistance request of an earlier collection is open. NOT a failure and NOT a refusal of this cycle:
+                      the cycle stays PENDING_SEND under its original key and frozen payload, its hold is stored in the row (last_error_code,
+                      follow_up_*, next_attempt_at, so it survives a restart), the delay grows on the existing backoff up to its cap, the attempt
+                      counter is NOT consumed, and before EVERY later POST of a held cycle the fleet is asked what it already holds.
+      CHAIN_TOO_DEEP / CHAIN_MALFORMED / any other or missing reason
+                      structural: more waiting cannot fix it. The cycle is parked FAILED with a dedicated code, is never retried automatically,
+                      and an official sees an actionable message (Retry still works once the fleet team has looked). The same answer from a READ
+                      (the lookup listing) is never a hold either: the fleet reads fail closed on a broken chain.
+    ACTIVE_REQUEST_EXISTS (the bin holds a live request that is not this cycle's) and REFERENCE_AMBIGUOUS (several requests carry this cycle's
+    reference) are parked the same way: the other request is never adopted, overwritten or cancelled, and nothing is auto-retried.
+  * Finding what the fleet already holds (after an uncertain send, a hold, or an expired lease) reads the bin's WHOLE history, page by page,
+    and matches on the bin identity AND the exact cycle key. One match is adopted whatever its status; several are ambiguous and nothing is
+    posted. A cycle whose lease EXPIRED is treated as uncertain (the old holder may have posted), and a request that the old holder created
+    after its cycle was cancelled is cancelled in the fleet and shown to the officials until the fleet reports it closed.
   * Polling reads GET /api/dispatch/requests/{request_id}. A failed poll never closes a cycle.
   * Cancelling is only ever an official's action and only through the fleet's cancel API (its transactional guard decides).
   * Nothing here approves a truck, reserves capacity or ranks trucks. That stays entirely in Member 2's service.
@@ -35,7 +42,8 @@ import time
 import uuid
 from datetime import datetime, timedelta
 
-from app.services.dispatch import (AUTH, BUSINESS, CONTRACT, UPSTREAM, DispatchError, interpret_fleet_identity, interpret_fleet_status)
+from app.services.dispatch import (AUTH, BUSINESS, CONTRACT, UPSTREAM, DispatchError, interpret_fleet_identity, interpret_fleet_status,
+                                   interpret_follow_ups)
 from app.smartbins import clock, cycles
 from app.smartbins import collection as rules
 from app.smartbins.errors import BinError
@@ -56,14 +64,45 @@ def is_follow_up_open(error: DispatchError) -> bool:
     return error.kind == BUSINESS and error.code == rules.FOLLOW_UP_OPEN and error.upstream_status == 409
 
 
+def follow_up_kind(error: DispatchError) -> str:
+    """What a FOLLOW_UP_OPEN answer means: "OPEN" (temporary), "TOO_DEEP", "MALFORMED" (structural) or "UNKNOWN" (no reason, or a word this
+    code does not know: never guessed at, handled as structural)."""
+    return {"OPEN_FOLLOW_UP": "OPEN", "CHAIN_TOO_DEEP": "TOO_DEEP", "CHAIN_MALFORMED": "MALFORMED"}.get(error.extra.get("reason"), "UNKNOWN")
+
+
+def is_active_request_exists(error: DispatchError) -> bool:
+    return error.kind == BUSINESS and error.code == "ACTIVE_REQUEST_EXISTS" and error.upstream_status in (409, None)
+
+
+def is_reference_ambiguous(error: DispatchError) -> bool:
+    return error.kind == BUSINESS and error.code == "REFERENCE_AMBIGUOUS" and error.upstream_status in (409, None)
+
+
 # ---------------------------------------------------------------- words for officials (never raw upstream text)
-def failure_text(error: DispatchError) -> tuple[str, str]:
-    """(code, one safe sentence). The fleet's own wording and URLs are never copied; only codes of the documented shape and our sentences."""
+_STRUCTURAL = {
+    "TOO_DEEP": (rules.FOLLOW_UP_TOO_DEEP_CODE, "The follow-up chain of an earlier collection of this bin is longer than the fleet service will follow."),
+    "MALFORMED": (rules.FOLLOW_UP_MALFORMED_CODE, "The follow-up chain of an earlier collection of this bin is inconsistent in the fleet service."),
+    "UNKNOWN": (rules.FOLLOW_UP_UNKNOWN_CODE, "The fleet service refused a new request for this bin because of earlier follow-up work, without a reason this system understands."),
+}
+
+
+def failure_text(error: DispatchError, step: str = "create") -> tuple[str, str]:
+    """(code, one safe sentence). The fleet's own wording and URLs are never copied; only codes of the documented shape and our sentences.
+    `step` is "create" (the POST) or "read" (a listing or a status read): only a POST can be told "wait for the follow-up work to close"."""
     code = error.code
     if is_follow_up_open(error):                                         # before the generic business refusals below, which would swallow it
-        return rules.FOLLOW_UP_ERROR_CODE, ("An earlier collection of this bin still has follow-up work open in the fleet service, so the fleet service will "
-                                            "not take a new request for this bin yet. This request is kept as it is and will be sent automatically once that "
-                                            "work is closed.")
+        kind = follow_up_kind(error)
+        if kind == "OPEN" and step == "create":
+            return rules.FOLLOW_UP_ERROR_CODE, ("An earlier collection of this bin still has follow-up work open in the fleet service, so the fleet service will "
+                                                "not take a new request for this bin yet. This request is kept as it is and will be sent automatically once that "
+                                                "work is closed.")
+        structural = _STRUCTURAL["UNKNOWN" if kind == "OPEN" else kind]   # an open-follow-up answer to a READ is not a contract answer either
+        return structural[0], structural[1]
+    if is_reference_ambiguous(error):
+        return rules.REFERENCE_AMBIGUOUS_CODE, ("The fleet service holds more than one request for this bin with this collection's reference, so none of "
+                                                "them was adopted and nothing was sent.")
+    if is_active_request_exists(error):
+        return rules.ACTIVE_REQUEST_CODE, "The fleet service already has another open request for this bin, so nothing was sent."
     if error.kind == AUTH:
         return "FLEET_AUTH_REJECTED", ("The fleet service did not accept this server's integration key, or the key is not set up on one of the two "
                                        "sides. Ask the system administrator to check FLEET_MEMBER1_KEY on both services.")
@@ -104,8 +143,12 @@ def _claim(db, cycle: dict, now: datetime) -> tuple[dict, str] | None:
     # same scheduled time. The last two stop a worker holding a stale batch row from sending again right after another worker's attempt
     # ignored its backoff: a failed attempt moves the attempt count, and a held one (FOLLOW_UP_OPEN, which consumes no attempt) moves the
     # scheduled time.
-    claimed = cycles.update(db, cycle["id"], {"claim_token": token, "claim_until": clock.iso(now + timedelta(seconds=cfg.claim_seconds())),
-                                              "last_attempt_at": clock.iso(now)},
+    changes = {"claim_token": token, "claim_until": clock.iso(now + timedelta(seconds=cfg.claim_seconds())), "last_attempt_at": clock.iso(now)}
+    if cycle.get("claim_token"):
+        # The previous holder's lease EXPIRED without being released: it may still have posted (a slow call, a crashed process). Treat the cycle
+        # as uncertain so the fleet is asked what it holds before anything is posted again.
+        changes["send_uncertain"] = True
+    claimed = cycles.update(db, cycle["id"], changes,
                             {"state": "PENDING_SEND", "claim_token": cycle.get("claim_token"), "attempts": cycle.get("attempts"),
                              "next_attempt_at": cycle.get("next_attempt_at")})
     return (claimed, token) if claimed else None
@@ -117,44 +160,58 @@ def _release(db, cycle: dict, token: str, changes: dict) -> dict | None:
                          {"claim_token": token})
 
 
+_STATUSES = ("OPEN", "PENDING_APPROVAL", "NO_TRUCK_AVAILABLE", "ASSIGNED", "IN_PROGRESS", "COLLECTED", "CANCELLED")
+
+
+def _undecidable(why: str) -> DispatchError:
+    return DispatchError(UPSTREAM, "DISPATCH_LOOKUP_UNDECIDABLE", why, retryable=True, uncertain=True)
+
+
 def _matching_request(client, cycle: dict, bin_id: str, history_ids: set[str]) -> dict | None:
-    """The request the fleet already holds for THIS cycle (looked for after an uncertain send), or None when it holds none.
+    """The request the fleet already holds for THIS cycle (looked for after an uncertain send, a hold or an expired lease), or None when it
+    holds none. The fleet's whole history of the bin is read (client.list_requests pages until an empty page).
 
-    A request is this cycle's only when its `reference` is this cycle's key: the key is unique per cycle, so a request of an earlier cycle
-    (still open, or finished) can never be adopted, whatever its status or age. A request that carries no usable reference and could have
-    been created after this cycle was frozen cannot be attributed either way, so the answer is "cannot decide" (a retryable error, no POST)
-    rather than a guess. Requests older than the frozen payload cannot be this cycle's create and are never adopted.
-
-    Because the fleet's create is idempotent per bin, a POST while the bin holds ANOTHER cycle's request that is still open would not create
-    anything: it would update that request (its quantity, its quote) with this cycle's frozen payload. So when no request matches this cycle
-    but another one is still open, the answer is again "cannot post yet" (a retryable error), never a POST. A finished (COLLECTED or
-    CANCELLED) request of another cycle is history: it is neither adopted nor an obstacle."""
+    A request is this cycle's ONLY when it is a SMART_BIN request of exactly this bin AND its `reference` is exactly this cycle's key (no
+    trimming, no case folding: the fleet matches the same way). The key is unique per cycle, so a request of another cycle, another bin, or
+    one with no reference can never be adopted, whatever its status or age.
+      * one match      adopted whatever its status (a COLLECTED or CANCELLED one is adopted and closed, never replaced);
+      * several        REFERENCE_AMBIGUOUS: nothing is adopted and nothing is posted (a business refusal an official must look at);
+      * an item that cannot be placed (no usable request id, no bin identity) may be this cycle's, so the answer is "cannot decide" (a
+        retryable error, no POST) rather than a guess; the same when the single match has no readable status;
+      * none, but another request of this bin is still open   "cannot post yet" (a retryable error): a create must never be sent into a bin that
+        holds somebody else's live request.
+    A finished request of another cycle is history: neither adopted nor an obstacle."""
     key = cycle["cycle_key"]
-    frozen = clock.parse(cycle.get("payload_frozen_at"))
-    unattributed = other_open = False
+    matches: dict[str, dict] = {}
+    other_open = unreadable = False
     for item in client.list_requests(bin_id):
         rid = item.get("request_id")
-        if (item.get("source") not in (None, "SMART_BIN") or item.get("source_id") not in (None, bin_id)
-                or not isinstance(rid, str) or not _REQUEST_ID.match(rid)):
+        if not (isinstance(rid, str) and _REQUEST_ID.match(rid)) or not isinstance(item.get("source"), str) or not isinstance(item.get("source_id"), str):
+            unreadable = True
             continue
+        if item["source"] != "SMART_BIN" or item["source_id"] != bin_id:
+            continue                                                     # another source or another bin: never ours, never an obstacle
         still_open = item.get("status") not in _TERMINAL
+        reference = item.get("reference")
         if rid in history_ids:                                          # an earlier cycle's own request: never adopted
+            if reference == key:
+                unreadable = True                                        # one request claimed by two cycles: a contradiction, not a match
             other_open = other_open or still_open
             continue
-        reference = item.get("reference")
         if reference == key:
-            return item
-        if isinstance(reference, str) and reference.strip():
-            other_open = other_open or still_open                       # another cycle's request
-            continue
-        created = clock.parse(item.get("created_at"))
-        if created is not None and frozen is not None and created < frozen - _CLOCK_SKEW:
-            other_open = other_open or still_open                       # predates this cycle's payload, so it cannot be its create
-            continue
-        unattributed = True                                             # keep looking: this cycle's own request may still be in the list
-    if unattributed:
-        raise DispatchError(UPSTREAM, "DISPATCH_LOOKUP_UNDECIDABLE", "a request for this bin cannot be attributed to a cycle",
-                            retryable=True, uncertain=True)
+            matches[rid] = item
+        else:
+            other_open = other_open or still_open                       # another cycle's request, or one with no (or an unknown) reference
+    if unreadable:
+        raise _undecidable("a request for this bin cannot be attributed to a cycle")
+    if len(matches) > 1:
+        raise DispatchError(BUSINESS, "REFERENCE_AMBIGUOUS", "more than one request carries this cycle's reference", upstream_status=409,
+                            extra={"matches": len(matches)})
+    if matches:
+        found = next(iter(matches.values()))
+        if found.get("status") not in _STATUSES:
+            raise _undecidable("the request for this cycle has no readable status")
+        return found
     if other_open:
         raise DispatchError(UPSTREAM, "DISPATCH_OTHER_OPEN_REQUEST", "the fleet holds another open request for this bin", retryable=True)
     return None
@@ -190,6 +247,7 @@ def send_one(db, client, cycle: dict, now: datetime) -> str:
         return "waiting_for_key"
 
     started = time.monotonic()
+    step = "read"                                                        # which call a failure belongs to: a hold only means something for the POST
     try:
         item = None
         if cycle["send_uncertain"] or cycle.get("follow_up_checks"):     # a POST may already have landed, or the cycle was held: look before posting
@@ -203,6 +261,7 @@ def send_one(db, client, cycle: dict, now: datetime) -> str:
                 # the cycle was cancelled, replaced or taken over while the lookup ran: its frozen payload must not reach the fleet, where an
                 # idempotent create would overwrite whatever request that bin holds now
                 return "superseded"
+            step = "create"
             item = client.request_recommendation(payload)
         reference = item.get("reference")
         if isinstance(reference, str) and reference.strip() and reference != cycle["cycle_key"]:
@@ -215,7 +274,7 @@ def send_one(db, client, cycle: dict, now: datetime) -> str:
         if identity["source_id"] not in (None, bin_id) or identity["source"] not in (None, "SMART_BIN"):
             raise DispatchError(CONTRACT, "DISPATCH_CONTRACT_ERROR", "answer is about another request")
     except DispatchError as error:
-        return _record_failure(db, cycle, token, error, attempts, now)
+        return _record_failure(db, cycle, token, error, attempts, now, step)
     except Exception:                                                    # a bug must not strand the lease
         log.exception("sending cycle %s failed unexpectedly", cycle["cycle_key"])
         _release(db, cycle, token, {"attempts": attempts, "send_uncertain": True, "last_error_code": "INTERNAL_ERROR",
@@ -226,9 +285,77 @@ def send_one(db, client, cycle: dict, now: datetime) -> str:
 
     done = _release(db, cycle, token, _adopted_changes({**item, "request_id": rid}, now, attempts))
     if done is None:
-        log.warning("cycle %s changed while it was being sent; the fleet request %s was created for it", cycle["cycle_key"], rid)
-        return "lost_claim"
+        return _after_lost_claim(db, client, cycle, {**item, "request_id": rid}, now)
     return "sent"
+
+
+def _after_lost_claim(db, client, cycle: dict, item: dict, now: datetime) -> str:
+    """The fleet holds request `item` for this cycle, but this worker's claim was lost before it could record it (its lease expired and another
+    worker, an official's cancel or a retry moved the row). The request must not stay unaccounted for."""
+    rid = item["request_id"]
+    log.warning("cycle %s changed while it was being sent; the fleet request %s exists for it", cycle["cycle_key"], rid)
+    current = cycles.get(db, cycle["id"])
+    if current is None or current.get("fleet_request_id"):
+        return "lost_claim"                                              # another worker recorded a request for it (the same one: the create is idempotent)
+    if current["closed_at"] is not None:
+        _orphan(db, client, current, item, now)                          # cancelled (or replaced) while the POST was in flight
+        return "orphaned"
+    # still open and without a request id: whoever sends it next must look first, and will find this request by its reference
+    cycles.update(db, current["id"], {"send_uncertain": True}, {"fleet_request_id": None, "closed_at": None})
+    return "lost_claim"
+
+
+def _orphan(db, client, cycle: dict, item: dict, now: datetime) -> None:
+    """A request was created in the fleet for a cycle that had already been closed here. Record it on that cycle (so it is visible and never
+    forgotten), ask the fleet to cancel it through the cancel API (whose guard decides), and keep showing it until the fleet reports it closed."""
+    cfg = get_bin_settings()
+    rid = item["request_id"]
+    status = interpret_fleet_status(item)["request_status"]
+    try:
+        recorded = cycles.update(db, cycle["id"], {
+            "fleet_request_id": rid, "fleet_status": status, "last_error_code": rules.ORPHAN_CODE, "poll_failures": 0, "cancel_error_code": None,
+            "last_error_message": (f"The fleet service created request {rid} after this collection was cancelled here. It must not stay open: "
+                                   "the fleet service was asked to cancel it; if it is still open, close it in the fleet dashboard.")[:300],
+            "next_poll_at": clock.iso(now + timedelta(seconds=cfg.bin_dispatch_poll_seconds)), "updated_at": clock.iso(now)},
+            {"fleet_request_id": None})
+    except Exception:                                                    # e.g. the request id already belongs to another cycle row
+        log.exception("could not record the orphaned fleet request %s on cycle %s", rid, cycle["cycle_key"])
+        return
+    if recorded is None or status in _TERMINAL:
+        return
+    try:
+        client.cancel(rid, f"Collection cycle {cycle['cycle_key']} was cancelled before this request was created")
+    except DispatchError as error:
+        refused = error.kind == BUSINESS and not error.uncertain
+        cycles.update(db, cycle["id"], {"cancel_state": "REFUSED" if refused else "UNCERTAIN", "cancel_error_code": (error.code or "FLEET_ERROR")[:60],
+                                        "cancel_requested_at": clock.iso(now), "updated_at": clock.iso(now)}, {"fleet_request_id": rid})
+        return
+    cycles.update(db, cycle["id"], {"cancel_state": "DONE", "cancel_requested_at": clock.iso(now), "fleet_status": "CANCELLED", "last_error_code": None,
+                                    "last_error_message": None, "next_poll_at": None, "updated_at": clock.iso(now)}, {"fleet_request_id": rid})
+
+
+def reconcile_orphan_one(db, client, cycle: dict, now: datetime) -> str:
+    """Read an orphaned request again; once the fleet reports it CANCELLED or COLLECTED the marker is cleared. Never changes the fleet."""
+    cfg = get_bin_settings()
+    try:
+        body = client.get_status(cycle["fleet_request_id"])
+        state = interpret_fleet_status(body)
+        if interpret_fleet_identity(body)["request_id"] not in (None, cycle["fleet_request_id"]) or state["request_status"] is None:
+            raise DispatchError(UPSTREAM, "DISPATCH_UPSTREAM_ERROR", "unreadable status", retryable=True)
+    except DispatchError:
+        failures = int(cycle.get("poll_failures") or 0) + 1
+        delay = rules.poll_backoff_seconds(failures, cfg.bin_dispatch_poll_seconds, cfg.bin_dispatch_poll_max_backoff_seconds)
+        cycles.update(db, cycle["id"], {"poll_failures": failures, "next_poll_at": clock.iso(now + timedelta(seconds=delay))}, {"last_error_code": rules.ORPHAN_CODE})
+        return "poll_failed"
+    if state["request_status"] in _TERMINAL:
+        cycles.update(db, cycle["id"], {"fleet_status": state["request_status"], "last_error_code": None, "last_error_message": None, "next_poll_at": None,
+                                        "cancel_state": "DONE" if state["request_status"] == "CANCELLED" else cycle.get("cancel_state", "NONE"),
+                                        "last_polled_at": clock.iso(now), "updated_at": clock.iso(now)}, {"last_error_code": rules.ORPHAN_CODE})
+        return "orphan_closed"
+    cycles.update(db, cycle["id"], {"fleet_status": state["request_status"], "last_polled_at": clock.iso(now),
+                                    "next_poll_at": clock.iso(now + timedelta(seconds=cfg.bin_dispatch_poll_seconds)), "poll_failures": 0},
+                  {"last_error_code": rules.ORPHAN_CODE})
+    return "orphan_open"
 
 
 def _still_ours(db, cycle: dict, token: str) -> bool:
@@ -242,22 +369,54 @@ def _still_ours(db, cycle: dict, token: str) -> bool:
 
 
 def _record_held(db, cycle: dict, token: str, error: DispatchError, now: datetime) -> str:
-    """The fleet said FOLLOW_UP_OPEN: keep the cycle exactly as it is and ask again later. Nothing about the request is changed (key, payload,
-    reference, attempt count, send_uncertain), so nothing can be duplicated or reopened; only the hold and its schedule are recorded."""
+    """The fleet said FOLLOW_UP_OPEN / OPEN_FOLLOW_UP: keep the cycle exactly as it is and ask again later. Nothing about the request is changed (key,
+    payload, reference, attempt count, send_uncertain), so nothing can be duplicated or reopened; only the hold and its schedule are recorded (the
+    delay grows on the existing backoff and is capped, so the polling is bounded)."""
     cfg = get_bin_settings()
     code, text = failure_text(error)
     checks = int(cycle.get("follow_up_checks") or 0) + 1
     ongoing = cycle.get("last_error_code") == rules.FOLLOW_UP_ERROR_CODE and cycle.get("follow_up_blocked_since")
     delay = rules.backoff_seconds(checks, cfg.bin_dispatch_backoff_base_seconds, cfg.bin_dispatch_backoff_max_seconds)
     _release(db, cycle, token, {"follow_up_checks": checks, "follow_up_blocked_since": cycle["follow_up_blocked_since"] if ongoing else clock.iso(now),
+                                "follow_up_open_count": error.extra.get("open_follow_ups"),
                                 "last_error_code": code, "last_error_message": text[:300], "last_http_status": 409,
                                 "next_attempt_at": clock.iso(now + timedelta(seconds=delay)), "updated_at": clock.iso(now)})
     return "held"
 
 
-def _record_failure(db, cycle: dict, token: str, error: DispatchError, attempts: int, now: datetime) -> str:
+def _competing_text(db, cycle: dict, error: DispatchError, base: str) -> str:
+    extra = error.extra
+    own = False
+    rid = extra.get("request_id")
+    if rid:
+        own = any(c.get("fleet_request_id") == rid for c in cycles.history(db, cycle["bin_id"], 50))
+    bits = [b for b in (rid, extra.get("status"), f"reference {extra['reference']}" if extra.get("reference") else None) if b]
+    return base + (" It was created for an earlier collection of this bin." if own else "") + (f" The other request: {', '.join(bits)}." if bits else "")
+
+
+def _park(db, cycle: dict, token: str, error: DispatchError, attempts: int, now: datetime, step: str) -> str:
+    """A refusal that waiting cannot fix (structural follow-up chain, a competing live request, an ambiguous reference): the cycle is parked
+    FAILED with a dedicated code and an actionable sentence. Nothing is retried automatically; Retry (an official's action) sends the very
+    same frozen payload again. The other request is never adopted, overwritten or cancelled."""
+    code, text = failure_text(error, step)
+    if is_active_request_exists(error):
+        text = _competing_text(db, cycle, error, text)
+    changes = {"attempts": attempts, "send_uncertain": bool(cycle["send_uncertain"] or error.uncertain), "last_error_code": code,
+               "last_error_message": text[:300], "last_http_status": error.upstream_status or 409, "state": "FAILED", "next_attempt_at": None,
+               "updated_at": clock.iso(now)}
+    if is_follow_up_open(error) and error.extra.get("open_follow_ups") is not None:
+        changes["follow_up_open_count"] = error.extra["open_follow_ups"]
+    _release(db, cycle, token, changes)
+    return "parked"
+
+
+def _record_failure(db, cycle: dict, token: str, error: DispatchError, attempts: int, now: datetime, step: str = "create") -> str:
     if is_follow_up_open(error):
-        return _record_held(db, cycle, token, error, now)
+        if follow_up_kind(error) == "OPEN" and step == "create":
+            return _record_held(db, cycle, token, error, now)
+        return _park(db, cycle, token, error, attempts, now, step)
+    if is_active_request_exists(error) or is_reference_ambiguous(error):
+        return _park(db, cycle, token, error, attempts, now, step)
     cfg = get_bin_settings()
     code, text = failure_text(error)
     changes = {"attempts": attempts, "send_uncertain": bool(cycle["send_uncertain"] or error.uncertain), "last_error_code": code,
@@ -301,6 +460,7 @@ def poll_one(db, client, cycle: dict, now: datetime) -> str:
     closed = None
     if state["request_status"] == "COLLECTED":
         changes |= {"state": "COLLECTED", "collected_at": clock.iso(now), "closed_at": clock.iso(now), "next_poll_at": None}
+        changes |= follow_up_changes(body, now)
         closed = "collected"
     elif state["request_status"] == "CANCELLED":
         cancelled_at = clock.parse(state["cancelled_at"]) or now
@@ -315,10 +475,23 @@ def poll_one(db, client, cycle: dict, now: datetime) -> str:
     return closed or "polled"
 
 
+def follow_up_changes(body, now: datetime) -> dict:
+    """The follow-up counts of a request answer as cycle columns: both numbers or nothing (a missing or malformed number is UNKNOWN, never 0)."""
+    counts = interpret_follow_ups(body)
+    if not counts["known"]:
+        return {}
+    return {"fleet_open_follow_ups": counts["open"], "fleet_cancelled_follow_ups": counts["cancelled"], "fleet_follow_ups_read_at": clock.iso(now)}
+
+
 def _poll_failed(db, cycle: dict, error: DispatchError, now: datetime) -> str:
     cfg = get_bin_settings()
     failures = cycle["poll_failures"] + 1
-    if error.kind == BUSINESS and error.code == "REQUEST_NOT_FOUND":
+    if is_follow_up_open(error):
+        # the fleet reads fail closed on a broken follow-up chain: this is not a hold, and waiting alone will not fix it
+        code, text = failure_text(error, "read")
+        code = code.replace("FLEET_", "FLEET_POLL_", 1)
+        text = text + " The request has not been changed here; the fleet team must look into it. The status will keep being checked."
+    elif error.kind == BUSINESS and error.code == "REQUEST_NOT_FOUND":
         code, text = "FLEET_POLL_NOT_FOUND", "The fleet service does not know this request. Ask the fleet team; the request has not been changed here."
     else:
         code, text = failure_text(error)
@@ -338,7 +511,7 @@ def cancel_cycle(db, client, cycle: dict, admin_id: str, reason: str, now: datet
     if cycle["closed_at"] is not None:
         raise BinError(409, "ALREADY_CLOSED", "This request is already closed")
     if not cycle.get("fleet_request_id"):
-        if cycle["send_uncertain"] and client is not None:               # a POST may have created a request we never saw
+        if (cycle["send_uncertain"] or cycle.get("claim_token")) and client is not None:   # a POST may have created a request we never saw (an expired lease too)
             cycle = _adopt_before_cancel(db, client, cycle, now)
         if not cycle.get("fleet_request_id"):
             return cycles.cancel_locally(db, cycle, admin_id, reason, now)
@@ -387,8 +560,11 @@ def _adopt_before_cancel(db, client, cycle: dict, now: datetime) -> dict:
     try:
         history_ids = {c["fleet_request_id"] for c in cycles.history(db, held["bin_id"], 50) if c.get("fleet_request_id")}
         item = _matching_request(client, held, held["payload"]["source_id"], history_ids)
-    except DispatchError:
+    except DispatchError as error:
         _release(db, held, token, {})
+        if is_reference_ambiguous(error):
+            raise BinError(409, rules.REFERENCE_AMBIGUOUS_CODE, "The fleet service holds more than one request with this collection's reference, so none was "
+                           "cancelled. Ask the fleet team to look at this bin's requests.")
         raise BinError(502, "FLEET_LOOKUP_FAILED", "The fleet service could not be asked whether it already holds this request, so it was not cancelled. Try again.")
     if item is None:
         _release(db, held, token, {})
@@ -411,7 +587,7 @@ def run_pass(db, now: datetime | None = None, client=None) -> dict:
     client = client or get_fleet_client()
     if client is None:
         return {"enabled": False}
-    summary = {"enabled": True, "sent": 0, "retry": 0, "failed": 0, "busy": 0, "held": 0, "polled": 0, "collected": 0, "cancelled": 0, "poll_failed": 0, "other": 0}
+    summary = {"enabled": True, "sent": 0, "retry": 0, "failed": 0, "busy": 0, "held": 0, "polled": 0, "collected": 0, "cancelled": 0, "poll_failed": 0, "orphaned": 0, "orphans_checked": 0, "other": 0}
     due = (db.table(cycles.TABLE).select("*").eq("state", "PENDING_SEND").lte("next_attempt_at", clock.iso(now))
            .order("next_attempt_at").limit(cfg.bin_dispatch_batch).execute().data or [])
     for cycle in due:
@@ -421,6 +597,13 @@ def run_pass(db, now: datetime | None = None, client=None) -> dict:
            .order("next_poll_at").limit(cfg.bin_dispatch_batch).execute().data or [])
     for cycle in due:
         _count(summary, _safely(poll_one, db, client, cycle, current()))
+    now = current()
+    due = (db.table(cycles.TABLE).select("*").eq("last_error_code", rules.ORPHAN_CODE).lte("next_poll_at", clock.iso(now))
+           .order("next_poll_at").limit(cfg.bin_dispatch_batch).execute().data or [])
+    for cycle in due:
+        if cycle.get("fleet_request_id") and cycle.get("closed_at"):
+            _safely(reconcile_orphan_one, db, client, cycle, current())
+            summary["orphans_checked"] += 1
     return summary
 
 
@@ -434,7 +617,7 @@ def _safely(function, db, client, cycle, now) -> str:
 
 def _count(summary: dict, outcome: str) -> None:
     key = {"sent": "sent", "retry": "retry", "failed": "failed", "busy": "busy", "polled": "polled", "collected": "collected", "cancelled": "cancelled",
-           "poll_failed": "poll_failed", "held": "held"}.get(outcome, "other")
+           "poll_failed": "poll_failed", "held": "held", "parked": "failed", "orphaned": "orphaned"}.get(outcome, "other")
     summary[key] += 1
 
 
@@ -452,7 +635,7 @@ def background_pass() -> dict | None:
         return None
     try:
         summary = run_pass(get_db())
-        if any(summary.get(k) for k in ("sent", "retry", "failed", "held", "polled", "collected", "cancelled", "poll_failed")):
+        if any(summary.get(k) for k in ("sent", "retry", "failed", "held", "polled", "collected", "cancelled", "poll_failed", "orphaned", "orphans_checked")):
             log.info("smart bin dispatch pass: %s", summary)
         return summary
     except Exception:

@@ -228,13 +228,18 @@ def test_an_answer_with_no_usable_request_id_is_uncertain_and_retried(unit, enab
 
 
 # ================================================================ the edge case Member 2's idempotency cannot cover
-def test_member_2s_idempotency_alone_would_create_a_second_request_after_a_collection(unit, enabled):
-    """DOCUMENTS THE CONTRACT: COLLECTED frees (source, source_id), so a blind second POST of the same payload makes a NEW request."""
+def test_the_finalized_fleet_replays_a_finished_cycle_but_an_older_one_would_create_a_second_request(unit, enabled):
+    """DOCUMENTS THE CONTRACT. Migration 010 replays a finished cycle's own key (the same request, is_new false, never recreated). Before it,
+    COLLECTED freed (source, source_id), so a blind second POST of the same payload made a NEW request: the lookup before every uncertain retry
+    stays, because it also protects against a fleet that has not been migrated."""
     payload = triggered(unit)["payload"]
     first = enabled.request_recommendation(payload)
     assert enabled.request_recommendation(payload)["request_id"] == first["request_id"] and len(enabled.requests) == 1       # idempotent while active
     enabled.collect(first["request_id"])
-    assert enabled.request_recommendation(payload)["request_id"] != first["request_id"] and len(enabled.requests) == 2        # NOT after collection
+    replay = enabled.request_recommendation(payload)
+    assert replay["request_id"] == first["request_id"] and replay["is_new"] is False and len(enabled.requests) == 1          # replayed, not recreated
+    enabled.requests[0]["reference"] = "IND-001-C0"                                            # an unkeyed or older request: the key is no longer recognised
+    assert enabled.request_recommendation(payload)["request_id"] != first["request_id"] and len(enabled.requests) == 2
 
 
 def test_a_lost_response_then_a_finished_collection_does_not_create_a_second_request(unit, enabled):
@@ -451,7 +456,8 @@ def test_after_a_cancellation_the_bin_must_be_seen_empty_before_another_automati
     push(unit, weight=9.5)
     assert len(rows(unit)) == 2 and cycle(unit)["cycle_key"] == "IND-001-C2"
     run(unit, enabled)
-    assert cycle(unit)["fleet_request_id"] == "DR-5001" or len(enabled.requests) == 1               # the cancelled request is re-opened by the idempotent POST
+    assert cycle(unit)["fleet_request_id"] == "DR-5002" and len(enabled.requests) == 2              # 010: a cancelled request is history, never reopened; cycle 2 gets its own
+    assert enabled.requests[0]["status"] == "CANCELLED" and enabled.requests[0]["reference"] == "IND-001-C1"
 
 
 # ================================================================ manual requests by an official

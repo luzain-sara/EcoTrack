@@ -61,7 +61,7 @@ def _current(db, bin_row: dict) -> dict | None:
     if latest is None:
         return None
     if latest["closed_at"] is None or (latest["state"] == "COLLECTED" and latest.get("rearmed_at") is None
-                                       and (latest.get("still_full_at") or cycles.rearm_held(latest))):
+                                       and (latest.get("still_full_at") or cycles.rearm_held(latest))) or latest.get("last_error_code") == rules.ORPHAN_CODE:
         return latest
     return None
 
@@ -136,8 +136,9 @@ def rearm_collection(bin_id: str, body: ConfirmRearm, admin: CurrentUser = Depen
     bin_row, now = monitor.find_bin(db, bin_id), clock.now()
     if not body.confirm_no_related_work:
         raise BinError(422, "CONFIRMATION_REQUIRED", "Confirm that no leftover or driver-assistance work remains for this bin before re-arming it")
-    done = cycles.confirm_rearm(db, bin_row, now)
-    _audit(db, admin, "SMART_BIN_COLLECTION_REARMED", bin_row, {"cycle": done["cycle_key"]})
+    done = cycles.confirm_rearm(db, bin_row, now, get_fleet_client())
+    _audit(db, admin, "SMART_BIN_COLLECTION_REARMED", bin_row, {"cycle": done["cycle_key"], "open_follow_ups": done.get("fleet_open_follow_ups"),
+                                                                "cancelled_follow_ups": done.get("fleet_cancelled_follow_ups")})
     return cycles.view(done, bin_row, now)
 
 

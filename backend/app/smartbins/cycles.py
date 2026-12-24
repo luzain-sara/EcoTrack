@@ -24,6 +24,7 @@ from decimal import ROUND_HALF_UP, Decimal
 
 from postgrest.exceptions import APIError
 
+from app.services.dispatch import DispatchError, interpret_fleet_identity, interpret_follow_ups
 from app.smartbins import clock
 from app.smartbins import collection as rules
 from app.smartbins.errors import BinError
@@ -83,7 +84,8 @@ def _new_row(bin_row: dict, number: int, now: datetime, *, source: str, hit: rul
         "trigger_fill_percent": hit.fill_percent if hit else None,
         "estimated_kg": None, "estimate_source": None, "payload": None, "payload_frozen_at": None,
         "attempts": 0, "next_attempt_at": None, "last_attempt_at": None, "send_uncertain": False, "claim_token": None, "claim_until": None,
-        "follow_up_blocked_since": None, "follow_up_checks": 0, "estimate_entered_by": None, "estimate_entered_at": None, "estimate_note": None,
+        "follow_up_blocked_since": None, "follow_up_checks": 0, "follow_up_open_count": None, "fleet_open_follow_ups": None,
+        "fleet_cancelled_follow_ups": None, "fleet_follow_ups_read_at": None, "estimate_entered_by": None, "estimate_entered_at": None, "estimate_note": None,
         "last_error_code": None, "last_error_message": None, "last_http_status": None,
         "fleet_request_id": None, "fleet_status": None, "fleet_truck_id": None, "fleet_assignment_status": None, "truck_changes": 0,
         "last_polled_at": None, "next_poll_at": None, "poll_failures": 0,
@@ -165,9 +167,42 @@ def rearm_held(cycle: dict) -> bool:
     return cycle["state"] == "COLLECTED" and cycle.get("rearmed_at") is None and not get_bin_settings().bin_auto_rearm_after_collected
 
 
-def confirm_rearm(db, bin_row: dict, now: datetime) -> dict:
+def _follow_up_counts(db, client, latest: dict, now: datetime) -> dict | None:
+    """Ask the fleet how many follow-up (leftover / driver-assistance) requests the collected request has, and store what it says on the cycle.
+    Returns {"open", "cancelled"} or raises a BinError that stops the confirmation; None only when there is no fleet to ask (integration off).
+
+    The counts are the fleet's own, read now: a missing or malformed number is NEVER read as 0 (refused, retryable), a fleet answer about another
+    request is refused, and a follow-up chain the fleet cannot walk (CHAIN_TOO_DEEP / CHAIN_MALFORMED) is refused for an official to investigate."""
+    if client is None or not latest.get("fleet_request_id"):
+        return None
+    rid = latest["fleet_request_id"]
+    try:
+        body = client.get_status(rid)
+    except DispatchError as error:
+        if error.kind == "BUSINESS" and error.code == "FOLLOW_UP_OPEN":
+            raise BinError(409, "FOLLOW_UP_CHAIN_UNREADABLE", "The fleet service cannot follow this collection's follow-up requests (the chain is too deep or "
+                           "inconsistent), so it cannot say whether work remains. The bin was not re-armed. Ask the fleet team to look into it.")
+        raise BinError(502, "FLEET_FOLLOW_UPS_UNREADABLE", "The fleet service could not be asked whether follow-up work remains, so the bin was not re-armed. "
+                       "Try again in a moment.")
+    if interpret_fleet_identity(body)["request_id"] not in (None, rid):
+        raise BinError(502, "FLEET_FOLLOW_UPS_UNREADABLE", "The fleet service answered about a different request, so the bin was not re-armed. Try again.")
+    counts = interpret_follow_ups(body)
+    if not counts["known"]:
+        raise BinError(502, "FLEET_FOLLOW_UPS_UNKNOWN", "The fleet service did not report how many follow-up requests this collection has, so the bin was "
+                       "not re-armed. Ask the fleet team whether it runs the current version.")
+    update(db, latest["id"], {"fleet_open_follow_ups": counts["open"], "fleet_cancelled_follow_ups": counts["cancelled"],
+                              "fleet_follow_ups_read_at": clock.iso(now), "updated_at": clock.iso(now)}, {"rearmed_at": None})
+    return counts
+
+
+def confirm_rearm(db, bin_row: dict, now: datetime, client=None) -> dict:
     """An official confirms that the fleet's collection (and any leftover work it created) is finished, so the bin may raise its next
-    automatic request. The sensors must also show the bin below its re-arm level: the confirmation never overrides what the bin reports."""
+    automatic request. The sensors must also show the bin below its re-arm level: the confirmation never overrides what the bin reports.
+
+    The fleet is asked for the collected request's follow-up counts (`client`; None while the integration is off, which keeps the official's
+    confirmation as the only check). An OPEN follow-up request refuses the confirmation: the work is not finished. Only CANCELLED follow-ups
+    (no open work, but waste may have been left) do not stop it; the counts are stored and shown so the official decides knowingly. This never
+    approves a truck and never creates a request: re-arming only lets the NEXT automatic cycle start, as before."""
     latest = latest_cycle(db, bin_row["id"])
     if latest is None or latest["closed_at"] is None:
         raise BinError(409, "COLLECTION_OPEN" if latest else "NOTHING_TO_REARM",
@@ -179,6 +214,11 @@ def confirm_rearm(db, bin_row: dict, now: datetime) -> dict:
     if not rules.rearmed(bin_row, now, latest["trigger_source"]):
         raise BinError(409, "BIN_NOT_BELOW_REARM_LEVEL", "The bin's sensors do not yet show it below its re-arm level (or the sensor that reported it full has no "
                        "fresh reading). Wait for fresh readings and try again.", {"cycle_id": latest["id"]})
+    counts = _follow_up_counts(db, client, latest, now)
+    if counts is not None and counts["open"] > 0:
+        raise BinError(409, "FOLLOW_UP_OPEN_REMAINS", f"The fleet service still has {counts['open']} open follow-up request(s) from this collection "
+                       f"({counts['cancelled']} cancelled), so the bin was not re-armed. Close them in the fleet dashboard first.",
+                       {"cycle_id": latest["id"], "open_follow_ups": counts["open"], "cancelled_follow_ups": counts["cancelled"]})
     done = update(db, latest["id"], {"rearmed_at": clock.iso(now), "updated_at": clock.iso(now)}, {"rearmed_at": None})
     if done is None:
         raise BinError(409, "ALREADY_REARMED", "This bin is already re-armed")
@@ -312,6 +352,9 @@ def open_cycles_by_bin(db) -> dict[str, dict]:
     for bin_uuid, row in newest.items():
         if bin_uuid not in out and (row.get("still_full_at") or rearm_held(row)):
             out[bin_uuid] = row
+    for row in db.table(TABLE).select("*").eq("last_error_code", rules.ORPHAN_CODE).order("cycle_no", desc=True).execute().data or []:
+        if row["bin_id"] not in out and row.get("closed_at"):             # a request left in the fleet for a cancelled cycle: shown until the fleet closes it
+            out[row["bin_id"]] = row
     return out
 
 
@@ -329,8 +372,9 @@ def view(cycle: dict, bin_row: dict | None, now: datetime) -> dict:
     stage = rules.stage(cycle, enabled)
     held = rearm_held(cycle)
     blocked = cycle["state"] == "PENDING_SEND" and cycle.get("last_error_code") == rules.FOLLOW_UP_ERROR_CODE
-    needs_attention = (stage in ("SEND_FAILED", "AWAITING_WEIGHT") or bool(cycle.get("still_full_at")) or held
-                       or cycle.get("cancel_state") in ("REFUSED", "UNCERTAIN"))
+    needs_attention = (stage in ("SEND_FAILED", "AWAITING_WEIGHT", "NEEDS_INVESTIGATION", "COMPETING_REQUEST", "REQUEST_LEFT_IN_FLEET")
+                       or bool(cycle.get("still_full_at")) or held or cycle.get("cancel_state") in ("REFUSED", "UNCERTAIN")
+                       or str(cycle.get("last_error_code") or "").startswith("FLEET_POLL_FOLLOW_UP"))
     out = {
         "cycle_id": cycle["id"], "cycle_key": cycle["cycle_key"], "cycle_no": cycle["cycle_no"],
         "bin_id": bin_row["bin_id"] if bin_row else None, "state": cycle["state"], "stage": stage, "stage_label": rules.STAGE_LABELS[stage],
@@ -341,6 +385,7 @@ def view(cycle: dict, bin_row: dict | None, now: datetime) -> dict:
         "estimate_entry": ({"entered_by": cycle.get("estimate_entered_by"), "entered_at": cycle.get("estimate_entered_at"), "note": cycle.get("estimate_note")}
                            if cycle.get("estimate_source") == "OFFICIAL" else None),
         "follow_up": {"blocked": blocked, "since": cycle.get("follow_up_blocked_since"), "checks": cycle.get("follow_up_checks", 0),
+                      "open_follow_ups": cycle.get("follow_up_open_count"),
                       "next_check_at": cycle.get("next_attempt_at") if blocked else None,
                       "last_checked_at": cycle.get("last_attempt_at") if cycle.get("follow_up_checks") else None},
         "fleet": {"request_id": cycle.get("fleet_request_id"), "status": cycle.get("fleet_status"), "truck_id": cycle.get("fleet_truck_id"),
@@ -353,7 +398,11 @@ def view(cycle: dict, bin_row: dict | None, now: datetime) -> dict:
         "collected_at": cycle.get("collected_at"), "cancelled_at": cycle.get("cancelled_at"), "closed_at": cycle.get("closed_at"),
         "rearmed_at": cycle.get("rearmed_at"), "still_full": bool(cycle.get("still_full_at")), "still_full_at": cycle.get("still_full_at"),
         "waiting_for_truck": stage in ("RECOMMENDING", "NO_TRUCK", "PENDING_APPROVAL"),
-        "leftover_status": "NOT_VISIBLE_TO_THIS_KEY" if cycle["state"] == "COLLECTED" else None,
+        "leftover_status": ("NOT_VISIBLE_TO_THIS_KEY" if cycle.get("fleet_open_follow_ups") is None else
+                            ("OPEN" if cycle["fleet_open_follow_ups"] else ("CANCELLED_ONLY" if cycle.get("fleet_cancelled_follow_ups") else "NONE"))
+                            ) if cycle["state"] == "COLLECTED" else None,
+        "leftovers": ({"open": cycle["fleet_open_follow_ups"], "cancelled": cycle.get("fleet_cancelled_follow_ups"), "read_at": cycle.get("fleet_follow_ups_read_at")}
+                      if cycle["state"] == "COLLECTED" and cycle.get("fleet_open_follow_ups") is not None else None),
         "rearm": {"held": held, "automatic": bool(cfg.bin_auto_rearm_after_collected), "rearmed_at": cycle.get("rearmed_at"),
                   "can_confirm": held and bool(bin_row is not None and rules.rearmed(bin_row, now, cycle["trigger_source"]))},
         "can_retry": cycle["state"] in ("FAILED", "PENDING_SEND"), "can_cancel": cycle["closed_at"] is None,
