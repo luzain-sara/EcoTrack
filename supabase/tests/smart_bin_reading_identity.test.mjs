@@ -26,7 +26,7 @@ describe('the proposal is a proposal', () => {
   test('it is not in supabase/migrations and carries no migration number', () => {
     assert.equal(existsSync(new URL('../migrations/010_member1_reading_identity.sql', import.meta.url)), false)
     assert.ok(!readdirSync(new URL('../migrations/', import.meta.url)).some((f) => /reading_identity/.test(f)), 'a proposal file was placed among the migrations')
-    assert.ok(!readdirSync(new URL('../migrations/', import.meta.url)).some((f) => f.startsWith('010')), '010 is reserved for the fleet branch')
+    assert.ok(!readdirSync(new URL('../migrations/', import.meta.url)).some((f) => f.startsWith('010') && !f.startsWith('010_member2_')), '010 is reserved for the fleet branch (Member 2); only 010_member2_* may carry it')
   })
   test('it is additive only: no drop, delete, truncate or alter of an existing column', () => {
     const code = PROPOSAL.split('\n').filter((l) => !l.trim().startsWith('--')).join('\n').toLowerCase()
