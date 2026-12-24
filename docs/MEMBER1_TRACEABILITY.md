@@ -28,8 +28,8 @@ Legend: **Y** = done, **-** = not done, **n/a** = does not apply. Nothing in the
 | R7 | Alerts open on transitions, close automatically, can be resolved by an official, and the resolution survives refresh and polling | Y `alerts.py`, `monitor.py` | Y (also in a real browser against the real API over a fake database, 19 of 19 checks) | - | - | `test_smartbins_alerts.py`, `frontend/tests/municipal/render.test.mjs` |
 | R8 | History and analytics over a chosen window, including windows larger than the row cap | Y `monitor.py` | Y | - | - | `test_smartbins_history_scale.py`, `test_smartbins_api.py` |
 | R9 | Retention of old readings | Y opt-in, off by default | Y | - | n/a | `test_smartbins_retention.py` |
-| R10 | A bin at its collection threshold creates a collection cycle and, when enabled, a request to the fleet service | Y `collection*.py`, `cycles.py`, `dispatcher.py`, `fleet_client.py` | Y against a fake of the fleet service and against Luzain's real routes driven in process | - (integration URL is empty; **blocked on Luzain**, see section 4) | n/a | `test_smartbins_collection_*.py`, `test_smartbins_dispatch.py`, `test_smartbins_real_fleet_routes.py`, `supabase/tests/smart_bin_dispatch.test.mjs` |
-| R11 | A held request (FOLLOW_UP_OPEN) is never failed and never loses its identity | Y `dispatcher.py` | Y, **provisional**: it follows Luzain's unfinished migration 010 | - | n/a | `test_smartbins_follow_up.py`, `supabase/tests/smart_bin_follow_up.test.mjs` |
+| R10 | A bin at its collection threshold creates a collection cycle and, when enabled, a request to the fleet service | Y `collection*.py`, `cycles.py`, `dispatcher.py`, `fleet_client.py` | Y against a fake of the fleet service and against Luzain's real routes driven in process | - (integration URL is empty; needs a hosted run, see section 4) | n/a | `test_smartbins_collection_*.py`, `test_smartbins_dispatch.py`, `test_smartbins_real_fleet_routes.py`, `supabase/tests/smart_bin_dispatch.test.mjs` |
+| R11 | The finalized fleet refusals are handled by reason: an open follow-up holds the request, structural and competing cases are parked for an official, recovery reads the whole history, re-arm checks follow-up counts | Y `dispatcher.py`, `cycles.py`, `fleet_client.py` | Y, against her real routes (`58db937`) in a scratch combination and against a fake that mirrors them | - | n/a | `test_smartbins_follow_up_reasons.py`, `test_smartbins_recovery_and_paging.py`, `test_smartbins_blockers_real_routes.py` (runs only where her code is present) |
 | R12 | Only officials can read or change bins, alerts, devices and collections; devices can only post readings | Y `routers.py`, `collection_routes.py` | Y (routes read from the application's own OpenAPI schema, so a new unguarded route fails) | - | n/a | `test_smartbins_api.py` (generated check) |
 | R13 | A separate bin lookup service for Member 3 | Y `service_app.py` | Y (Member 3's real adapter runs against it in process) | - | n/a | `test_smartbins_api.py` |
 | R14 | Dashboard: nine sections (Overview, Smart Bins, City Map, Collection Alerts, Truck Overview, Citizen Complaints, Collection History, Analytics, Settings) with Vaishnavi's design | Y `frontend/src/pages/municipal/MunicipalDashboard.jsx` | Y (79 render tests; headless browser at 390, 820 and 1280 px: every section loads, no horizontal overflow, no console error) | - | n/a | `frontend/tests/municipal/render.test.mjs` |
@@ -69,20 +69,22 @@ Legend: **Y** = done, **-** = not done, **n/a** = does not apply. Nothing in the
 
 ## 4. Genuine dependencies on Luzain
 
-1. **Migration 010 and the FOLLOW_UP_OPEN contract.** The hold behaviour here follows her draft and is provisional. Nothing in this branch assumes or writes migration 010.
-2. **Repeated POST of a cancelled request** and **expired-lease orphans** are recorded as hosted integration blockers (`docs/SMART_BIN_BACKEND.md` section 11.13/11.14). They cannot be settled on this side.
-3. **Her fleet routes in a hosted run**: everything with the fleet service here was run in process or against a fake; `BIN_FLEET_URL` stays empty until a hosted run is agreed.
-4. **Migration order**: 008, 009 and 011 must be applied with her 005 to 007 in the agreed order, by her, before any hosted use.
+1. **Migrations**: her 010 is finalized but, like 005 to 009 and 011, not reported applied to any hosted project. Order: 001-004, 006, 007, 005, 008, 009, 010, 011. Before 011, run its read-only preflight (count of `OFFICIAL` cycles); the file is safe on existing rows either way.
+2. **A hosted two-service run**: everything with the fleet service was run in process, against a fake, or directly in SQL. `BIN_FLEET_URL` stays empty until that run is agreed.
+3. **The combined merge** of the three branches has only been done in a local scratch tree.
 
-## 5. Checks run for this document (2026-12-23, all local)
+The two earlier hosted blockers (a repeated POST re-opening a cancelled request, and an untracked request after an expired lease) are closed by her migration 010 and by the recovery above.
+
+## 5. Checks run for this document (2026-12-24, all local)
 
 | Check | Result |
 |---|---|
-| Backend `pytest` (all of `backend/tests`, ZIG compiler set so the firmware emitter tests run) | 1459 passed, 16 skipped: 8 real-PostgreSQL tests (opt-in, they run under `node run.mjs`, where all 8 pass) and 8 that wait for Member 2's additive fields |
-| SQL tests (PGlite) | 541 of 541 passed (includes 28 for the reading-identity proposal) |
-| Frontend `npm test` | 269 of 269 passed |
-| Real PostgreSQL 17, local and throwaway (`supabase/tests/realpg`, `node run.mjs`) | 8 of 8 tests, three consecutive runs: identical retries store one, one open cycle, one open alert per (bin, type), no lost update; two mutations fail the matching test |
-| Browser harness (`frontend/tests/browser`, `npm run test:browser -- member1`) | 19 of 19; Supabase and the database are stubbed, the real FastAPI routes run |
+| Backend `pytest` (ZIG compiler set, so the firmware emitter tests run) | 1570 passed, 17 skipped: 8 opt-in real-PostgreSQL tests, 1 that needs Member 2's code, 8 old-shape variants (the same tests run and pass with the current fields) |
+| SQL tests (PGlite) | 560 passed, 1 skipped (needs her 010; it passes in the combined tree) |
+| Frontend `npm test` | 272 of 272 |
 | `npm run lint` / `npm run build` | exit 0 / built (a 500 kB chunk-size notice only) |
-| Firmware compile, `arduino-cli` 1.6.1, `esp32:esp32` 4.0.0, HX711 0.7.0, `--warnings all` | default, dual with telemetry dry run, and two live-send variants: exit 0, no warnings (sizes in `HARDWARE_SETUP.md` 12.1) |
-| Host C++ tests, C++11 and C++17, `-Wall -Wextra -Wpedantic` | pass, no warnings |
+| Real PostgreSQL 17, local and throwaway (`node run.mjs`) | 8 of 8 |
+| Browser harness (`npm run test:browser -- member1`), Supabase and database stubbed | 19 of 19 |
+| Firmware | unchanged since 2026-12-23; compile results in `HARDWARE_SETUP.md` 12.1 |
+
+**Combined scratch tree** (this branch, the other Member branch and `feature/truck-dispatch` `58db937`, never pushed): backend 2121 passed, 21 skipped (13 opt-in real-PostgreSQL tests run separately, 8 old-shape variants); SQL 645 of 645; frontend 291 of 291; lint and build ok; real PostgreSQL 13 of 13; 011 on populated data 10 of 10; Member 2's 010 concurrency harness 10 scenarios; browser 19 of 19 and 37 of 37.

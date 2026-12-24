@@ -42,7 +42,9 @@ Nothing from this work should be merged until each owner has reviewed their part
 
 Member 3's receiver fix passes in the same run (`test_collection_reconcile.py`).
 
-## 3. Migrations 005, 006, 007, 008, 009: coordinate with Luzain
+## 3. Migrations 005 to 011: coordinate with Luzain
+
+**Current order (2026-12-24): 001-004, 006, 007, 005, 008, 009, 010 (Member 2, request identity), 011 (Member 1, follow-up and official quantity; depends only on 009).** None is applied by us. The reading-identity file in `docs/proposals/` has no number and is not part of the chain. Branch tips and test counts further down are from 2026-12-20; current ones are in [MEMBER1_TRACEABILITY.md](MEMBER1_TRACEABILITY.md).
 
 Nothing below has been applied to the shared Supabase project (`urhrlenxavrdiwkkrecv`) by Member 3. **Luzain applies and verifies them.**
 

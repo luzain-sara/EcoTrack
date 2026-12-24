@@ -388,4 +388,3 @@ export default function MunicipalDashboard() {
     </main>
   </div></div>
 }
-

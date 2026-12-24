@@ -3,7 +3,7 @@
 **Status: NOT RUN.** Every step below is a plan. Nothing in the Member 1 backend has been run against the shared Supabase project, a deployed
 service, or a device. The numbers in [TEAM_INTEGRATION_CHECKLIST.md](TEAM_INTEGRATION_CHECKLIST.md) are LOCAL (fakes and PGlite).
 
-Run it only when **Luzain has confirmed** that migrations 006, 007, 005, 008 and 009 are applied (she coordinates the shared project). Use fictional,
+Run it only when **Luzain has confirmed** that migrations 006, 007, 005, 008, 009, 010 and 011 are applied, in that order (she coordinates the shared project; run the read-only preflight in the header of 011 first). Use fictional,
 clearly labelled test data and record each result in the last column.
 
 ## Rules for the run
@@ -66,14 +66,19 @@ and the key in its own environment only. Use the test bin `ZZ-TEST-001` (`capaci
 | D18 | Two bin-backend processes sharing one database, a pass of many due cycles with a slow fleet | one fleet request per cycle, no cycle sent twice after a failed attempt (backoff respected), leases never shorter than the pass of one cycle | |
 | D15 | Citizen and driver tokens on every `/api/smart-bins/collection*` route; a device key on them | 403/401; the dashboard panel is admin only | |
 | D16 | `/municipal` Smart Bins in a browser: panel, Retry, Cancel with a reason, manual request, integration-off note; Overview and City Map unchanged | as described in SMART_BIN_BACKEND.md 11.11; no demo data presented as live | |
-| D19 | (needs Luzain's migration 010 and her final contract) With an earlier collection of the test bin **COLLECTED with leftover** and its child `DRIVER_ASSISTANCE` request still open, trigger the next cycle | the fleet answers **409 `FOLLOW_UP_OPEN`** (record the exact status, code and body); the cycle shows "Waiting for earlier follow-up work to close", is **not** `FAILED`, `attempts` stays 0, `follow_up_checks` counts up, delays follow 30 s doubling to 15 min | |
+| D19 | (needs migration 010) With an earlier collection of the test bin **COLLECTED with leftover** and its child `DRIVER_ASSISTANCE` request still open, trigger the next cycle | the fleet answers **409 `FOLLOW_UP_OPEN`** (record the exact status, code and body); the cycle shows "Waiting for earlier follow-up work to close", is **not** `FAILED`, `attempts` stays 0, `follow_up_checks` counts up, delays follow 30 s doubling to 15 min | |
 | D20 | Restart the **bin backend** while the cycle is held; then close the child request in the fleet dashboard | after the restart the hold is still shown with its original `follow_up_blocked_since`; at the next due time the **same** payload and reference are sent once, one fleet request exists, the cycle continues as `PENDING_APPROVAL`; `follow_up_checks` and `follow_up_blocked_since` stay as history | |
 | D21 | On a bin with no valid weight (load cell unplugged or stale) enter a measured quantity: 12.345 kg, tick "I measured this quantity", with a note | cycle sent with **12.35** kg, source `OFFICIAL`, who and when recorded, an audit entry; a second entry is refused; with a valid sensor weight present the same action answers 409 `SENSOR_WEIGHT_AVAILABLE`; 0, 0.009, 2000.01, text and a missing confirmation are refused with 422 | |
 | D22 | While a cycle is held, cancel it from the dashboard; keep the block open, then close it | the cycle is `CANCELLED`, nothing is ever sent for it, no fleet request appears for its reference; a later cycle gets its own key | |
 | D23 | Two bin-backend processes against one database, a held cycle, both passes at the same due time | exactly one asks the fleet (one `FOLLOW_UP_OPEN` answer in the fleet log), the other reports busy | |
 | D24 | (needs 010) A cycle whose request is already `COLLECTED` or `CANCELLED` in the fleet, then the cycle is held and retried | the cycle is adopted and closed as that status; **no** second request, and the cancelled request is **not** re-opened | |
 
-**Blockers before any hosted SMART_BIN run** (documented in `SMART_BIN_BACKEND.md` 11.13; keep `BIN_FLEET_URL` empty until Luzain's final migration 010 contract closes them): (1) a repeated POST re-opens a `CANCELLED` request, so the first POST of a new cycle can disturb an earlier cycle's cancelled request; (2) a lease that expires mid-POST can leave an orphan fleet request that is only logged.
+**Before any hosted SMART_BIN run**: migrations applied as above, `FLEET_MEMBER1_KEY` issued, and one backend worker with `CALLBACK_TIMEOUT_SECONDS=20` on the fleet service for the live phase (her recommendation). Keep `BIN_FLEET_URL` empty until then.
+
+| # | Do | Expect | Result |
+|---|---|---|---|
+| D25 | A bin with an open follow-up: press **Confirm and re-arm** | refused (409 `FOLLOW_UP_OPEN_REMAINS`) with the counts; accepted after the child is closed | |
+| D26 | A live request for the bin created by hand in the fleet, then a new cycle | 409 `ACTIVE_REQUEST_EXISTS`; our cycle is parked, the other request is unchanged | |
 
 ## Device checks (physical hardware): a separate list, none done
 

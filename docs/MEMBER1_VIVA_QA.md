@@ -53,7 +53,7 @@ It is the same pattern as the dispatch scheduler and needs no extra service. Wit
 When fill or weight (as a share of the bin's capacity) reaches the collection threshold (default 90 %), a cycle opens. A request is sent to the fleet service only when `BIN_FLEET_URL` is set; it is empty by default.
 
 **15. What is FOLLOW_UP_OPEN?**
-The fleet service's answer when an earlier collection of the same bin still has open follow-up work. We treat it as a temporary hold: the request keeps its identity and key, is retried on a backoff, never counts as a failure and never uses up an attempt. This follows Luzain's draft migration 010, which is unfinished, so the behaviour is provisional.
+The fleet service's refusal of a new request while an earlier collection of the same bin has follow-up work. Its `reason` decides: `OPEN_FOLLOW_UP` is temporary, so the request is held with the same key and retried on a backoff without using up attempts. A broken chain (`CHAIN_TOO_DEEP`, `CHAIN_MALFORMED`, or an unknown reason) cannot be fixed by waiting, so it is parked for an official. This follows Luzain's finalized migration 010.
 
 **16. Has the automatic request ever reached a real truck?**
 No. It ran against a fake of the fleet service and against Luzain's real routes driven in process. There has been no two-service run and no hosted run.
@@ -74,8 +74,8 @@ The HC-SR04 echoes at 5 V and ESP32 pins tolerate 3.3 V. Two 1 kΩ-2 kΩ divider
 
 ## F. Limits to state before the examiner finds them
 
-* Nothing was run against the shared Supabase project or any hosted service; migrations 008, 009 and 011 are not applied anywhere.
+* Nothing was run against the shared Supabase project or any hosted service; migrations 008 to 011 have not been applied to the shared project by us.
 * PGlite is a single connection, so concurrency was run separately on a throwaway local PostgreSQL 17 (`supabase/tests/realpg`; threads, a psycopg adapter in place of PostgREST, never Supabase). It found a real lost update (an older reading overwriting the "last reading" time), which is fixed and guarded by a test that fails without the fix. Not covered: PostgREST, several processes, a hosted project. The per-device rate limit can still store up to 3 above its limit under 12 simultaneous requests (measured).
 * No hardware test of any kind: accuracy, drift, range, power, waterproofing, mounting.
 * Accessibility was checked with render tests and a headless browser, not a screen reader or a keyboard session.
-* The fleet side (migration 010, repeated POST of a cancelled request, expired-lease orphans) is Luzain's and unfinished.
+* The fleet side is Luzain's finalized migration 010: tested locally (her routes in process, her SQL on a throwaway PostgreSQL), never as two live services or on a hosted project.
