@@ -21,10 +21,11 @@ const PORT = Number(process.env.REALPG_PORT || 54329)
 const argv = process.argv.slice(2)
 const extra = argv.includes('--') ? argv.slice(argv.indexOf('--') + 1) : argv
 
-// The chain, in the order the project plans to apply it (006 -> 007 -> 005; 010 belongs to the fleet branch). Files a branch does not have are skipped.
+// The chain, in the order the project plans to apply it: 001-004, 006, 007, 005, 008, 009, 010 (Member 2), 011 (Member 1). Files a branch does not have are skipped,
+// so the same runner serves a branch without 010 and the combined one with it.
 const CHAIN = ['001_member3_citizen_portal', '002_member2_fleet_dispatch', '003_member2_fleet_operations', '004_member2_dispatch_engine',
   '006_member2_cancel_guard', '007_member2_quote_guard_and_callback_recovery', '005_member3_dispatch_sync', '008_member1_smart_bins',
-  '009_member1_smart_bin_dispatch', '011_member1_smart_bin_follow_up_and_official_quantity']
+  '009_member1_smart_bin_dispatch', '010_member2_smart_bin_request_identity', '011_member1_smart_bin_follow_up_and_official_quantity']
 const sql = []
 sql.push(['supabase_stub.sql (stand-ins for the Supabase built-ins)', readFileSync(join(here, '..', 'supabase_stub.sql'), 'utf8')])
 for (const name of CHAIN) {
