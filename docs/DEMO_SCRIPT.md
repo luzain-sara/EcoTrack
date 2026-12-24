@@ -100,6 +100,8 @@ against fakes), with the integration URLs left empty. Nothing was run on the sha
 005 and 006 (the dispatch ones) are not applied there, so the real dispatch path is unproven end to end.
 See `docs/MEMBER3_TRACEABILITY.md`.
 
+**Update 2026-12-24:** Member 2's contract is finalized (migration 010) and partial collection is handled: a complaint with leftover work is not marked Resolved. This is verified locally only; nothing new has been applied to the shared project.
+
 ## Reset after the demo
 Only do this while no teammate has rows in these tables (the project was empty on 2026-12-19).
 Run it in the Supabase SQL editor. It keeps `profiles` and the login accounts.

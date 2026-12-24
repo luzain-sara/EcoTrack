@@ -213,6 +213,9 @@ Not any more. The limit counts first and inserts, so simultaneous requests at th
 **39. Why does every request ask Supabase who you are?**
 So that a signed-out or removed account stops working immediately, and the role is always read fresh from the database. The price is one Auth call and one profile query per request. Caching the token would be faster and would delay revocation; for this system I chose revocation.
 
+**40. What if the truck only collects part of the waste?**
+The fleet service keeps the original request as collected and creates a follow-up, and reports how many follow-ups are open or cancelled. The complaint then stays In progress instead of Resolved, the collection report is answered 409 (`COLLECTION_PARTIAL` or `COLLECTION_INCOMPLETE`), and the officer sees why. If the counts are missing or unreadable we refuse rather than assume zero. No truck is approved automatically. Tested against a fake and her real routes in process, not on the hosted project.
+
 ## H. Limitations — say these before the examiner does
 
 - No database transactions: a status update and its history row are two separate calls. A crash

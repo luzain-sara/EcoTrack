@@ -34,7 +34,7 @@ Written 2026-12-23 for branch `rach-m3`. Owner: Rachana (Member 3). The design a
 | R15 | Error recovery: network error, server error and refusals are shown in words, with a retry where it makes sense | Y | Y (the "Cannot reach the server" message and **Try again** appear when the backend is down or CORS blocks it; observed in the 2026-12-23 run) | Y | - | `frontend/tests/render.test.mjs` |
 | R16 | Mobile layout: no horizontal scroll, navigation reachable | Y | Y: citizen, admin and officer pages at 390 px, no overflow, no console error (2026-12-23); 320, 360, 390 px (2026-12-19) | Y | **-** (emulated only) | browser runs |
 | R17 | Abuse limits: complaints 10/hour and incidents 5/hour per user | Y | Y | Y (incidents) | n/a | `test_api.py::test_submission_rate_limit` |
-| R18 | Dispatch to Member 2's fleet service, with cancellation and reconciliation | Y | Y against a stateful fake of her contract and her real routes in process | **-** (migrations 005 and 006 are not applied to the shared project; **blocked on Luzain**) | n/a | `test_dispatch_*.py`, `test_collection_reconcile.py`, `test_integration_member2_real_routes.py` |
+| R18 | Dispatch to Member 2's fleet service, with cancellation and reconciliation. A partially collected request (open or cancelled follow-ups) never resolves the complaint | Y | Y against a stateful fake of her contract and her real routes in process (`58db937`) | **-** (her migrations are not applied to the shared project; needs a hosted run) | n/a | `test_dispatch_*.py`, `test_collection_reconcile.py`, `test_partial_collection.py`, `test_integration_member2_real_routes.py` |
 | R19 | Bin lookup for a complaint about a bin (Member 1's bin service) | Y adapter `services/bins.py` | Y (Member 1's real service run in process) | - (`BIN_API_URL` empty) | n/a | `test_smartbins_api.py` on the Member 1 branch |
 | R20 | The browser never holds a privileged key, and reads nothing but its own profile and notifications | Y | Y (RLS tests in PGlite) | Y | n/a | `supabase/tests/migration.test.mjs` |
 
@@ -54,19 +54,20 @@ Written 2026-12-23 for branch `rach-m3`. Owner: Rachana (Member 3). The design a
 
 ## 3. Genuine dependencies and limits
 
-* **Luzain**: migrations 005 (ours) and 006 (hers) are not applied to the shared project, so the real dispatch path is unverified end to end; eight Member 3 integration tests are skipped until her additive fields (`truck_id`, assignment status) are in her pushed shape.
+* **Luzain**: her contract is finalized (migration 010, `58db937`), but migrations 005, 006, 007 and 010 are not reported applied to the shared project, so the real dispatch path is unverified end to end. Tests that need her routes are skipped on this branch alone and run when the branches are combined.
 * **Supabase**: the *Confirm email ON* path, "sign out everywhere" behaviour, leaked-password protection (Pro plan) and reading the live policy catalog were not tested.
 * **Devices**: GPS and a real phone browser were not tested.
 * **Concurrency evidence**: the complaint and incident limit race was run on a local PostgreSQL through a psycopg adapter in threads. PostgREST, multiple processes, Supabase Auth and Storage (stubbed) and the hosted project were not involved.
 
-## 4. Checks run on `rach-m3` on 2026-12-23 (all local)
+## 4. Checks run on `rach-m3` on 2026-12-24 (all local)
 
 | Check | Result |
 |---|---|
-| Backend `pytest` | 445 passed, 14 skipped (9 wait for Luzain's additive fields or her real routes; 5 are the opt-in real-PostgreSQL tests, which pass under `node run.mjs`) |
+| Backend `pytest` | 560 passed, 14 skipped: 5 opt-in real-PostgreSQL tests, 1 module that needs Member 2's code, 8 old-shape variants (the same tests run and pass with the current fields) |
 | SQL tests (PGlite) | 50 of 50 |
-| Frontend `npm test` | 80 of 80 (61 render, 19 session) |
+| Frontend `npm test` | 80 of 80 |
 | `npm run lint` / `npm run build` | exit 0 / built |
-| Real browser (headless Chrome, 390 px and 1280 px) against the real FastAPI routes over the in-memory database, Supabase stubbed | 37 of 37: file upload, fake-image refusal, cross-user refusal, admin review and verify, officer incident with private note, session ended, 17 page loads without overflow or console error |
-| Reproducible browser harness (`frontend/tests/browser`, `npm run test:browser -- member3`), loopback only, Supabase and the database stubbed and labelled as such | 37 of 37 (exit 0 only when exactly 37 pass) |
-| Real PostgreSQL 17, local and throwaway (`supabase/tests/realpg`, `node run.mjs`) | 5 of 5 complaint and incident limit tests, three runs |
+| Real PostgreSQL 17, local and throwaway (`node run.mjs`) | 5 of 5 |
+| Browser harness (`npm run test:browser -- member3`), Supabase and database stubbed | 37 of 37 |
+
+**Combined scratch tree** (this branch, the other Member branch and `feature/truck-dispatch` `58db937`, never pushed): backend 2121 passed, 21 skipped (13 opt-in real-PostgreSQL tests run separately, 8 old-shape variants); SQL 645 of 645; frontend 291 of 291; lint and build ok; real PostgreSQL 13 of 13; 011 on populated data 10 of 10; Member 2's 010 concurrency harness 10 scenarios; browser 19 of 19 and 37 of 37.

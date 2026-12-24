@@ -405,6 +405,14 @@ Luzain's `supabase/tests/package.json` conflict and the three `approve(self, req
 
 **Not run:** Luzain's `m3_contract_check.py` (hosted DB), any call to the shared Supabase project, the 16-step hosted workflow. **Ready for hosted Member 2 integration once she applies 005 and 006** (see the checklist); not ready for the full three-member system, because Member 1 has no backend yet.
 
+## Alignment with the finalized fleet contract (2026-12-24)
+
+Source: `feature/truck-dispatch` `58db937` (`docs/member2/API_CONTRACT.md`, `MIGRATION_010_CONTRACT_EXAMPLES.json`).
+
+* The dispatch client keeps `extra.reason`, `open_follow_ups`, `request_id`, `status`, `reference` and `matches` from a 409, each only in its documented shape.
+* A complaint resolves only when the request is collected **and** both `open_follow_ups` and `cancelled_follow_ups` are 0. Otherwise it stays `IN_PROGRESS`, the callback answers 409 `COLLECTION_PARTIAL` / `COLLECTION_INCOMPLETE`, and one internal note is left. Missing counts answer `FLEET_STATUS_UNAVAILABLE`.
+* Migration order for the shared project: 001-004, 006, 007, 005, 008, 009, 010, 011. Integration URLs stay empty until a hosted run is agreed.
+
 ## Joint checklist before the final demo
 - [ ] `git fetch --all`; compare table names in the Supabase schema with the migration (query in
       [SUPABASE_SETUP.md](SUPABASE_SETUP.md) step 2).
