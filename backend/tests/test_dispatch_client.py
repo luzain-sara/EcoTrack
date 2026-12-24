@@ -273,7 +273,8 @@ BUSINESS_409 = ["OPEN_FOLLOW_UP", "CHAIN_TOO_DEEP", "CHAIN_MALFORMED", "ACTIVE_R
 
 
 def test_the_contract_examples_are_her_exact_file_and_all_fifteen_are_there():
-    assert hashlib.sha256(FIXTURE.read_bytes()).hexdigest() == FIXTURE_SHA256
+    # the hash is of her file as committed (LF); a checkout that converts line endings must not fail the pin
+    assert hashlib.sha256(FIXTURE.read_bytes().replace(b"\r\n", b"\n")).hexdigest() == FIXTURE_SHA256
     assert len(EXAMPLES) == 15 and set(BUSINESS_409) <= set(EXAMPLES)
 
 
