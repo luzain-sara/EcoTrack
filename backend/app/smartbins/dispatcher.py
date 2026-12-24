@@ -407,7 +407,7 @@ def _park(db, cycle: dict, token: str, error: DispatchError, attempts: int, now:
     if is_follow_up_open(error) and error.extra.get("open_follow_ups") is not None:
         changes["follow_up_open_count"] = error.extra["open_follow_ups"]
     _release(db, cycle, token, changes)
-    return "parked"
+    return "failed"                                                      # the same word as every other FAILED outcome (callers and counters read it)
 
 
 def _record_failure(db, cycle: dict, token: str, error: DispatchError, attempts: int, now: datetime, step: str = "create") -> str:
@@ -617,7 +617,7 @@ def _safely(function, db, client, cycle, now) -> str:
 
 def _count(summary: dict, outcome: str) -> None:
     key = {"sent": "sent", "retry": "retry", "failed": "failed", "busy": "busy", "polled": "polled", "collected": "collected", "cancelled": "cancelled",
-           "poll_failed": "poll_failed", "held": "held", "parked": "failed", "orphaned": "orphaned"}.get(outcome, "other")
+           "poll_failed": "poll_failed", "held": "held", "orphaned": "orphaned"}.get(outcome, "other")
     summary[key] += 1
 
 
