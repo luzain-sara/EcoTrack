@@ -377,6 +377,20 @@ def test_their_sender_still_works_for_a_normal_collection(client, sdb, real):
     queue_callback(sdb, row, cid, "IN_PROGRESS")
     assert deliver_pending(sdb, sender(client), config(), ignore_backoff=True)["delivered"] == 1
     assert complaint_row(sdb, cid)["status"] == "IN_PROGRESS"
+    row["status"] = "COLLECTED"                               # their SQL completes the assignment in the same step that queues the report
+    with_assignment(sdb, row, "TR-002", "COMPLETED")
     queue_callback(sdb, row, cid, "COLLECTED")
     assert deliver_pending(sdb, sender(client), config(), ignore_backoff=True)["delivered"] == 1
     assert complaint_row(sdb, cid)["status"] == "RESOLVED"
+
+
+@pytest.mark.parametrize("status, assignment", [("ASSIGNED", "ASSIGNED"), ("IN_PROGRESS", "EN_ROUTE"), ("IN_PROGRESS", "ARRIVED"),
+                                                ("OPEN", "CANCELLED"), ("PENDING_APPROVAL", "CANCELLED"), ("CANCELLED", "CANCELLED")])
+def test_a_completion_report_their_real_status_route_contradicts_is_not_applied(client, sdb, real, status, assignment):
+    cid, row = assigned_through_real_routes(client, sdb)
+    row["status"] = status
+    sdb.rows("fleet_assignments")[-1]["status"] = assignment
+    queue_callback(sdb, row, cid, "COLLECTED")
+    summary = deliver_pending(sdb, sender(client), config(), ignore_backoff=True)
+    assert (summary["delivered"], summary["retry"]) == (0, 1)
+    assert complaint_row(sdb, cid)["status"] == "ASSIGNED" and not complaint_row(sdb, cid).get("resolved_at")
