@@ -34,7 +34,7 @@ Written 2026-12-23 for branch `rach-m3`. Owner: Rachana (Member 3). The design a
 | R15 | Error recovery: network error, server error and refusals are shown in words, with a retry where it makes sense | Y | Y (the "Cannot reach the server" message and **Try again** appear when the backend is down or CORS blocks it; observed in the 2026-12-23 run) | Y | - | `frontend/tests/render.test.mjs` |
 | R16 | Mobile layout: no horizontal scroll, navigation reachable | Y | Y: citizen, admin and officer pages at 390 px, no overflow, no console error (2026-12-23); 320, 360, 390 px (2026-12-19) | Y | **-** (emulated only) | browser runs |
 | R17 | Abuse limits: complaints 10/hour and incidents 5/hour per user | Y | Y | Y (incidents) | n/a | `test_api.py::test_submission_rate_limit` |
-| R18 | Dispatch to Member 2's fleet service, with cancellation and reconciliation. A partially collected request (open or cancelled follow-ups) never resolves the complaint | Y | Y against a stateful fake of her contract and her real routes in process (`58db937`) | **-** (her migrations are not applied to the shared project; needs a hosted run) | n/a | `test_dispatch_*.py`, `test_collection_reconcile.py`, `test_partial_collection.py`, `test_integration_member2_real_routes.py` |
+| R18 | Dispatch to Member 2's fleet service, with cancellation and reconciliation. A collection callback resolves a complaint only when the fleet's own record confirms it: this complaint's request, `COLLECTED`, a completed assignment with its truck, no open or cancelled follow-ups | Y | Y against a stateful fake of her contract and her real routes in process (`58db937`) | **-** (her migrations are not applied to the shared project; needs a hosted run) | n/a | `test_completion_verification.py`, `test_partial_collection.py`, `test_collection_reconcile.py`, `test_dispatch_*.py`, `test_integration_member2_real_routes.py` |
 | R19 | Bin lookup for a complaint about a bin (Member 1's bin service) | Y adapter `services/bins.py` | Y (Member 1's real service run in process) | - (`BIN_API_URL` empty) | n/a | `test_smartbins_api.py` on the Member 1 branch |
 | R20 | The browser never holds a privileged key, and reads nothing but its own profile and notifications | Y | Y (RLS tests in PGlite) | Y | n/a | `supabase/tests/migration.test.mjs` |
 
@@ -59,15 +59,15 @@ Written 2026-12-23 for branch `rach-m3`. Owner: Rachana (Member 3). The design a
 * **Devices**: GPS and a real phone browser were not tested.
 * **Concurrency evidence**: the complaint and incident limit race was run on a local PostgreSQL through a psycopg adapter in threads. PostgREST, multiple processes, Supabase Auth and Storage (stubbed) and the hosted project were not involved.
 
-## 4. Checks run on `rach-m3` on 2026-12-24 (all local)
+## 4. Checks run on `rach-m3` on 2026-12-25 (all local)
 
 | Check | Result |
 |---|---|
-| Backend `pytest` | 560 passed, 14 skipped: 5 opt-in real-PostgreSQL tests, 1 module that needs Member 2's code, 8 old-shape variants (the same tests run and pass with the current fields) |
+| Backend `pytest` | 654 passed, 14 skipped: 5 opt-in real-PostgreSQL tests, 1 module that needs Member 2's code, 8 old-shape variants (the same tests run and pass with the current fields) |
 | SQL tests (PGlite) | 50 of 50 |
 | Frontend `npm test` | 80 of 80 |
 | `npm run lint` / `npm run build` | exit 0 / built |
 | Real PostgreSQL 17, local and throwaway (`node run.mjs`) | 5 of 5 |
 | Browser harness (`npm run test:browser -- member3`), Supabase and database stubbed | 37 of 37 |
 
-**Combined scratch tree** (this branch, the other Member branch and `feature/truck-dispatch` `58db937`, never pushed): backend 2121 passed, 21 skipped (13 opt-in real-PostgreSQL tests run separately, 8 old-shape variants); SQL 645 of 645; frontend 291 of 291; lint and build ok; real PostgreSQL 13 of 13; 011 on populated data 10 of 10; Member 2's 010 concurrency harness 10 scenarios; browser 19 of 19 and 37 of 37.
+**Combined scratch tree** (this branch, the Member 1 branch and `feature/truck-dispatch` `58db937`, never pushed): backend 2221 passed, 21 skipped (13 opt-in real-PostgreSQL tests, 8 old-shape variants). It needs the test-only patch kept on the Member 1 branch (`docs/proposals/combined_merge_member2_tests.patch`). SQL, frontend and real-PostgreSQL results are from 2026-12-24; no SQL or frontend file changed since.
