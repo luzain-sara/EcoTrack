@@ -56,6 +56,11 @@ def flow(client, sdb, monkeypatch):
             assert response.status_code == 200, response.text
             return response.json()
 
+        def get_status(self, request_id):                                               # their real GET route, as our HttpDispatchClient reads it
+            response = client.get(f"/api/dispatch/requests/{request_id}", headers=key(M3_KEY))
+            assert response.status_code == 200, response.text
+            return response.json()
+
     app.dependency_overrides[get_dispatch_client] = lambda: Bridge()
     cid = submit_complaint(client)["id"]
     assert client.post(f"/api/complaints/{cid}/verify", headers=auth("admin"), json={"decision": "VERIFIED"}).status_code == 200
