@@ -98,6 +98,7 @@ def test_the_complaint_is_not_advanced_by_the_refusal_and_the_late_callback_stil
     assert status_of(db, cid) == "ASSIGNED"                               # we do not guess; the callback decides
     assert callback(client, db, cid, "IN_PROGRESS").status_code == 200 and status_of(db, cid) == "IN_PROGRESS"
     assert reject(client, cid).status_code == 409 and fleet.count("cancel") == 0     # now the status table refuses it too
+    fleet.collect(request_id_of(db, cid))                                 # the driver finishes: the report below is true
     assert callback(client, db, cid, "COLLECTED").status_code == 200 and status_of(db, cid) == "RESOLVED"
 
 
@@ -573,6 +574,7 @@ def test_officers_only(client, db, fleet):
 def test_a_late_in_progress_after_collected_is_acknowledged_and_ignored_not_retried_forever(client, db, fleet):
     cid = assigned(client)
     assert callback(client, db, cid, "IN_PROGRESS").status_code == 200
+    fleet.collect(request_id_of(db, cid))
     assert callback(client, db, cid, "COLLECTED").status_code == 200 and status_of(db, cid) == "RESOLVED"
     late = callback(client, db, cid, "IN_PROGRESS")                        # a 409 here would be retried and parked by their sender
     assert late.status_code == 200 and late.json() == {"status": "RESOLVED", "ignored": True}
@@ -584,6 +586,7 @@ def test_a_late_in_progress_after_collected_is_acknowledged_and_ignored_not_retr
 
 def test_collected_without_a_prior_in_progress_and_repeated_reports_end_in_one_resolution(client, db, fleet):
     cid = assigned(client)
+    fleet.collect(request_id_of(db, cid))
     for status in ("COLLECTED", "COLLECTED", "IN_PROGRESS", "COLLECTED"):
         assert callback(client, db, cid, status).status_code == 200
     assert status_of(db, cid) == "RESOLVED" and len(history(db, cid, "RESOLVED")) == 1 and len(history(db, cid, "IN_PROGRESS")) == 1

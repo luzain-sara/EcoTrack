@@ -313,8 +313,7 @@ def test_an_unreadable_fleet_never_resolves_an_in_progress_complaint_and_the_ret
     fleet.start(rid)
     callback(client, db, cid, "IN_PROGRESS")
     fleet.collect(rid)
-    fleet.fail("status", unreachable(), applied=False)       # (1) the best-effort truck refresh swallows its failure ...
-    fleet.fail("status", unreachable(), applied=False)       # (2) ... the read that decides does not
+    fleet.fail("status", unreachable(), applied=False)       # the one read that decides (it also serves the truck refresh)
     response = callback(client, db, cid, "COLLECTED")
     assert response.status_code == 409 and response.json()["code"] == "FLEET_STATUS_UNAVAILABLE" and status_of(db, cid) == "IN_PROGRESS"
     assert callback(client, db, cid, "COLLECTED").status_code == 200 and status_of(db, cid) == "RESOLVED"

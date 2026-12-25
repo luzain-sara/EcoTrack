@@ -244,7 +244,9 @@ class FakeFleet:
     def _status(self, request_id):
         req = self._get(request_id)
         out = {"request_id": request_id, "source": "CITIZEN_COMPLAINT", "status": req["status"], "source_id": req["source_id"]}
-        if self.additive_fields:
+        # A finished collection is only verifiable through the assignment that completed it. Every Member 2 build that reports the follow-up
+        # counts also reports these fields, so a COLLECTED record always carries them, in both shapes.
+        if self.additive_fields or req["status"] == "COLLECTED":
             out |= {"truck_id": req["truck"], "assignment_status": req["assignment_status"], "cancelled_at": req["cancelled_at"]}
         if request_id in self.raw_counts:
             out |= self.raw_counts[request_id]
