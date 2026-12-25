@@ -441,6 +441,7 @@ def test_a_collection_in_progress_or_resolved_cannot_be_rejected_at_all(client, 
     assert callback(client, db, cid, "IN_PROGRESS").status_code == 200
     assert reject(client, cid).status_code == 409
     assert fleet.count("cancel") == 0 and status_of(db, cid) == "IN_PROGRESS"
+    fleet.collect(row(db, cid)["dispatch_request_id"])
     assert callback(client, db, cid, "COLLECTED").status_code == 200
     assert reject(client, cid).status_code == 409 and mark_duplicate(client, cid, "BLR-CMP-1001").status_code in {409, 422}
     assert fleet.count("cancel") == 0 and status_of(db, cid) == "RESOLVED"

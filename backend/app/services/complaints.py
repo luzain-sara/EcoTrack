@@ -48,13 +48,14 @@ def has_dispatch_sync_columns(complaint: dict) -> bool:
 
 def change_status(db, complaint: dict, new_status: str, *, actor_id: str | None,
                   note: str | None = None, extra: dict | None = None,
-                  during_cancellation: bool = False) -> dict:
+                  during_cancellation: bool = False, expect_request_id: str | None = None) -> dict:
     """Validates the transition, updates the row, writes history and notifies the citizen.
     `note` is visible to the citizen.
 
     While a dispatch cancellation is PENDING or CONFIRMED-but-unfinished, NO other status change may
     happen (a collection callback or an officer's click must not revive a complaint the fleet service
     is cancelling). Only the cancellation's own final step passes during_cancellation=True.
+    `expect_request_id` makes the write also require that the complaint is still linked to that dispatch request.
     """
     ensure_can_move(complaint, new_status)
     guarded = has_dispatch_sync_columns(complaint) and not during_cancellation
@@ -70,6 +71,8 @@ def change_status(db, complaint: dict, new_status: str, *, actor_id: str | None,
     query = db.table("complaints").update(values).eq("id", complaint["id"]).eq("status", old_status)
     if guarded:
         query = query.is_("dispatch_cancel_status", "null")
+    if expect_request_id is not None:
+        query = query.eq("dispatch_request_id", expect_request_id)
     updated = query.execute().data
     if not updated:
         raise HTTPException(409, "This complaint was just changed by someone else. Reload and try again.")

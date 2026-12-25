@@ -409,6 +409,7 @@ Luzain's `supabase/tests/package.json` conflict and the three `approve(self, req
 
 Source: `feature/truck-dispatch` `58db937` (`docs/member2/API_CONTRACT.md`, `MIGRATION_010_CONTRACT_EXAMPLES.json`).
 
+* **Every** `COLLECTED` callback that could resolve a complaint is checked against our own `GET /api/dispatch/requests/{id}` first (rules in [API.md](API.md)). So each completion now needs that read to succeed: keep Member 2's `CALLBACK_TIMEOUT_SECONDS` above our read time (20 recommended).
 * The dispatch client keeps `extra.reason`, `open_follow_ups`, `request_id`, `status`, `reference` and `matches` from a 409, each only in its documented shape.
 * A complaint resolves only when the request is collected **and** both `open_follow_ups` and `cancelled_follow_ups` are 0. Otherwise it stays `IN_PROGRESS`, the callback answers 409 `COLLECTION_PARTIAL` / `COLLECTION_INCOMPLETE`, and one internal note is left. Missing counts answer `FLEET_STATUS_UNAVAILABLE`.
 * Migration order for the shared project: 001-004, 006, 007, 005, 008, 009, 010, 011. Integration URLs stay empty until a hosted run is agreed.

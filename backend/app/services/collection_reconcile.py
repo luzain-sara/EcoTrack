@@ -1,4 +1,12 @@
-"""Receiver-side reconciliation of a collection report that reaches a complaint that is back in VERIFIED.
+"""Receiver-side verification and reconciliation of the fleet's collection reports.
+
+THE COMPLETION RULE. A callback is a claim, not proof. NO report resolves a complaint, whatever status the complaint is in, unless the fleet
+service's own record (GET /api/dispatch/requests/{id}) says the collection is finished: the same request, this complaint as its source, status
+COLLECTED, a COMPLETED assignment with its truck, and zero open AND zero cancelled follow-ups (verify_completion). Anything else, including a
+record that cannot be read or is missing a field, changes nothing about the resolution and is answered 409 so the sender retries. The one
+exception is a labelled SAMPLE request (MOCK-...) while no fleet service is configured: there is no record to ask.
+
+The rest of this note is about a complaint that is back in VERIFIED.
 
 THE PROBLEM. The fleet team can withdraw a truck after we approved it; the complaint then goes back from ASSIGNED to
 VERIFIED (dispatch_flow.withdraw_assignment) while the SAME fleet request lives on. A fleet officer may then assign
@@ -52,6 +60,7 @@ log = logging.getLogger("dispatch.reconcile")
 
 CHAIN = ["VERIFIED", "ASSIGNED", "IN_PROGRESS", "RESOLVED"]
 NOT_ASSIGNED = "COMPLAINT_NOT_ASSIGNED"        # the code the sender already knows: retry, then park for staff
+NOT_CONFIRMED = "COLLECTION_NOT_CONFIRMED"     # the fleet does not (yet) show the collection as finished: retried
 PARTIAL = "COLLECTION_PARTIAL"                 # leftover work of this collection is still open: retried by the sender, bounded
 INCOMPLETE = "COLLECTION_INCOMPLETE"           # leftover work was cancelled: an officer decides; the sender retries, then parks it
 _WITHDRAWN = {"CANCELLED", "DECLINED"}
@@ -93,7 +102,10 @@ def decide(dispatcher, complaint: dict, update_status: str, request_id: str) -> 
 
     # 3. the fleet is at least as far as the report says
     if request_status == "COLLECTED":
-        if assignment not in {None, "COMPLETED"}:
+        if assignment is None or not info["truck_id"]:                # the fleet completes an assignment in the same step: both are required
+            return _refuse("assignment_unknown", "The fleet service did not say which truck completed this collection, so the report was not "
+                           "applied. Try again later", info, code="FLEET_STATUS_UNAVAILABLE")
+        if assignment != "COMPLETED" or info["cancelled_at"]:
             return _refuse("inconsistent_fleet_state", generic, info)
         left = info["follow_ups"]
         if not left["known"]:                                         # absent or malformed: never read as "nothing is left"
@@ -134,26 +146,29 @@ def _read(dispatcher, complaint: dict, request_id: str) -> tuple[dict | None, De
     if info["request_id"] != request_id or info["source"] != "CITIZEN_COMPLAINT" or info["source_id"] != complaint["id"]:
         return None, _refuse("request_mismatch", "The fleet service does not confirm that this request belongs to this complaint", info,
                              code="REQUEST_MISMATCH")
+    if complaint.get("dispatch_request_id") != request_id:
+        return None, _refuse("request_mismatch", "This complaint is not linked to that request", info, code="REQUEST_MISMATCH")
     return info, None
 
 
-def check_collected(dispatcher, complaint: dict, request_id: str) -> Decision | None:
-    """For a COLLECTED report that reaches an ASSIGNED / IN_PROGRESS complaint (the ordinary path). None = nothing stops the ordinary
-    resolution. Only the fleet's follow-up counts are applied here; the rest of that path is unchanged:
-      * the fleet cannot be read, or its answer is not about this complaint -> refused (a retryable 409), never resolved on a guess;
-      * the fleet says COLLECTED with a count missing or malformed -> refused; with open or cancelled follow-ups -> a partial collection
-        (the caller moves the complaint to IN_PROGRESS and answers 409);
-      * any other fleet status is left to the report, exactly as before this check existed."""
-    info, refusal = _read(dispatcher, complaint, request_id)
-    if refusal:
-        return refusal
-    if info["request_status"] != "COLLECTED":
-        return None
-    left = info["follow_ups"]
-    if not left["known"]:
-        return _refuse("follow_ups_unknown", "The fleet service did not say whether any leftover work remains for this collection, "
-                       "so the report was not applied. Try again later", {"code": "FOLLOW_UPS_UNKNOWN"}, code="FLEET_STATUS_UNAVAILABLE")
-    return _partial("COLLECTED", info) if (left["open"] or left["cancelled"]) else None
+def is_sample(dispatcher, request_id: str) -> bool:
+    """A labelled sample request while no fleet service is configured. Nothing else may skip verification."""
+    return bool(getattr(dispatcher, "is_mock", True)) and request_id.startswith("MOCK-")
+
+
+def verify_completion(dispatcher, complaint: dict, request_id: str) -> Decision:
+    """The authority for a COLLECTED report that reaches an ASSIGNED / IN_PROGRESS complaint: the same rules as for a VERIFIED one (decide).
+    Returns "adopt" to RESOLVED only for a confirmed, complete collection (or a sample request), "adopt" to IN_PROGRESS with a 409 code for a
+    partial one, and "refuse" for everything else."""
+    if is_sample(dispatcher, request_id):
+        return Decision("adopt", "sample_request", target="RESOLVED")
+    if getattr(dispatcher, "is_mock", True):              # a real request id, but no fleet service to ask: never resolved on the callback's word
+        return _refuse("fleet_status_unavailable", "The fleet service could not be asked to confirm this collection, so the report was not "
+                       "applied. Try again later", {"code": "NOT_CONFIGURED"}, code="FLEET_STATUS_UNAVAILABLE")
+    decision = decide(dispatcher, complaint, "COLLECTED", request_id)
+    if decision.kind == "refuse" and decision.code == NOT_ASSIGNED:
+        decision.code = NOT_CONFIRMED                     # this complaint does have a truck; what is missing is the fleet's confirmation
+    return decision
 
 
 def _partial(update_status: str, info: dict) -> Decision:
@@ -184,8 +199,11 @@ def adopt(db, complaint: dict, target: str, info: dict, update_notes: str | None
     it, and only the call that performed VERIFIED -> ASSIGNED writes the reconciliation audit/note. Returns the final row;
     raises 409 when something else (a cancellation, an officer) blocked a step, which the sender retries."""
     goal, current = CHAIN.index(target), complaint
+    verified_request = complaint["dispatch_request_id"]       # the request the fleet was asked about; no other one may be moved
     for _ in range(len(CHAIN) * 2):
         status = current["status"]
+        if current.get("dispatch_request_id") != verified_request:
+            raise HTTPException(409, "This complaint is now linked to another dispatch request; the collection report was not applied")
         if status not in CHAIN:                                       # rejected / duplicate meanwhile: not ours to touch
             raise HTTPException(409, f"This complaint is now {status}; the collection report was not applied")
         position = CHAIN.index(status)
@@ -204,7 +222,7 @@ def adopt(db, complaint: dict, target: str, info: dict, update_notes: str | None
             extra = {"resolution_notes": update_notes} if update_notes else None
             note = update_notes
         try:
-            current = service.change_status(db, current, step, actor_id=None, extra=extra, note=note)
+            current = service.change_status(db, current, step, actor_id=None, extra=extra, note=note, expect_request_id=verified_request)
         except HTTPException:
             fresh = service.get_or_404(db, current["id"])
             if fresh["status"] == status:
@@ -253,27 +271,28 @@ def record_partial(db, complaint: dict, decision: Decision, reported: str) -> No
         log.exception("could not record the partial collection")
 
 
-def refresh_truck(db, dispatcher, complaint: dict) -> None:
+def refresh_truck(db, dispatcher, complaint: dict, info: dict | None = None) -> None:
     """Best effort, for an ASSIGNED / IN_PROGRESS complaint: if the fleet's confirmed truck is not the one we stored (the
     fleet swapped it and we have not looked since), replace it so citizens and officers see the truck that is really
     coming. Any failure, mismatch or doubt changes nothing: the report itself never depends on this."""
     if getattr(dispatcher, "is_mock", True) or complaint["status"] not in {"ASSIGNED", "IN_PROGRESS"}:
         return
     request_id = complaint["dispatch_request_id"]
-    try:
-        body = dispatcher.get_status(request_id)
-        info = {**interpret_fleet_status(body), **interpret_fleet_identity(body)}
-    except Exception:
-        return
-    if (info["request_id"] != request_id or info["source"] != "CITIZEN_COMPLAINT" or info["source_id"] != complaint["id"]
-            or info["request_status"] not in {"ASSIGNED", "IN_PROGRESS", "COLLECTED"} or info["assignment_status"] in _WITHDRAWN
-            or not info["truck_id"]):
+    if info is None:                                          # else: the answer the caller has just read
+        try:
+            body = dispatcher.get_status(request_id)
+            info = {**interpret_fleet_status(body), **interpret_fleet_identity(body)}
+        except Exception:
+            return
+    if (info.get("request_id") != request_id or info.get("source") != "CITIZEN_COMPLAINT" or info.get("source_id") != complaint["id"]
+            or info.get("request_status") not in {"ASSIGNED", "IN_PROGRESS", "COLLECTED"} or info.get("assignment_status") in _WITHDRAWN
+            or not info.get("truck_id")):
         return
     stored = complaint.get("assigned_truck_id")
     if stored and str(stored).upper() == str(info["truck_id"]).upper():
         return
     changed = (db.table("complaints").update({"assigned_truck_id": info["truck_id"], "assigned_truck_info": _truck_info(info)})
-               .eq("id", complaint["id"]).eq("status", complaint["status"]).execute().data)
+               .eq("id", complaint["id"]).eq("status", complaint["status"]).eq("dispatch_request_id", request_id).execute().data)
     if changed:
         try:
             events.audit(db, None, "DISPATCH_TRUCK_RECONCILED", "complaint", complaint["id"],
