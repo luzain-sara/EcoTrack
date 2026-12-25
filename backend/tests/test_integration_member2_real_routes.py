@@ -13,6 +13,7 @@ import pytest
 
 pytest.importorskip("app.fleet", reason="Member 2's code is not on this branch")
 
+import importlib  # noqa: E402
 import uuid  # noqa: E402
 
 import httpx  # noqa: E402
@@ -29,6 +30,10 @@ from tests.test_fleet_operations_api import M1_KEY, M3_KEY, client, key, sdb  # 
 
 ADMIN = auth("admin")
 REJECT_REASON = "Complaint rejected by the municipal officer"
+
+# The finalized contract (migration 010) reports follow-up counts. An older copy of their fleet service does not, so it cannot confirm
+# that a collection is complete and the complaint must stay open.
+FLEET_REPORTS_FOLLOW_UPS = hasattr(importlib.import_module("app.fleet.repository"), "follow_up_counts")
 
 
 @pytest.fixture
@@ -380,8 +385,8 @@ def test_their_sender_still_works_for_a_normal_collection(client, sdb, real):
     row["status"] = "COLLECTED"                               # their SQL completes the assignment in the same step that queues the report
     with_assignment(sdb, row, "TR-002", "COMPLETED")
     queue_callback(sdb, row, cid, "COLLECTED")
-    assert deliver_pending(sdb, sender(client), config(), ignore_backoff=True)["delivered"] == 1
-    assert complaint_row(sdb, cid)["status"] == "RESOLVED"
+    delivered = deliver_pending(sdb, sender(client), config(), ignore_backoff=True)["delivered"]
+    assert (delivered, complaint_row(sdb, cid)["status"]) == ((1, "RESOLVED") if FLEET_REPORTS_FOLLOW_UPS else (0, "IN_PROGRESS"))
 
 
 @pytest.mark.parametrize("status, assignment", [("ASSIGNED", "ASSIGNED"), ("IN_PROGRESS", "EN_ROUTE"), ("IN_PROGRESS", "ARRIVED"),

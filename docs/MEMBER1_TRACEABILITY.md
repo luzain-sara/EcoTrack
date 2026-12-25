@@ -75,11 +75,11 @@ Legend: **Y** = done, **-** = not done, **n/a** = does not apply. Nothing in the
 
 The two earlier hosted blockers (a repeated POST re-opening a cancelled request, and an untracked request after an expired lease) are closed by her migration 010 and by the recovery above.
 
-## 5. Checks run for this document (2026-12-24, all local)
+## 5. Checks run for this document (2026-12-25, all local)
 
 | Check | Result |
 |---|---|
-| Backend `pytest` (ZIG compiler set, so the firmware emitter tests run) | 1570 passed, 17 skipped: 8 opt-in real-PostgreSQL tests, 1 that needs Member 2's code, 8 old-shape variants (the same tests run and pass with the current fields) |
+| Backend `pytest` (ZIG compiler set, so the firmware emitter tests run) | 1753 passed, 17 skipped: 8 opt-in real-PostgreSQL tests, 1 that needs Member 2's finalized code, 8 old-shape variants (the same tests run and pass with the current fields) |
 | SQL tests (PGlite) | 560 passed, 1 skipped (needs her 010; it passes in the combined tree) |
 | Frontend `npm test` | 272 of 272 |
 | `npm run lint` / `npm run build` | exit 0 / built (a 500 kB chunk-size notice only) |
@@ -87,4 +87,6 @@ The two earlier hosted blockers (a repeated POST re-opening a cancelled request,
 | Browser harness (`npm run test:browser -- member1`), Supabase and database stubbed | 19 of 19 |
 | Firmware | unchanged since 2026-12-23; compile results in `HARDWARE_SETUP.md` 12.1 |
 
-**Combined scratch tree** (this branch, the other Member branch and `feature/truck-dispatch` `58db937`, never pushed): backend 2121 passed, 21 skipped (13 opt-in real-PostgreSQL tests run separately, 8 old-shape variants); SQL 645 of 645; frontend 291 of 291; lint and build ok; real PostgreSQL 13 of 13; 011 on populated data 10 of 10; Member 2's 010 concurrency harness 10 scenarios; browser 19 of 19 and 37 of 37.
+**Combined scratch tree**: see `MEMBER3_TRACEABILITY.md` on `rach-m3` for the current result. SQL, frontend and real-PostgreSQL results above are from 2026-12-24; no SQL or frontend file changed since.
+
+**Callback completion (2026-12-25).** This branch carries Member 3's corrected receiver: a collection report resolves a complaint only when the fleet's own record confirms it. The fleet copy bundled here predates migration 010 and reports no follow-up counts, so **on this branch alone no citizen complaint is completed by a callback** (it stays open, 409). Completion needs Member 2's `58db937`.

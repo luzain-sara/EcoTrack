@@ -86,6 +86,13 @@ class RecordingDispatcher:
         self.approve_args.append({"truck_id": truck_id, "recommendation_version": recommendation_version})
         return {"request_id": request_id, "status": "ASSIGNED"}
 
+    def get_status(self, request_id):
+        """What their GET /api/dispatch/requests/{id} answers for a collected request with no leftover (migration 010 read model)."""
+        sent = self.recommend_calls[-1]
+        return {"request_id": request_id, "status": "COLLECTED" if self.approve_calls else "PENDING_APPROVAL", "source": sent["source"],
+                "source_id": sent["source_id"], "reference": sent.get("reference"), "truck_id": "TR-002",
+                "assignment_status": "COMPLETED" if self.approve_calls else None, "open_follow_ups": 0, "cancelled_follow_ups": 0}
+
 
 @pytest.fixture
 def dispatcher(client):

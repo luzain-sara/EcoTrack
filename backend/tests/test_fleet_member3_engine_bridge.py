@@ -1,6 +1,7 @@
 """Member 3's REAL code against Member 2's REAL Phase 3 routes (read-only use of their modules):
 a real recommendation flows into their complaint, their body-less approve reserves the quoted truck,
 and our callback sender talks to THEIR callback route (409 before approval is retried, never 'delivered')."""
+import importlib
 import uuid
 
 import pytest
@@ -14,6 +15,10 @@ from tests.test_fleet_dispatch_engine_api import (_default_engine_settings, add_
 from tests.test_fleet_operations_api import M3_KEY, client, key, sdb  # noqa: F401 (fixtures)
 
 CALLBACK_KEY = "callback-key-for-tests"
+
+# The finalized contract (migration 010) reports follow-up counts. An older copy of their fleet service does not, so it cannot confirm
+# that a collection is complete and the complaint must stay open.
+FLEET_REPORTS_FOLLOW_UPS = hasattr(importlib.import_module("app.fleet.repository"), "follow_up_counts")
 
 
 @pytest.fixture
@@ -123,10 +128,15 @@ def test_our_sender_against_their_real_callback_route(client, sdb, flow):
     assert client.get(f"/api/complaints/{cid}", headers=auth("asha")).json()["status"] == "IN_PROGRESS"
 
     # 3. COLLECTED resolves the complaint with OUR fixed template as the citizen-visible note
-    row.update(callback_pending="COLLECTED", callback_attempts=0)
+    row.update(callback_pending="COLLECTED", callback_attempts=0, status="COLLECTED")   # their completion: request and assignment together
+    sdb.rows("fleet_assignments").append({"id": "done-a", "request_id": row["id"], "truck_id": "t-TR-002", "status": "COMPLETED",
+                                          "reserved_kg": 180, "assigned_at": "2026-12-20T09:00:00+00:00"})
     third = deliver_pending(sdb, send, cfg, ignore_backoff=True)
-    assert third["delivered"] == 1
     body = client.get(f"/api/complaints/{cid}", headers=auth("asha")).json()
+    if not FLEET_REPORTS_FOLLOW_UPS:
+        assert (third["delivered"], body["status"]) == (0, "IN_PROGRESS")
+        return
+    assert third["delivered"] == 1
     assert body["status"] == "RESOLVED"
     assert "The waste has been collected." in str(body)
 

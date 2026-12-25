@@ -1,42 +1,11 @@
-Test-only changes Member 2's branch needs when the three branches are combined (found 2026-12-24; her branch 58db937; nothing of hers was modified).
-Her doubles lack get_status (read by the partial-collection check), and one test asserts Member 1's old behaviour (park instead of hold).
-Apply on the combined tree, from the repository root:
+Test-only change Member 2's branch still needs when the three branches are combined (her branch 58db937; nothing of hers was modified).
+One of her tests asserts Member 1's old behaviour (park instead of hold) and needs the opt-in auto re-arm fixture.
+(The test-double fixes for test_fleet_member3_contract.py and test_fleet_member3_engine_bridge.py are committed on this branch.)
+Merge BOTH feature/member1-backend and rach-m3, then from the repository root:
   git show origin/feature/member1-backend:docs/proposals/combined_merge_member2_tests.patch | git apply --3way
-The other merge conflicts are the test lists in supabase/tests/package.json and frontend/package.json: keep the union.
+Merge conflicts to expect: the test lists in supabase/tests/package.json and frontend/package.json (keep the union),
+and docs/INTEGRATION_GUIDE.md (documentation only).
 
-diff --git a/backend/tests/test_fleet_member3_contract.py b/backend/tests/test_fleet_member3_contract.py
-index a39a24e..47f7782 100644
---- a/backend/tests/test_fleet_member3_contract.py
-+++ b/backend/tests/test_fleet_member3_contract.py
-@@ -86,6 +86,12 @@ class RecordingDispatcher:
-         self.approve_args.append({"truck_id": truck_id, "recommendation_version": recommendation_version})
-         return {"request_id": request_id, "status": "ASSIGNED"}
- 
-+    def get_status(self, request_id):
-+        """What our GET /api/dispatch/requests/{id} answers for a collected request with no leftover (migration 010 read model)."""
-+        sent = self.recommend_calls[-1]
-+        return {"request_id": request_id, "status": "COLLECTED" if self.approve_calls else "PENDING_APPROVAL", "source": sent["source"], "source_id": sent["source_id"], "reference": sent.get("reference"),
-+                "open_follow_ups": 0, "cancelled_follow_ups": 0}
-+
- 
- @pytest.fixture
- def dispatcher(client):
-diff --git a/backend/tests/test_fleet_member3_engine_bridge.py b/backend/tests/test_fleet_member3_engine_bridge.py
-index 38b5446..5b649da 100644
---- a/backend/tests/test_fleet_member3_engine_bridge.py
-+++ b/backend/tests/test_fleet_member3_engine_bridge.py
-@@ -51,6 +51,11 @@ def flow(client, sdb, monkeypatch):
-             assert response.status_code == 200, response.text
-             return response.json()
- 
-+        def get_status(self, request_id):                                               # her real GET route, as their HttpDispatchClient reads it
-+            response = client.get(f"/api/dispatch/requests/{request_id}", headers=key(M3_KEY))
-+            assert response.status_code == 200, response.text
-+            return response.json()
-+
-     app.dependency_overrides[get_dispatch_client] = lambda: Bridge()
-     cid = submit_complaint(client)["id"]
-     assert client.post(f"/api/complaints/{cid}/verify", headers=auth("admin"), json={"decision": "VERIFIED"}).status_code == 200
 diff --git a/backend/tests/test_fleet_phase6c_integration.py b/backend/tests/test_fleet_phase6c_integration.py
 index 33311b6..d952f63 100644
 --- a/backend/tests/test_fleet_phase6c_integration.py
