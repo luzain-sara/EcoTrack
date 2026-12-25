@@ -233,6 +233,14 @@ Otherwise the complaint is not resolved and the reply is 409 (retried by the sen
 withdrawn, reassigned, cancelled), `COLLECTION_PARTIAL` / `COLLECTION_INCOMPLETE` (leftover open / cancelled; the complaint moves to
 In progress for an officer), `FLEET_STATUS_UNAVAILABLE` (unreadable, a field missing, or no fleet service configured for a real
 request) or `REQUEST_MISMATCH`. Only labelled sample requests (`MOCK-...`) are completed without a fleet service.
+
+A record with any malformed or self-contradicting field is also `FLEET_STATUS_UNAVAILABLE`. `truck_id` must match
+`[A-Z0-9][A-Z0-9-]{1,19}` exactly; `cancelled_at` is null or an ISO 8601 date-time with an offset. The assignment is read from
+the flat fields, or from the older nested `assignment` object where a flat field is absent; if both are sent they must be identical.
+
+The status read made while a callback waits is **one attempt, 3 s to connect, 10 s overall** (no retry here: the sender retries).
+Other calls to the fleet service keep `DISPATCH_TIMEOUT_SECONDS` and their one reconnect. Database writes come after the read and
+have no deadline of their own.
 Repeating a call is harmless. Callback replies once a complaint is being or has been cancelled:
 
 | Situation | Reply |

@@ -54,7 +54,8 @@ from fastapi import HTTPException
 
 from app.services import complaints as service
 from app.services import dispatch_state, events
-from app.services.dispatch import DispatchError, interpret_fleet_identity, interpret_fleet_status, interpret_follow_ups
+from app.services.dispatch import (DispatchError, fleet_record_problems, interpret_fleet_identity, interpret_fleet_status,
+                                   interpret_follow_ups, read_for_verification)
 
 log = logging.getLogger("dispatch.reconcile")
 
@@ -134,7 +135,8 @@ def _read(dispatcher, complaint: dict, request_id: str) -> tuple[dict | None, De
     if not callable(getattr(dispatcher, "get_status", None)):
         return None, _refuse("fleet_status_unavailable", unavailable, {"code": "NO_STATUS_READ"}, code="FLEET_STATUS_UNAVAILABLE")
     try:
-        body = dispatcher.get_status(request_id)
+        body = read_for_verification(dispatcher, request_id)
+        problems = fleet_record_problems(body)
         info = {**interpret_fleet_status(body), **interpret_fleet_identity(body), "follow_ups": interpret_follow_ups(body)}
     except DispatchError as error:
         return None, _refuse("fleet_status_unavailable", unavailable,
@@ -142,6 +144,11 @@ def _read(dispatcher, complaint: dict, request_id: str) -> tuple[dict | None, De
     except Exception:                                                  # an odd client must never turn a retryable report into a 500
         log.exception("unexpected error while reading the fleet status")
         return None, _refuse("fleet_status_unavailable", unavailable, {"code": "UNEXPECTED"}, code="FLEET_STATUS_UNAVAILABLE")
+    # a record with a malformed or self-contradicting field proves nothing, whatever its other fields say. No fleet facts are passed on
+    if problems:
+        log.warning("fleet status record rejected: bad %s", ", ".join(problems))
+        return None, _refuse("fleet_record_invalid", "The fleet service's record of this collection is malformed or contradicts itself, so the "
+                             "report was not applied. Try again later", {"code": "FLEET_RECORD_INVALID"}, code="FLEET_STATUS_UNAVAILABLE")
     # the fleet's request is the one the callback names, and it is THIS complaint's
     if info["request_id"] != request_id or info["source"] != "CITIZEN_COMPLAINT" or info["source_id"] != complaint["id"]:
         return None, _refuse("request_mismatch", "The fleet service does not confirm that this request belongs to this complaint", info,
@@ -280,7 +287,9 @@ def refresh_truck(db, dispatcher, complaint: dict, info: dict | None = None) -> 
     request_id = complaint["dispatch_request_id"]
     if info is None:                                          # else: the answer the caller has just read
         try:
-            body = dispatcher.get_status(request_id)
+            body = read_for_verification(dispatcher, request_id)
+            if fleet_record_problems(body):
+                return
             info = {**interpret_fleet_status(body), **interpret_fleet_identity(body)}
         except Exception:
             return

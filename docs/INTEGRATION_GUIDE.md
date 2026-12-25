@@ -421,6 +421,9 @@ It reuses Member 3's `HttpDispatchClient` and error mapping unchanged. It **neve
 The request identity is `(source "SMART_BIN", source_id <bin id>)`; the payload is frozen at the first send and re-sent unchanged, so a retry is idempotent. For Luzain: the five open contract questions (lost response then `COLLECTED`, leftover visibility,
 the 0.01 kg lower bound, free-form `reference`, priority mapping) are in [SMART_BIN_BACKEND.md](SMART_BIN_BACKEND.md) section 11.12.
 
+The callback's status read takes at most 10 s (one attempt, 3 s to connect); database writes follow it. Keep Member 2's
+`CALLBACK_TIMEOUT_SECONDS` above that (20 recommended; her default of 5 is too short).
+
 ## Joint checklist before the final demo
 - [ ] `git fetch --all`; compare table names in the Supabase schema with the migration (query in
       [SUPABASE_SETUP.md](SUPABASE_SETUP.md) step 2).
