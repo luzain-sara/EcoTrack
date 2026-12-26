@@ -71,6 +71,8 @@ class RecordingDispatcher:
 
     def __init__(self):
         self.recommend_calls, self.approve_calls, self.approve_args = [], [], []
+        self.request_status, self.assignment_status = "PENDING_APPROVAL", None
+        self.open_follow_ups = 0
 
     def request_recommendation(self, payload):
         self.recommend_calls.append(payload)
@@ -82,9 +84,32 @@ class RecordingDispatcher:
         return response.model_dump(mode="json")
 
     def approve(self, request_id, truck_id=None, recommendation_version=None):     # Member 3's client signature since aa57d35 (M3-R2/R1)
+        assert request_id == "DR-5001"
+        self.request_status, self.assignment_status = "ASSIGNED", "ASSIGNED"
         self.approve_calls.append(request_id)
         self.approve_args.append({"truck_id": truck_id, "recommendation_version": recommendation_version})
         return {"request_id": request_id, "status": "ASSIGNED"}
+
+    def get_status(self, request_id):
+        assert request_id == "DR-5001", "unknown request identity"
+        sent = self.recommend_calls[-1]
+        return {"request_id": request_id, "status": self.request_status,
+                "assignment_status": self.assignment_status, "truck_id": "TR-002" if self.assignment_status else None, "source": sent["source"], "source_id": sent["source_id"],
+                "reference": sent.get("reference"), "open_follow_ups": self.open_follow_ups, "cancelled_follow_ups": 0}
+
+    def transition(self, status):
+        allowed = {"ASSIGNED": {"ACCEPTED", "EN_ROUTE"}, "ACCEPTED": {"EN_ROUTE"}, "EN_ROUTE": {"ARRIVED"}}
+        if status not in allowed.get(self.assignment_status, set()):
+            raise ValueError("invalid assignment transition")
+        self.assignment_status = status
+        if status in {"EN_ROUTE", "ARRIVED"}:
+            self.request_status = "IN_PROGRESS"
+
+    def complete(self, *, open_follow_ups=0):
+        if self.assignment_status != "ARRIVED":
+            raise ValueError("completion requires ARRIVED")
+        self.assignment_status, self.request_status = "COMPLETED", "COLLECTED"
+        self.open_follow_ups = open_follow_ups
 
 
 @pytest.fixture
@@ -127,7 +152,12 @@ def test_full_member3_flow_against_our_contract(client, db, dispatcher):
     callback = lambda status: client.post(  # noqa: E731
         "/api/integrations/collection-status", headers={"X-Integration-Key": INTEGRATION_KEY},
         json=member3.build_collection_status(cid, "DR-5001", status))
+    assert dispatcher.get_status("DR-5001")["status"] == "ASSIGNED"
+    dispatcher.transition("ACCEPTED")
+    dispatcher.transition("EN_ROUTE")
     assert callback("IN_PROGRESS").json() == {"status": "IN_PROGRESS"}
+    dispatcher.transition("ARRIVED")
+    dispatcher.complete()
     assert callback("COLLECTED").json() == {"status": "RESOLVED"}
     assert callback("COLLECTED").status_code == 200                                  # idempotent on their side
     final = client.get(f"/api/complaints/{cid}", headers=auth("asha")).json()
@@ -147,3 +177,21 @@ def test_callback_before_assignment_is_refused_by_member3(client, db, dispatcher
     response = client.post("/api/integrations/collection-status", headers={"X-Integration-Key": INTEGRATION_KEY},
                            json=member3.build_collection_status(cid, "DR-5001", "IN_PROGRESS"))
     assert response.status_code == 409                                         # VERIFIED -> IN_PROGRESS is illegal for them
+
+
+def test_recording_fleet_rejects_premature_completion_and_skipped_transitions():
+    fleet = RecordingDispatcher()
+    fleet.recommend_calls.append({"source": "CITIZEN_COMPLAINT", "source_id": "complaint-1"})
+    fleet.approve("DR-5001")
+    assert fleet.get_status("DR-5001")["status"] == "ASSIGNED"
+    with pytest.raises(ValueError, match="requires ARRIVED"):
+        fleet.complete()
+    with pytest.raises(ValueError, match="invalid assignment"):
+        fleet.transition("ARRIVED")
+    for state in ["ACCEPTED", "EN_ROUTE", "ARRIVED"]:
+        fleet.transition(state)
+    fleet.complete(open_follow_ups=1)
+    result = fleet.get_status("DR-5001")
+    assert result["status"] == "COLLECTED" and result["open_follow_ups"] == 1
+    with pytest.raises(AssertionError, match="unknown request"):
+        fleet.get_status("DR-9999")

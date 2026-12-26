@@ -1,0 +1,50 @@
+Test-only change Member 2's branch still needs when the three branches are combined (her branch 58db937; nothing of hers was modified).
+One of her tests asserts Member 1's old behaviour (park instead of hold) and needs the opt-in auto re-arm fixture.
+(The test-double fixes for test_fleet_member3_contract.py and test_fleet_member3_engine_bridge.py are committed on this branch.)
+Merge BOTH feature/member1-backend and rach-m3, then from the repository root:
+  git show origin/feature/member1-backend:docs/proposals/combined_merge_member2_tests.patch | git apply --3way
+Merge conflicts to expect: the test lists in supabase/tests/package.json and frontend/package.json (keep the union),
+and docs/INTEGRATION_GUIDE.md (documentation only).
+
+diff --git a/backend/tests/test_fleet_phase6c_integration.py b/backend/tests/test_fleet_phase6c_integration.py
+index 33311b6..d952f63 100644
+--- a/backend/tests/test_fleet_phase6c_integration.py
++++ b/backend/tests/test_fleet_phase6c_integration.py
+@@ -15,6 +15,7 @@ pytest.importorskip("app.smartbins", reason="Member 1's code is not on this bran
+ from app.smartbins import clock, cycles, dispatcher  # noqa: E402
+ from app.smartbins import collection as rules  # noqa: E402
+ from tests.test_fleet_operations_api import M1_KEY, M3_KEY, _default_save_recommendation, client, key, put_request, sdb  # noqa: E402,F401
++from tests.bins_fakes import auto_rearm  # noqa: E402,F401  (fixture)
+ from tests.test_smartbins_real_fleet_routes import BIN, new_cycle, real, script_create  # noqa: E402,F401
+ 
+ THRESHOLDS = {"collect_weight_percent": 90, "collect_fill_percent": 90, "rearm_weight_percent": 70, "rearm_fill_percent": 70,
+@@ -95,7 +96,7 @@ def test_member_3s_key_reads_the_same_counts_for_its_own_complaint_chain_and_nev
+ 
+ 
+ # ================================================================ rearm, next cycle, duplicates
+-def test_after_a_confirmed_empty_bin_the_next_cycle_gets_its_own_key_and_a_fresh_post(real, bin_state):
++def test_after_a_confirmed_empty_bin_the_next_cycle_gets_its_own_key_and_a_fresh_post(real, bin_state, auto_rearm):
+     drive_to_collected(real, bin_state)
+     real.tick.advance(900)
+     bin_state(2.0)                                                                      # a low reading re-arms cycle 1
+@@ -113,7 +114,7 @@ def test_a_bin_that_stays_full_after_collection_is_not_re_requested_until_it_was
+     assert bin_state(9.6)["action"] == "not_rearmed" and len(stored(real)) == 1
+ 
+ 
+-def test_member_1_re_arms_and_opens_a_new_cycle_while_the_leftover_is_open_but_the_fleet_now_refuses_it_and_member_1s_current_sender_parks_it(real, bin_state):
++def test_member_1_re_arms_and_opens_a_new_cycle_while_the_leftover_is_open_but_the_fleet_now_refuses_it_and_member_1s_sender_holds_it(real, bin_state, auto_rearm):
+     """The duplicate the follow-up fields exist to prevent. Migration 010 makes the FLEET refuse it transactionally (FOLLOW_UP_OPEN, 409, proven on
+     the real SQL in supabase/tests/fleet_smart_bin_010.test.mjs and scripted here exactly as that SQL answers). Member 1's re-arm still does not read
+     the counts, and its sender classifies an unknown business 409 as PERMANENT: the cycle is parked FAILED at attempt 1. REQUIRED MEMBER 1 CHANGE
+@@ -124,9 +125,9 @@ def test_member_1_re_arms_and_opens_a_new_cycle_while_the_leftover_is_open_but_t
+     real.tick.advance(900)
+     assert bin_state(9.4)["action"] == "created"              # Member 1 opens cycle 2
+     real.sdb.script("fleet_create_request", {"ok": False, "code": "FOLLOW_UP_OPEN", "message": "blocked", "extra": {"reason": "OPEN_FOLLOW_UP", "open_follow_ups": 1}})
+-    assert dispatcher.send_one(real.db, real.client, stored(real)[1], real.tick.now()) == "failed"       # CURRENT Member 1 behaviour (to be corrected)
++    assert dispatcher.send_one(real.db, real.client, stored(real)[1], real.tick.now()) == "held"          # corrected: a temporary hold, not a park
+     cycle2 = stored(real)[1]
+-    assert (cycle2["state"], cycle2["attempts"], cycle2["fleet_request_id"]) == ("FAILED", 1, None)
++    assert (cycle2["state"], cycle2["attempts"], cycle2["fleet_request_id"], cycle2["follow_up_checks"]) == ("PENDING_SEND", 0, None, 1)
+     assert real.client.get_status("DR-5001")["open_follow_ups"] == 1                    # the signal to wait is available to Member 1 today
+ 
+ 

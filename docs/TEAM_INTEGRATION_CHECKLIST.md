@@ -9,7 +9,7 @@ and API), [HOSTED_VERIFICATION_CHECKLIST.md](HOSTED_VERIFICATION_CHECKLIST.md), 
 |---|---|---|
 | **LOCAL** | automated tests on a developer machine with fake Supabase clients, mocked HTTP and an in-memory Postgres (PGlite) | done, numbers below |
 | **HOSTED** | run against the shared Supabase project and deployed services | **NOT DONE** for anything in this document; Luzain coordinates it |
-| **HARDWARE** | run on a real ESP32 with real sensors | **NOT DONE**; the firmware has never been compiled or uploaded |
+| **HARDWARE** | run on a real ESP32 with real sensors | **NOT DONE**; the firmware compiles (2026-12-20) but has never been uploaded or run |
 
 A green LOCAL result proves the code against our own simulation of the other side. It does not prove the real services agree.
 
@@ -42,7 +42,9 @@ Nothing from this work should be merged until each owner has reviewed their part
 
 Member 3's receiver fix passes in the same run (`test_collection_reconcile.py`).
 
-## 3. Migrations 005, 006, 007, 008, 009: coordinate with Luzain
+## 3. Migrations 005 to 011: coordinate with Luzain
+
+**Current order (2026-12-24): 001-004, 006, 007, 005, 008, 009, 010 (Member 2, request identity), 011 (Member 1, follow-up and official quantity; depends only on 009).** None is applied by us. The reading-identity file in `docs/proposals/` has no number and is not part of the chain. Branch tips and test counts further down are from 2026-12-20; current ones are in [MEMBER1_TRACEABILITY.md](MEMBER1_TRACEABILITY.md).
 
 Nothing below has been applied to the shared Supabase project (`urhrlenxavrdiwkkrecv`) by Member 3. **Luzain applies and verifies them.**
 
@@ -71,7 +73,7 @@ Tick when done. `[L]` local, `[H]` hosted, `[HW]` hardware.
 
 ### Member 3 (Rachana)
 - [x] [L] Receiver reconciliation of collection reports pushed (`7346ce3`, `23b33d4`), 72 tests
-- [x] [L] Hardware preparation (`42e0457`), not compiled
+- [x] [L] Hardware preparation (`42e0457`); both sketches compile, not flashed
 - [x] [L] Municipal dashboard integrated admin-only at `/municipal` (`16e8e62`)
 - [x] [L] Member 1 backend built on a separate branch for review (`5d93667`)
 - [ ] [H] Complaint bin card reads the real bin service: set `BIN_API_URL` and `BIN_API_KEY` **only after** the bin service is deployed and verified

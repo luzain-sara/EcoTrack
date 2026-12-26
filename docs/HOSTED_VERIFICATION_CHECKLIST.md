@@ -3,7 +3,7 @@
 **Status: NOT RUN.** Every step below is a plan. Nothing in the Member 1 backend has been run against the shared Supabase project, a deployed
 service, or a device. The numbers in [TEAM_INTEGRATION_CHECKLIST.md](TEAM_INTEGRATION_CHECKLIST.md) are LOCAL (fakes and PGlite).
 
-Run it only when **Luzain has confirmed** that migrations 006, 007, 005, 008 and 009 are applied (she coordinates the shared project). Use fictional,
+Run it only when **Luzain has confirmed** that migrations 006, 007, 005, 008, 009, 010 and 011 are applied, in that order (she coordinates the shared project; run the read-only preflight in the header of 011 first). Use fictional,
 clearly labelled test data and record each result in the last column.
 
 ## Rules for the run
@@ -41,9 +41,9 @@ BINSVC=https://<bin-service-host>      # the separate bin service (port 8100 loc
 | 14 | Member 2 regression | Luzain's own hosted checks for 005-007 (cancellation guard, quote guard, callback recovery) and `m3_contract_check.py`, run **after** 008 is applied | unchanged results. 008 touches none of her objects | |
 | 15 | Member 3 regression | file, verify, dispatch and cancel a complaint (fictional); resolve through the callback | unchanged behaviour; the complaint page still loads when the bin service is down | |
 
-## Collection and dispatch checks (migration 009 and a Member 2 instance): none done
+## Collection and dispatch checks (migrations 009 and 011 and a Member 2 instance): none done
 
-Preconditions: 008 and 009 applied (008 **and** 009: the backend writes the new columns); a **non-production** Member 2 instance reachable at `FLEET_URL` with `FLEET_MEMBER1_KEY` issued and the `bins` scope; the bin backend started with `BIN_FLEET_URL=$FLEET_URL`
+Preconditions: 008, 009 **and 011** applied (the backend writes the columns of all three; 011 is the follow-up hold and the official-quantity attribution, and it is not applied anywhere yet); a **non-production** Member 2 instance reachable at `FLEET_URL` with `FLEET_MEMBER1_KEY` issued and the `bins` scope; the bin backend started with `BIN_FLEET_URL=$FLEET_URL`
 and the key in its own environment only. Use the test bin `ZZ-TEST-001` (`capacity_kg` 40, `rated_kg` 10). Never set `BIN_FLEET_URL` on a shared or production configuration for this run. The fleet officer approves every truck by hand; this code never does.
 
 | # | Do | Expect | Result |
@@ -60,10 +60,25 @@ and the key in its own environment only. Use the test bin `ZZ-TEST-001` (`capaci
 | D10 | Fleet answers `NO_TRUCK_AVAILABLE` | an outcome, not an error: the cycle stays open and says "No truck available"; no retry storm | |
 | D11 | A wrong `FLEET_MEMBER1_KEY` | 401/403 from the fleet; the cycle goes to `SEND_FAILED` with the fleet's code only; **Retry** works after the key is fixed | |
 | D12 | Two bin-backend workers (or two `collections/run` calls at once) with one due cycle | exactly **one** fleet request (the lease and the unique indexes); the multi-connection race that PGlite cannot prove | |
-| D13 | Kill the connection after the fleet accepted a request but before the reply is stored | the retry **looks the request up first** and adopts it; still one request. Also check the lost-response-then-`COLLECTED` case with the fleet | |
-| D14 | Quantity limits at the fleet: a cycle of 0.01 kg and of 2000 kg are accepted; the code never sends 0, a negative value or more than 2000 | as stated | |
+| D13 | Kill the connection after the fleet accepted a request but before the reply is stored; then collect it before the retry | the retry **lists the bin's requests first** and adopts the one whose `reference` is the cycle key (also when it is `COLLECTED`): still one request, the cycle closes `COLLECTED`; check the fleet returns `reference` on the list and on the POST answer | |
+| D14 | Quantity limits at the fleet: a cycle of 0.01 kg and of 2000 kg are accepted; the code never sends 0, a negative value or more than 2000; the quantity is always the bin's net weight (no field to type one) | as stated | |
+| D17 | After `COLLECTED` (with a driver leftover): readings below 70 % for the bin | no new cycle, the dashboard shows "Awaiting re-arm"; tick the confirmation and press **Re-arm bin**: the bin re-arms only if its sensors are below 70 % at that moment | |
+| D18 | Two bin-backend processes sharing one database, a pass of many due cycles with a slow fleet | one fleet request per cycle, no cycle sent twice after a failed attempt (backoff respected), leases never shorter than the pass of one cycle | |
 | D15 | Citizen and driver tokens on every `/api/smart-bins/collection*` route; a device key on them | 403/401; the dashboard panel is admin only | |
 | D16 | `/municipal` Smart Bins in a browser: panel, Retry, Cancel with a reason, manual request, integration-off note; Overview and City Map unchanged | as described in SMART_BIN_BACKEND.md 11.11; no demo data presented as live | |
+| D19 | (needs migration 010) With an earlier collection of the test bin **COLLECTED with leftover** and its child `DRIVER_ASSISTANCE` request still open, trigger the next cycle | the fleet answers **409 `FOLLOW_UP_OPEN`** (record the exact status, code and body); the cycle shows "Waiting for earlier follow-up work to close", is **not** `FAILED`, `attempts` stays 0, `follow_up_checks` counts up, delays follow 30 s doubling to 15 min | |
+| D20 | Restart the **bin backend** while the cycle is held; then close the child request in the fleet dashboard | after the restart the hold is still shown with its original `follow_up_blocked_since`; at the next due time the **same** payload and reference are sent once, one fleet request exists, the cycle continues as `PENDING_APPROVAL`; `follow_up_checks` and `follow_up_blocked_since` stay as history | |
+| D21 | On a bin with no valid weight (load cell unplugged or stale) enter a measured quantity: 12.345 kg, tick "I measured this quantity", with a note | cycle sent with **12.35** kg, source `OFFICIAL`, who and when recorded, an audit entry; a second entry is refused; with a valid sensor weight present the same action answers 409 `SENSOR_WEIGHT_AVAILABLE`; 0, 0.009, 2000.01, text and a missing confirmation are refused with 422 | |
+| D22 | While a cycle is held, cancel it from the dashboard; keep the block open, then close it | the cycle is `CANCELLED`, nothing is ever sent for it, no fleet request appears for its reference; a later cycle gets its own key | |
+| D23 | Two bin-backend processes against one database, a held cycle, both passes at the same due time | exactly one asks the fleet (one `FOLLOW_UP_OPEN` answer in the fleet log), the other reports busy | |
+| D24 | (needs 010) A cycle whose request is already `COLLECTED` or `CANCELLED` in the fleet, then the cycle is held and retried | the cycle is adopted and closed as that status; **no** second request, and the cancelled request is **not** re-opened | |
+
+**Before any hosted SMART_BIN run**: migrations applied as above, `FLEET_MEMBER1_KEY` issued, and one backend worker with `CALLBACK_TIMEOUT_SECONDS=20` on the fleet service for the live phase (her recommendation). Keep `BIN_FLEET_URL` empty until then.
+
+| # | Do | Expect | Result |
+|---|---|---|---|
+| D25 | A bin with an open follow-up: press **Confirm and re-arm** | refused (409 `FOLLOW_UP_OPEN_REMAINS`) with the counts; accepted after the child is closed | |
+| D26 | A live request for the bin created by hand in the fleet, then a new cycle | 409 `ACTIVE_REQUEST_EXISTS`; our cycle is parked, the other request is unchanged | |
 
 ## Device checks (physical hardware): a separate list, none done
 
@@ -92,5 +107,5 @@ The whole firmware is **uncompiled**. See [HARDWARE_SETUP.md](HARDWARE_SETUP.md)
 | H10 | Real send of both bins to **test** bins with **test** keys | both appear with independent values and alerts |
 | H11 | Send bin B's reading with bin A's key (test setup only) | 403 `BIN_MISMATCH` |
 | H12 | Unplug the ultrasonic of one bin | that bin keeps sending its weight (`fill_level_percent` null); a weight-threshold cycle can still open; the other bin is unaffected |
-| H13 | Unplug the load cell of one bin | that bin keeps sending its fill level; a cycle waits in `AWAITING_WEIGHT` until an official enters a quantity or a weight returns |
+| H13 | Unplug the load cell of one bin | that bin keeps sending its fill level; a cycle waits in `AWAITING_WEIGHT` until a valid weight returns (an official may meanwhile enter a quantity they measured, D21; nothing is ever defaulted) |
 | H14 | Revoke one bin's key | that bin gets 401 and stops; the other keeps reporting |

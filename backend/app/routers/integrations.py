@@ -71,9 +71,14 @@ def collection_status(update: CollectionStatusUpdate, db=Depends(get_db), dispat
                          {**extra, **{k: v for k, v in decision.info.items() if k in {"code", "kind", "upstream_status"}}})
             return JSONResponse(status_code=409, content={"detail": decision.detail, "code": decision.code})
         collection_reconcile.adopt(db, complaint, decision.target, decision.info,
-                                   update.notes if decision.target == "RESOLVED" else None)
+                                   update.notes if decision.target == "RESOLVED" else None, reported=update.status)
         events.audit(db, None, "COLLECTION_STATUS_RECEIVED", "complaint", complaint["id"],
                      {"status": update.status, "request_id": update.request_id, "reconciled": True})
+        if decision.reason.startswith("partial_collection"):
+            # part of the waste was collected and the rest is open or was cancelled: the complaint is IN_PROGRESS, never RESOLVED
+            collection_reconcile.record_partial(db, complaint, decision, update.status)
+            if decision.code:
+                return JSONResponse(status_code=409, content={"detail": decision.detail, "code": decision.code})
         return {"status": decision.target}
     if complaint["status"] in {"SUBMITTED", "UNDER_REVIEW"}:
         events.audit(db, None, "COLLECTION_STATUS_REFUSED", "complaint", complaint["id"],
@@ -81,28 +86,47 @@ def collection_status(update: CollectionStatusUpdate, db=Depends(get_db), dispat
         return JSONResponse(status_code=409, content={
             "detail": f"This complaint is {complaint['status']} and has no approved truck, so a collection report cannot be applied",
             "code": "COMPLAINT_NOT_ASSIGNED"})
-    # ASSIGNED / IN_PROGRESS: the fleet may have swapped the truck since we stored it; show the truck that is really coming
+    if update.status == "COLLECTED" and complaint["status"] != "RESOLVED":
+        return _completion(db, dispatcher, complaint, update, details)    # the only way a report can resolve an assigned complaint
+
+    # From here on a report can only ever move a complaint to IN_PROGRESS (or be a repeat). The fleet may have swapped the truck since
+    # we stored it; show the truck that is really coming.
     collection_reconcile.refresh_truck(db, dispatcher, complaint)
-
-    target = "IN_PROGRESS" if update.status == "IN_PROGRESS" else "RESOLVED"
-    if target == "IN_PROGRESS" and complaint["status"] == "RESOLVED":
-        # An older report arriving after COLLECTED (out of order / a retry that crossed the final one). The complaint is
-        # already past it, so acknowledge: a 409 would be retried by the sender and finally parked as a failure.
-        events.audit(db, None, "COLLECTION_STATUS_IGNORED", "complaint", complaint["id"],
-                     {**details, "reason": "superseded", "complaint_status": complaint["status"]})
-        return {"status": "RESOLVED", "ignored": True}
-    if complaint["status"] == target:
-        return {"status": target}  # repeated call: nothing to do
-    # A driver may report COLLECTED without reporting IN_PROGRESS first
-    if target == "RESOLVED" and complaint["status"] == "ASSIGNED":
-        complaint = service.change_status(db, complaint, "IN_PROGRESS", actor_id=None)
-
-    extra = {"resolution_notes": update.notes} if target == "RESOLVED" and update.notes else None
-    service.change_status(db, complaint, target, actor_id=None, extra=extra,
-                          note=update.notes if target == "RESOLVED" else None)
+    if complaint["status"] == "RESOLVED":
+        if update.status == "IN_PROGRESS":
+            # An older report arriving after COLLECTED (out of order / a retry that crossed the final one). The complaint is
+            # already past it, so acknowledge: a 409 would be retried by the sender and finally parked as a failure.
+            events.audit(db, None, "COLLECTION_STATUS_IGNORED", "complaint", complaint["id"],
+                         {**details, "reason": "superseded", "complaint_status": complaint["status"]})
+            return {"status": "RESOLVED", "ignored": True}
+        return {"status": "RESOLVED"}  # repeated call: nothing to do
+    if complaint["status"] == "IN_PROGRESS":
+        return {"status": "IN_PROGRESS"}  # repeated call: nothing to do
+    service.change_status(db, complaint, "IN_PROGRESS", actor_id=None)
     events.audit(db, None, "COLLECTION_STATUS_RECEIVED", "complaint", complaint["id"],
                  {"status": update.status, "request_id": update.request_id})
-    return {"status": target}
+    return {"status": "IN_PROGRESS"}
+
+
+def _completion(db, dispatcher, complaint: dict, update: CollectionStatusUpdate, details: dict):
+    """A COLLECTED report for an ASSIGNED / IN_PROGRESS complaint: applied only as far as the fleet's own record confirms it."""
+    decision = collection_reconcile.verify_completion(dispatcher, complaint, update.request_id)
+    collection_reconcile.refresh_truck(db, dispatcher, complaint, decision.info)
+    if decision.kind != "adopt":
+        # refuse (or anything unexpected): no status change, no resolution history, no notification; the sender retries
+        events.audit(db, None, "COLLECTION_STATUS_REFUSED", "complaint", complaint["id"],
+                     {**details, "complaint_status": complaint["status"], "reason": decision.reason,
+                      **{k: v for k, v in decision.info.items() if k in {"code", "kind", "upstream_status"}}})
+        return JSONResponse(status_code=409, content={"detail": decision.detail, "code": decision.code})
+    collection_reconcile.adopt(db, complaint, decision.target, decision.info,
+                               update.notes if decision.target == "RESOLVED" else None, reported=update.status)
+    partial = decision.reason.startswith("partial_collection")
+    events.audit(db, None, "COLLECTION_STATUS_RECEIVED", "complaint", complaint["id"],
+                 {"status": update.status, "request_id": update.request_id, **({"partial": True} if partial else {})})
+    if partial:
+        collection_reconcile.record_partial(db, complaint, decision, update.status)
+        return JSONResponse(status_code=409, content={"detail": decision.detail, "code": decision.code})
+    return {"status": decision.target}
 
 
 @router.get("/bins/{bin_id}")

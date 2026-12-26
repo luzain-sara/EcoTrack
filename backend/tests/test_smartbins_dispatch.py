@@ -10,7 +10,7 @@ import pytest
 
 from app.fleet.schemas import DispatchRequestCreate
 from app.smartbins import clock, dispatcher
-from tests.bins_fakes import ADMIN, CITIZEN, DRIVER, api, bdb, bin_row, tick  # noqa: F401  (fixtures)
+from tests.bins_fakes import ADMIN, CITIZEN, DRIVER, api, auto_rearm, bdb, bin_row, tick  # noqa: F401  (fixtures)
 from tests.bins_fleet_fake import FLEET_KEY, cycle, enabled, fleet, push, refusal, rows, run, timeout, unit, unreachable, upstream_failure  # noqa: F401
 
 API = "/api/smart-bins"
@@ -36,7 +36,7 @@ def test_the_frozen_payload_is_posted_once_and_the_fleet_identity_is_stored(unit
 def test_the_payload_is_exactly_what_member_2s_real_schema_accepts(unit, enabled):
     payload = triggered(unit)["payload"]
     parsed = DispatchRequestCreate.model_validate(payload)
-    assert (parsed.source, parsed.source_id, parsed.category, parsed.priority, parsed.estimated_quantity_kg) == ("SMART_BIN", "IND-001", "OVERFLOWING_BIN", "MEDIUM", 9.5)
+    assert (parsed.source, parsed.source_id, parsed.category, parsed.priority, parsed.estimated_quantity_kg) == ("SMART_BIN", "IND-001", "OVERFLOWING_BIN", "HIGH", 9.5)
     assert set(payload) == {"source", "source_id", "reference", "latitude", "longitude", "category", "priority", "estimated_quantity_kg", "area"}
     assert not any(k in payload for k in ("truck_id", "approved", "capacity", "recommendation_version"))
 
@@ -228,13 +228,18 @@ def test_an_answer_with_no_usable_request_id_is_uncertain_and_retried(unit, enab
 
 
 # ================================================================ the edge case Member 2's idempotency cannot cover
-def test_member_2s_idempotency_alone_would_create_a_second_request_after_a_collection(unit, enabled):
-    """DOCUMENTS THE CONTRACT: COLLECTED frees (source, source_id), so a blind second POST of the same payload makes a NEW request."""
+def test_the_finalized_fleet_replays_a_finished_cycle_but_an_older_one_would_create_a_second_request(unit, enabled):
+    """DOCUMENTS THE CONTRACT. Migration 010 replays a finished cycle's own key (the same request, is_new false, never recreated). Before it,
+    COLLECTED freed (source, source_id), so a blind second POST of the same payload made a NEW request: the lookup before every uncertain retry
+    stays, because it also protects against a fleet that has not been migrated."""
     payload = triggered(unit)["payload"]
     first = enabled.request_recommendation(payload)
     assert enabled.request_recommendation(payload)["request_id"] == first["request_id"] and len(enabled.requests) == 1       # idempotent while active
     enabled.collect(first["request_id"])
-    assert enabled.request_recommendation(payload)["request_id"] != first["request_id"] and len(enabled.requests) == 2        # NOT after collection
+    replay = enabled.request_recommendation(payload)
+    assert replay["request_id"] == first["request_id"] and replay["is_new"] is False and len(enabled.requests) == 1          # replayed, not recreated
+    enabled.requests[0]["reference"] = "IND-001-C0"                                            # an unkeyed or older request: the key is no longer recognised
+    assert enabled.request_recommendation(payload)["request_id"] != first["request_id"] and len(enabled.requests) == 2
 
 
 def test_a_lost_response_then_a_finished_collection_does_not_create_a_second_request(unit, enabled):
@@ -269,7 +274,7 @@ def test_a_lost_response_then_cancelled_in_the_fleet_closes_the_cycle_as_cancell
     assert cycle(unit)["state"] == "CANCELLED" and len(enabled.requests) == 1 and len(enabled.calls_of("POST")) == 1
 
 
-def test_an_older_requests_of_the_same_bin_is_never_mistaken_for_this_cycle(unit, enabled):
+def test_an_older_requests_of_the_same_bin_is_never_mistaken_for_this_cycle(unit, enabled, auto_rearm):
     triggered(unit)
     run(unit, enabled)
     enabled.collect("DR-5001")
@@ -451,22 +456,24 @@ def test_after_a_cancellation_the_bin_must_be_seen_empty_before_another_automati
     push(unit, weight=9.5)
     assert len(rows(unit)) == 2 and cycle(unit)["cycle_key"] == "IND-001-C2"
     run(unit, enabled)
-    assert cycle(unit)["fleet_request_id"] == "DR-5001" or len(enabled.requests) == 1               # the cancelled request is re-opened by the idempotent POST
+    assert cycle(unit)["fleet_request_id"] == "DR-5002" and len(enabled.requests) == 2              # 010: a cancelled request is history, never reopened; cycle 2 gets its own
+    assert enabled.requests[0]["status"] == "CANCELLED" and enabled.requests[0]["reference"] == "IND-001-C1"
 
 
 # ================================================================ manual requests by an official
-def test_an_official_can_request_a_collection_for_a_bin_that_waits_for_its_weight(unit, enabled):
-    push(unit, fill=95)
-    response = unit.api.post(f"{API}/IND-001/collection", headers=ADMIN, json={"estimated_quantity_kg": 7.5})
-    assert response.status_code == 201 and response.json()["estimated_quantity_kg"] == 7.5 and response.json()["estimate_source"] == "OFFICIAL"
-    assert response.json()["fleet"]["request_id"] == "DR-5001"                                      # sent straight away
-    assert enabled.calls_of("POST")[0]["estimated_quantity_kg"] == 7.5
+def test_an_official_can_complete_a_waiting_request_once_a_valid_weight_exists(unit, enabled):
+    push(unit, fill=95)                                                                             # a fill-only trigger: waiting for a weight
+    assert cycle(unit)["state"] == "AWAITING_WEIGHT"
+    refused = unit.api.post(f"{API}/IND-001/collection", headers=ADMIN)
+    assert refused.status_code == 409 and refused.json()["code"] == "COLLECTION_ALREADY_OPEN" and enabled.calls == []
+    push(unit, weight=7.5, fill=95)                                                                 # the weight arrives: the waiting cycle is frozen by telemetry itself
+    assert cycle(unit)["state"] == "PENDING_SEND" and cycle(unit)["estimated_kg"] == 7.5 and cycle(unit)["estimate_source"] == "SENSOR_NET_WEIGHT"
 
 
 def test_a_manual_request_without_any_valid_weight_is_refused_not_invented(unit, enabled):
     push(unit, fill=50)
     response = unit.api.post(f"{API}/IND-001/collection", headers=ADMIN)
-    assert response.status_code == 409 and response.json()["code"] == "NO_VALID_WEIGHT" and "Enter the quantity" in response.json()["detail"]
+    assert response.status_code == 409 and response.json()["code"] == "NO_VALID_WEIGHT" and "Enter the quantity" not in response.json()["detail"]
     assert rows(unit) == [] and enabled.calls == []
 
 
@@ -479,14 +486,20 @@ def test_a_manual_request_uses_the_sensor_weight_when_it_is_valid(unit, enabled)
 
 def test_a_manual_request_while_one_is_open_is_refused(unit, enabled):
     sent(unit, enabled)
-    response = unit.api.post(f"{API}/IND-001/collection", headers=ADMIN, json={"estimated_quantity_kg": 3})
+    response = unit.api.post(f"{API}/IND-001/collection", headers=ADMIN)
     assert response.status_code == 409 and response.json()["code"] == "COLLECTION_ALREADY_OPEN" and len(rows(unit)) == 1
 
 
-@pytest.mark.parametrize("kg", [0, -1, 2000.01, 5000])
-def test_a_manual_quantity_must_be_one_the_fleet_accepts(unit, enabled, kg):
-    push(unit, fill=95)
-    assert unit.api.post(f"{API}/IND-001/collection", headers=ADMIN, json={"estimated_quantity_kg": kg}).status_code == 422
+@pytest.mark.parametrize("kg", [0.01, 3, 7.5, 2000, 0, -1, 2000.01, 5000, "7", "x", True])
+def test_a_valid_sensor_weight_always_wins_over_a_typed_quantity(unit, enabled, kg):
+    """The sensor's measured net weight is the quantity while one exists: a typed value is refused (an invalid one as invalid, a valid one
+    as unnecessary), and nothing is created or sent."""
+    push(unit, weight=4.4)
+    response = unit.api.post(f"{API}/IND-001/collection", headers=ADMIN, json={"measured_quantity_kg": kg, "confirm_measured": True})
+    assert response.status_code in (409, 422)
+    assert response.json()["code"] == ("SENSOR_WEIGHT_AVAILABLE" if kg in (0.01, 3, 7.5, 2000) else response.json()["code"])
+    assert response.json()["code"] in ("SENSOR_WEIGHT_AVAILABLE", "QUANTITY_OUT_OF_RANGE", "QUANTITY_INVALID")
+    assert rows(unit) == [] and enabled.calls == []
 
 
 def test_an_official_can_ask_again_after_a_cancellation_even_though_the_bin_was_not_seen_empty(unit, enabled):

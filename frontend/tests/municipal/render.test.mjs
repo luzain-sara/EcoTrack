@@ -306,6 +306,25 @@ test('Settings starts from the logged-in admin and says preferences are session-
   assert.ok(!html.includes('admin@ecotrack.demo'))
 })
 
+test('Settings reports the real state of the smart bin service, never a fixed "Operational"', async () => {
+  // reached and refreshed fine
+  withBins({ errors: {} })
+  let html = await page('settings')
+  assert.ok(html.includes('<h2>Operational</h2>') && html.includes('Smart bin service reachable'))
+  // data on screen but the latest refresh failed
+  withBins({ errors: { bins: 'Network Error' } })
+  html = await page('settings')
+  assert.ok(html.includes('<h2>Degraded</h2>') && html.includes('Showing the last known readings') && !html.includes('<h2>Operational</h2>'))
+  // never reached: demonstration data
+  globalThis.__BINS_SNAPSHOT = { errors: { bins: 'Network Error' } }
+  html = await page('settings')
+  assert.ok(html.includes('<h2>Demonstration</h2>') && html.includes('demonstration data shown') && !html.includes('<h2>Operational</h2>'))
+  // still loading
+  globalThis.__BINS_SNAPSHOT = { loading: true, errors: {} }
+  html = await page('settings')
+  assert.ok(html.includes('<h2>Checking</h2>') && !html.includes('<h2>Operational</h2>'))
+})
+
 test('the sidebar shows the logged-in admin, not a hard-coded name', async () => {
   const html = await page('overview')
   assert.ok(html.includes('<strong>Test Person</strong>') && html.includes('class="avatar">TP<'))
@@ -477,11 +496,18 @@ const collectionPage = (snapshot) => { withBins(); withCollections(snapshot); re
 test('Smart Bins shows the open collection requests: quantity, request id, progress, waiting for a truck', async () => {
   const html = await collectionPage(COLLECTIONS([cycle('IND-102')]))
   assert.ok(html.includes('Collection requests') && html.includes('DR-101') && html.includes('IND-102-C1'))
-  assert.ok(html.includes('36 kg') && html.includes('latest net weight'))
+  assert.ok(html.includes('36 kg') && html.includes('measured net weight') && !html.includes('entered by an official'))
   assert.ok(html.includes('Waiting for a fleet officer to approve a truck') && html.includes('waiting for a truck'))
   assert.ok(html.includes('A fleet officer approves every truck'), 'the page says who approves')
   assert.ok(!/approve(d)? (the )?truck<\/button>/i.test(html) && !/>Approve</.test(html), 'there is no approve button')
   assert.ok(!/NaN|>undefined<|>null<|undefined kg|null%/.test(html))
+})
+
+test('a request still waiting for a weight shows no quantity instead of an empty "kg"', async () => {
+  const waiting = cycle('ULS-201', { state: 'AWAITING_WEIGHT', stage: 'AWAITING_WEIGHT', stage_label: 'Waiting for a weight reading', estimated_quantity_kg: null, estimate_source: null, waiting_for_truck: false, fleet: { request_id: null } })
+  const html = await collectionPage(COLLECTIONS([waiting]))
+  assert.ok(html.includes('no weight yet') && html.includes('nothing is sent without a measured weight'))
+  assert.ok(!/<td>\s*kg/.test(html) && !html.includes('null kg') && !html.includes('undefined kg'))
 })
 
 test('the bins table gets a collection column only when the bins are live', async () => {
@@ -541,9 +567,85 @@ test('an empty list and a failed load are honest', async () => {
   assert.ok(failed.includes('IND-101'), 'the bins are still listed')
 })
 
-test('the manual request form offers the registered bins and an optional quantity', async () => {
+test('the manual request form offers the registered bins and a measured quantity only for a bin with no valid weight, never a default', async () => {
   const html = await collectionPage(COLLECTIONS([]))
-  assert.ok(html.includes('Request a collection') && html.includes('<option value="IND-101">IND-101</option>') && html.includes('Quantity (kg, optional)'))
+  assert.ok(html.includes('Request a collection') && html.includes('<option value="IND-101">IND-101</option>'))
+  assert.ok(html.includes('The bin has no valid weight reading?') && html.includes('I measured this quantity (it is not an estimate)'))
+  assert.ok(html.includes('Only when the bin has no valid weight reading can an official enter a quantity they measured (0.01 to 2000 kg)'))
+  assert.ok(/aria-label="Measured quantity"[^>]*value=""/.test(html) && !/value="120"/.test(html) && !/defaultValue/.test(html), 'the field starts empty: no default quantity')
+  assert.ok(html.includes('min="0.01"') && html.includes('max="2000"'))
+})
+
+test('a request held because an earlier collection still has follow-up work open reads as waiting, not as a failure', async () => {
+  const held = cycle('IND-102', { state: 'PENDING_SEND', stage: 'BLOCKED_BY_FOLLOW_UP', stage_label: 'Waiting for earlier follow-up work to close', waiting_for_truck: false, can_retry: true,
+    message: 'An earlier collection of this bin still has follow-up work open in the fleet service, so the fleet service will not take a new request for this bin yet.',
+    fleet: { request_id: null }, send: { attempts: 0, max_attempts: 8, next_attempt_at: '2026-12-20T10:05:00+00:00', outcome_uncertain: false },
+    error: { code: 'FLEET_FOLLOW_UP_OPEN', message: 'An earlier collection ...' }, follow_up: { blocked: true, since: '2026-12-20T10:00:00+00:00', checks: 3, next_check_at: '2026-12-20T10:05:00+00:00', last_checked_at: '2026-12-20T10:03:00+00:00' } })
+  const html = await collectionPage(COLLECTIONS([held]))
+  assert.ok(html.includes('Waiting for earlier follow-up work to close') && html.includes('stage-chip wait'))
+  assert.ok(html.includes('held 3 times since') && html.includes('is checked again') && html.includes('sent when the earlier work closes'))
+  assert.ok(html.includes('<span>Held for earlier follow-up</span><strong>1</strong>') && html.includes('<span>Needs attention</span><strong>0</strong>'))
+  assert.ok(!html.includes('Could not be sent to the fleet') && !html.includes('attempt 0 of') && !html.includes('stage-chip bad'))
+  assert.ok(html.includes('Retry now') && html.includes('Cancel request'), 'an official can still ask at once or cancel')
+  assert.ok(!/NaN|>undefined<|undefined kg/.test(html))
+})
+
+test('a held request shows how many follow-up requests the fleet named', async () => {
+  const held = cycle('IND-102', { state: 'PENDING_SEND', stage: 'BLOCKED_BY_FOLLOW_UP', stage_label: 'Waiting for earlier follow-up work to close', waiting_for_truck: false, can_retry: true,
+    message: 'Waiting.', fleet: { request_id: null }, send: { attempts: 0, max_attempts: 8, outcome_uncertain: false },
+    follow_up: { blocked: true, since: '2026-12-20T10:00:00+00:00', checks: 2, open_follow_ups: 3, next_check_at: '2026-12-20T10:05:00+00:00' } })
+  const html = await collectionPage(COLLECTIONS([held]))
+  assert.ok(html.includes('3 open follow-up request(s); held 2 times since'))
+})
+
+test('structural fleet problems read as needing an investigation, not as a wait, and are counted as needing attention', async () => {
+  const parked = (stage, label, code) => cycle('IND-102', { state: 'FAILED', stage, stage_label: label, needs_attention: true, can_retry: true, waiting_for_truck: false,
+    message: 'Ask the fleet team.', fleet: { request_id: null }, send: { attempts: 1, max_attempts: 8, outcome_uncertain: false }, error: { code, message: 'x' } })
+  for (const [stage, label, code] of [['NEEDS_INVESTIGATION', 'Fleet service needs an official investigation', 'FLEET_FOLLOW_UP_CHAIN_TOO_DEEP'],
+    ['COMPETING_REQUEST', 'Another open request exists for this bin', 'FLEET_ACTIVE_REQUEST_EXISTS'], ['REQUEST_LEFT_IN_FLEET', 'Cancelled here, but a request exists in the fleet', 'FLEET_ORPHANED_REQUEST']]) {
+    const html = await collectionPage(COLLECTIONS([parked(stage, label, code)]))
+    assert.ok(html.includes(label) && html.includes('stage-chip bad') && html.includes('<span>Needs attention</span><strong>1</strong>'), stage)
+    assert.ok(html.includes(code) && !html.includes('stage-chip wait') && !/NaN|>undefined</.test(html), stage)
+  }
+})
+
+test('a collected bin shows the fleet\'s follow-up counts, or says they were not reported', async () => {
+  const collected = (extra) => cycle('IND-102', { state: 'COLLECTED', stage: 'COLLECTED', stage_label: 'Collected', can_retry: false, can_cancel: false, waiting_for_truck: false,
+    message: 'Done.', rearm: { held: true, can_confirm: true }, ...extra })
+  const open = await collectionPage(COLLECTIONS([collected({ leftover_status: 'OPEN', leftovers: { open: 2, cancelled: 1, read_at: '2026-12-20T10:00:00+00:00' } })]))
+  assert.ok(open.includes('fleet follow-up requests: 2 open, 1 cancelled') && open.includes('(refused while any is open)'))
+  const none = await collectionPage(COLLECTIONS([collected({ leftover_status: 'NONE', leftovers: { open: 0, cancelled: 0, read_at: '2026-12-20T10:00:00+00:00' } })]))
+  assert.ok(none.includes('fleet follow-up requests: 0 open, 0 cancelled') && !none.includes('refused while any is open'))
+  const unknown = await collectionPage(COLLECTIONS([collected({ leftover_status: 'NOT_VISIBLE_TO_THIS_KEY' })]))
+  assert.ok(unknown.includes('the fleet did not report follow-up counts') && !/NaN|>undefined</.test(unknown))
+})
+
+test('a quantity an official measured is labelled as theirs, with the time and the note; a sensor weight is labelled as the sensor\'s', async () => {
+  const official = cycle('IND-102', { estimate_source: 'OFFICIAL', estimated_quantity_kg: 12.35, estimate_entry: { entered_by: 'u9', entered_at: '2026-12-20T09:30:00+00:00', note: 'depot scale' } })
+  const html = await collectionPage(COLLECTIONS([official]))
+  assert.ok(html.includes('12.35 kg') && html.includes('measured and entered by an official') && html.includes('depot scale') && !html.includes('measured net weight (sensor)'))
+  // browser check: the table cells are nowrap, so the long attribution line must be in a wrapping cell or it squeezes the Details column to ~58px
+  assert.ok(html.includes('class="collection-quantity"'))
+  const sensor = await collectionPage(COLLECTIONS([cycle('IND-102')]))
+  assert.ok(sensor.includes('measured net weight (sensor)') && !sensor.includes('entered by an official'))
+})
+
+test('only a request waiting for a weight offers to enter a measured quantity', async () => {
+  const waiting = cycle('ULS-201', { state: 'AWAITING_WEIGHT', stage: 'AWAITING_WEIGHT', stage_label: 'Waiting for a weight reading', estimated_quantity_kg: null, estimate_source: null,
+    waiting_for_truck: false, can_enter_quantity: true, fleet: { request_id: null } })
+  const html = await collectionPage(COLLECTIONS([waiting, cycle('IND-102')]))
+  assert.equal(html.split('Enter measured quantity').length - 1, 1, 'one button, on the waiting row only')
+  assert.ok(html.includes('no weight yet') && html.includes('nothing is sent without a measured weight'))
+})
+
+test('a collected bin that waits for an official shows the leftover warning and a confirm button, and never an automatic re-arm', async () => {
+  const held = cycle('ULS-201', { state: 'COLLECTED', stage: 'COLLECTED', stage_label: 'Collected', waiting_for_truck: false, can_cancel: false, needs_attention: true,
+    message: 'The fleet reports this collection as done. If the truck left waste behind, the fleet may have opened a driver-assistance request that this system cannot see.',
+    rearm: { held: true, automatic: false, rearmed_at: null, can_confirm: false } })
+  const html = await collectionPage(COLLECTIONS([held]))
+  assert.ok(html.includes('Confirm and re-arm') && html.includes('driver-assistance request') && html.includes('the fleet did not report follow-up counts'))
+  assert.ok(html.includes('<span>Awaiting re-arm</span><strong>1</strong>') && html.includes('<span>Needs attention</span><strong>1</strong>'))
+  assert.ok(!html.includes('Re-arm bin<'), 'the confirmation step is not shown until the official opens it')
 })
 
 test('demonstration bins never show a collection panel or column', async () => {
@@ -565,4 +667,77 @@ test('disagreeing weight and fill readings are called out', async () => {
   const items = BINS.items.map(b => b.bin_id === 'IND-102' ? { ...b, utilization: { weight_percent: 20, fill_percent: 85, weight_fresh: true, weight_capacity_known: true, signals_disagree: true } } : b)
   withBins({ bins: { ...BINS, items } }); withCollections(COLLECTIONS([]))
   assert.ok((await page('smart-bins')).includes('weight and fill disagree'))
+})
+
+// ---------------------------------------------------------------- review of 2026-12-23: error states, stale data, filters, accessibility
+test('a failed alert list never reads as "no open alerts": it says the list could not be loaded', async () => {
+  const html = await binPage('alerts', { alerts: undefined, resolved: undefined, errors: { alerts: 'boom' } })
+  assert.ok(html.includes('The alert list could not be loaded') && html.includes('boom'), 'the error is shown')
+  assert.ok(!html.includes('No open alerts. Bins are within their limits.'), 'an unknown list is not an all-clear')
+})
+
+test('when only a refresh of the alerts fails, the last known alerts stay on screen with a warning', async () => {
+  const html = await binPage('alerts', { errors: { alerts: 'timeout' } })
+  assert.ok(html.includes('could not be refreshed, so the last known alerts are shown'))
+  assert.ok(html.includes('ULS-201') && html.includes('timeout'), 'the known alerts are still listed')
+})
+
+test('a failed refresh of live bins keeps them on screen with a stale-data warning, and still says LIVE only for what is shown', async () => {
+  const html = await binPage('smart-bins', { errors: { bins: 'timeout' } })
+  assert.ok(html.includes('could not be refreshed, so the last known readings are shown and may be out of date') && html.includes('timeout'))
+  assert.ok(html.includes('IND-101') && !html.includes('demonstration bins are shown instead'), 'still the real bins, not the demonstration ones')
+})
+
+test('the stale-data warning appears on the Overview, City Map and Alerts pages too', async () => {
+  for (const name of ['overview', 'city-map', 'alerts']) {
+    const html = await binPage(name, { errors: { bins: 'timeout' } })
+    assert.ok(html.includes('last known readings are shown'), name)
+  }
+})
+
+test('the City Map can filter silent bins that never reported ("No data") as well as offline ones', async () => {
+  const html = await binPage('city-map')
+  assert.ok(html.includes('<option>Offline</option>') && html.includes('<option>No data</option>'))
+  const demo = (globalThis.__BINS_SNAPSHOT = { errors: { bins: 'down' } }, await page('city-map'))
+  assert.ok(!demo.includes('<option>No data</option>'), 'the demonstration bins have no such state')
+})
+
+test('a sampled analytics window says the figures are a sample and keeps the exact reading counts', async () => {
+  globalThis.__BINS_ANALYTICS = { ...ANALYTICS, sampled: true, daily: ANALYTICS.daily.map((d) => ({ ...d, readings: null })) }
+  const html = await binPage('analytics')
+  assert.ok(html.includes('an even sample') && html.includes('Fill level history'))
+})
+
+test('an exact analytics window carries no sampling note', async () => {
+  globalThis.__BINS_ANALYTICS = ANALYTICS
+  assert.ok(!(await binPage('analytics')).includes('an even sample'))
+})
+
+test('accessibility: a labelled navigation landmark, the open section marked current, named icon buttons and named search fields', async () => {
+  const html = await binPage('smart-bins')
+  assert.ok(html.includes('<nav class="sidebar-section" aria-label="Municipal sections">'))
+  assert.ok(/class="nav-item active"[^>]*aria-current="page"|aria-current="page"[^>]*class="nav-item active"/.test(html), 'the active item is the current one')
+  assert.ok(html.includes('aria-label="Open the menu"') && html.includes('aria-label="Close the menu"'))
+  assert.ok(html.includes('aria-label="Search bin ID or location"') && html.includes('aria-label="Filter by area"'))
+  assert.ok(html.includes('aria-label="Notifications"'))
+})
+
+test('accessibility: the data tables are named for screen readers', async () => {
+  const html = await binPage('smart-bins')
+  assert.ok(html.includes('<table aria-label="Smart bins">'))
+  assert.ok((await page('trucks')).includes('<table aria-label="Trucks and drivers">'))
+  assert.ok((await page('history')).includes('<table aria-label="Collection history">'))
+})
+
+test('with the dispatch integration switched off there is nothing to retry, so no Retry button is offered (Cancel stays)', async () => {
+  const waiting = cycle('IND-102', { state: 'PENDING_SEND', stage: 'INTEGRATION_OFF', stage_label: 'Dispatch integration is switched off', waiting_for_truck: false, can_retry: true, can_cancel: true, fleet: { request_id: null }, send: { attempts: 0, max_attempts: 8, outcome_uncertain: false } })
+  const off = await collectionPage(COLLECTIONS([waiting], { enabled: false, key_configured: false, max_attempts: 8 }))
+  assert.ok(!off.includes('Retry now') && off.includes('Cancel request'))
+  const on = await collectionPage(COLLECTIONS([waiting]))
+  assert.ok(on.includes('Retry now'), 'with the integration on, the same request can be retried')
+})
+
+test('a zone with one bin says "1 bin", not "1 bins"', async () => {
+  const html = await binPage('overview')
+  assert.ok(html.includes('<span>1 bin</span>') && !html.includes('1 bins'))
 })

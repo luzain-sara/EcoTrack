@@ -80,6 +80,67 @@ def test_rate_limit_per_device(api, bdb, key, monkeypatch):
     assert response.json()["code"] == "RATE_LIMITED" and int(response.headers["Retry-After"]) >= 1
 
 
+def test_the_rate_limit_also_holds_across_workers_because_it_counts_stored_readings(api, bdb, key, monkeypatch, tick):
+    """Another worker (another process) stored the readings: this process's in-memory limiter has seen none of them."""
+    import itertools
+    from datetime import timedelta
+    from app.smartbins.settings import get_bin_settings
+    monkeypatch.setattr(get_bin_settings(), "bin_device_rate_per_minute", 5)
+    uuid = bin_row(bdb)["id"]
+    ids = itertools.count(900000)
+    for i in range(5):
+        at = clock.iso(tick.moment - timedelta(seconds=10 + i))
+        bdb.rows("smart_bin_readings").append({"id": next(ids), "bin_id": uuid, "device_id": None, "measured_at": at, "received_at": at,
+                                               "fill_level_percent": 40, "weight_kg": None, "distance_cm": None})
+    devices.limiter.reset()
+    refused = send(api, key, reading(fill=41))
+    assert refused.status_code == 429 and refused.json()["code"] == "RATE_LIMITED" and int(refused.headers["Retry-After"]) >= 1
+    assert len(bdb.rows("smart_bin_readings")) == 5, "a refused reading is not stored"
+    tick.advance(61)                                                     # a minute later the window has emptied
+    devices.limiter.reset()
+    assert send(api, key, reading(fill=42)).status_code == 201
+
+
+def test_a_retried_duplicate_does_not_count_against_the_limit(api, bdb, key, monkeypatch, tick):
+    from app.smartbins.settings import get_bin_settings
+    monkeypatch.setattr(get_bin_settings(), "bin_device_rate_per_minute", 3)
+    body = reading(fill=50, timestamp=tick.iso())
+    assert send(api, key, body).status_code == 201
+    assert [send(api, key, body).status_code for _ in range(2)] == [200, 200]       # stored once, answered as a duplicate
+    assert len(bdb.rows("smart_bin_readings")) == 1
+
+
+def test_key_rotation_without_losing_a_reading_and_a_revoked_key_is_dead_at_once(api, bdb, key):
+    """Issue the new key, flash it, only then revoke the old one: both work during the overlap, the old one stops the moment it is revoked."""
+    old_id = api.get("/api/smart-bins/IND-001/devices", headers=ADMIN).json()["items"][0]["id"]
+    new = api.post("/api/smart-bins/IND-001/devices", headers=ADMIN, json={"label": "after the re-flash"})
+    assert new.status_code == 201
+    new_key = new.json()["device_key"]
+    assert new_key != key
+    assert send(api, key, reading(fill=40)).status_code == 201 and send(api, new_key, reading(fill=41)).status_code == 201     # the overlap
+    revoked = api.delete(f"/api/smart-bins/IND-001/devices/{old_id}", headers=ADMIN)
+    assert revoked.status_code == 200 and revoked.json()["status"] == "REVOKED"
+    assert send(api, key, reading(fill=42)).status_code == 401                                   # takes effect on the very next request
+    assert send(api, new_key, reading(fill=43)).status_code == 201
+    listed = api.get("/api/smart-bins/IND-001/devices", headers=ADMIN)
+    assert sorted(d["status"] for d in listed.json()["items"]) == ["ACTIVE", "REVOKED"]
+    for forbidden in (key, new_key):
+        assert forbidden not in listed.text and "key_hash" not in listed.text, "a key is shown once, at issue, and never again; its hash is never returned"
+    assert api.delete(f"/api/smart-bins/IND-001/devices/{old_id}", headers=ADMIN).status_code == 200          # revoking twice is harmless
+
+
+def test_a_key_cannot_be_revoked_through_another_bins_path_and_revoking_one_bin_leaves_the_other(api, bdb, key):
+    register_bin(api, "IND-002", label="Second bin")
+    key_b = issue_key(api, "IND-002")
+    device_a = api.get("/api/smart-bins/IND-001/devices", headers=ADMIN).json()["items"][0]["id"]
+    assert api.delete(f"/api/smart-bins/IND-002/devices/{device_a}", headers=ADMIN).status_code == 404
+    assert send(api, key, reading(fill=40)).status_code == 201
+    api.delete(f"/api/smart-bins/IND-001/devices/{device_a}", headers=ADMIN)
+    assert send(api, key, reading(fill=40)).status_code == 401
+    assert send(api, key_b, reading("IND-002", fill=40)).status_code == 201, "bin B keeps reporting while bin A's key is revoked"
+    assert send(api, key_b, reading("IND-001", fill=40)).status_code == 403, "bin B's key cannot write bin A"
+
+
 # ================================================================ validation
 @pytest.mark.parametrize("patch, code", [
     ({"fill_level_percent": 101}, "OUT_OF_RANGE"), ({"fill_level_percent": -1}, "OUT_OF_RANGE"), ({"fill_level_percent": 55.5}, "NOT_AN_INTEGER"),

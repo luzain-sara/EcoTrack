@@ -20,7 +20,9 @@ from tests.fake_supabase import FakeDatabase, _Query
 UNIQUE = {
     "smart_bins": [(("bin_id",), None)],
     "smart_bin_devices": [(("key_hash",), None)],
-    "smart_bin_readings": [(("bin_id", "measured_at"), lambda r: r.get("measured_at") is not None)],
+    "smart_bin_readings": [(("bin_id", "measured_at"), lambda r: r.get("measured_at") is not None),
+                           # docs/proposals/smart_bin_reading_identity.proposal.sql (not a migration; only rows that carry an id are constrained)
+                           (("bin_id", "device_reading_id"), lambda r: r.get("device_reading_id") is not None)],
     "smart_bin_alerts": [(("bin_id", "alert_type"), lambda r: r["status"] == "OPEN")],
     # migration 009: one OPEN cycle per bin, a unique number and key, one cycle per fleet request
     "smart_bin_collection_cycles": [(("bin_id",), lambda r: r.get("closed_at") is None), (("bin_id", "cycle_no"), None), (("cycle_key",), None),
@@ -37,11 +39,13 @@ def _check_violation(message):
 
 
 def cycle_guard(old: dict, new: dict):
-    """Python mirror of public.smart_bin_cycle_guard() (migration 009; the real trigger is proven in supabase/tests/smart_bin_dispatch.test.mjs)."""
+    """Python mirror of public.smart_bin_cycle_guard() (migration 009, as replaced by 011; the real trigger is proven in
+    supabase/tests/smart_bin_dispatch.test.mjs and smart_bin_follow_up.test.mjs)."""
     for column in ("bin_id", "cycle_no", "cycle_key", "triggered_at"):
         if new.get(column) != old.get(column):
             raise _check_violation("a collection cycle keeps its bin, number and key")
-    if old.get("payload") is not None and any(new.get(c) != old.get(c) for c in ("payload", "payload_frozen_at", "estimated_kg")):
+    if old.get("payload") is not None and any(new.get(c) != old.get(c) for c in ("payload", "payload_frozen_at", "estimated_kg", "estimate_source",
+                                                                                    "estimate_entered_at", "estimate_note")):
         raise _check_violation("the request payload of a cycle is frozen once set")
     if old.get("fleet_request_id") is not None and new.get("fleet_request_id") != old.get("fleet_request_id"):
         raise _check_violation("a cycle keeps its fleet request id")
@@ -120,6 +124,14 @@ class Clock:
 
     def iso(self, offset=0):
         return clock.iso(self.moment + timedelta(seconds=offset))
+
+
+@pytest.fixture
+def auto_rearm(monkeypatch):
+    """Switch ON the optional automatic re-arm after a COLLECTED request (BIN_AUTO_REARM_AFTER_COLLECTED). The default is OFF: see
+    tests/test_smartbins_contract_safety.py."""
+    from app.smartbins.settings import get_bin_settings
+    monkeypatch.setattr(get_bin_settings(), "bin_auto_rearm_after_collected", True)
 
 
 @pytest.fixture

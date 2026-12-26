@@ -17,7 +17,7 @@
 
   STATUS (keep this honest):
     - Written 2026-12-20 before the hardware arrived and before a compiler was available.
-    - NOT compiled, NOT physically tested. See docs/HARDWARE_SETUP.md ("Two bins on one ESP32") for exactly what has and has not been checked.
+    - compiled (arduino-cli 1.6.1, board package esp32:esp32 4.0.0, library HX711 0.7.0 (bogde)), NOT flashed, NOT physically tested. See docs/HARDWARE_SETUP.md ("Two bins on one ESP32") for exactly what has and has not been checked.
 
   Serial monitor: 115200 baud, line ending "Newline". Type `help`. Every command names its bin: `a tare`, `b cal 2.0`, `all show`.
 */
@@ -52,6 +52,7 @@ struct Channel {
 
 static Channel     ch[NUM_BINS];
 static PingGuard   pingGuard;                 // the single choke point for every ping of both sensors
+static ReadingIdentity readingIds;            // identity of each reading (retry de-duplication); started only when telemetry is enabled
 static Preferences prefs;
 static bool        showRaw = true;
 static bool        firstCycle = true;
@@ -500,7 +501,7 @@ void setup() {
   delay(400);
   Serial.println();
   Serial.println("EcoTrack smart bins - DUAL BIN sketch " FIRMWARE_VERSION);
-  Serial.println("STATUS: not compiled or physically tested yet. Bins " BIN_ID_A " (A) and " BIN_ID_B " (B). Type `help` for commands.");
+  Serial.println("STATUS: compiled but not physically tested yet. Bins " BIN_ID_A " (A) and " BIN_ID_B " (B). Type `help` for commands.");
   for (int i = 0; i < NUM_BINS; i++) {
     initChannel(i);
     Channel& c = ch[i];
@@ -516,6 +517,9 @@ void setup() {
   for (int i = 0; i < NUM_BINS; i++) { loadCalibration(i); printCalibration(ch[i]); }
 #if ENABLE_TELEMETRY
   telemetry::begin();
+  // Wi-Fi is on now, so the hardware random generator is fully seeded. A new nonce every boot: a restart or an erased flash can never repeat an old identity.
+  readingIds.begin((uint32_t)esp_random() ^ (uint32_t)micros());
+  Serial.printf("Telemetry: reading identity nonce %08lx (new at every boot; each reading is sent as <nonce>-<number>)\n", (unsigned long)readingIds.nonce);
 #else
   Serial.println("Telemetry: OFF (ENABLE_TELEMETRY is 0). Nothing is sent anywhere.");
 #endif
@@ -538,8 +542,11 @@ void loop() {
     if (!c.haveReading || now - c.lastReportMs < c.cal.reportIntervalS * 1000UL) continue;
     c.lastReportMs = now;
     char iso[24];
-    char payload[160];
-    if (buildPayload(payload, sizeof payload, c.binId, c.last, c.cal, isoNowUtc(iso, sizeof iso) ? iso : nullptr)) {
+    char payload[PAYLOAD_MAX];
+    char rid[24];
+    const char* ridp = readingIds.peek(i, rid, sizeof rid) ? rid : nullptr;   // nullptr while telemetry is off: the payload is then exactly the old one
+    if (buildPayload(payload, sizeof payload, c.binId, c.last, c.cal, isoNowUtc(iso, sizeof iso) ? iso : nullptr, ridp)) {
+      if (ridp) readingIds.commit(i);                                           // used only now: a skipped reading does not burn a number
       Serial.printf("PAYLOAD bin %s (telemetry contract, %s): %s\n", c.name, ENABLE_TELEMETRY ? "queued for telemetry" : "printed only", payload);
 #if ENABLE_TELEMETRY
       telemetry::submit(i, payload);

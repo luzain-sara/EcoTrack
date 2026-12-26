@@ -19,23 +19,26 @@ def register(app: FastAPI) -> None:
     # collection_router first: its literal /smart-bins/collections path must not be matched as /smart-bins/{bin_id}
     for router in (device_router, collection_router, admin_router):
         app.include_router(router, prefix="/api")
-    _install_dispatch_scheduler(app)
+    _install_schedulers(app)
 
 
-def _install_dispatch_scheduler(app: FastAPI) -> None:
+def _install_schedulers(app: FastAPI) -> None:
     """Start the SMART_BIN send-and-poll pass with the app and stop it with the app (the same pattern as Member 2's callback retries: the
-    app's lifespan is wrapped, main.py is not edited). The pass does nothing, not even a database read, while BIN_FLEET_URL is empty."""
-    from app.smartbins import dispatcher
+    app's lifespan is wrapped, main.py is not edited). The pass does nothing, not even a database read, while BIN_FLEET_URL is empty.
+    The offline watcher (offline_watch.py) is started the same way; BIN_OFFLINE_SWEEP_SECONDS=0 turns it off."""
+    from app.smartbins import dispatcher, offline_watch
 
     inner = app.router.lifespan_context
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         application.state.smartbin_dispatch_task = dispatcher.start_scheduler()
+        application.state.smartbin_offline_task = offline_watch.start_watcher()
         try:
             async with inner(application) as state:
                 yield state
         finally:
             await dispatcher.stop_scheduler(application.state.smartbin_dispatch_task)
+            await offline_watch.stop_watcher(application.state.smartbin_offline_task)
 
     app.router.lifespan_context = lifespan

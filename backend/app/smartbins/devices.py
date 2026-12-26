@@ -13,6 +13,7 @@ import secrets
 import threading
 import time
 from collections import defaultdict, deque
+from datetime import timedelta
 
 from fastapi import Depends, Header
 
@@ -37,7 +38,8 @@ def hash_key(key: str) -> str:
 
 
 class RateLimiter:
-    """Sliding one-minute window per device. In-process: with several workers the effective limit is per worker."""
+    """Sliding one-minute window per device. In-process: with several workers the effective limit is per worker, so `require_device` ALSO
+    applies `shared_wait`, a limit on the readings actually stored, counted in the database that every worker shares."""
 
     def __init__(self):
         self._hits: dict[str, deque] = defaultdict(deque)
@@ -61,6 +63,15 @@ class RateLimiter:
 
 
 limiter = RateLimiter()
+
+
+def shared_wait(db, bin_uuid: str, limit: int) -> int | None:
+    """Cross-worker limit: seconds to wait when the bin already has `limit` or more STORED readings in the last minute, else None. One count query
+    (no rows transferred). It bounds what a leaked or runaway key can write however many workers serve the API; duplicates (retries) are not
+    stored and so never count against a device. Concurrent requests can overshoot by at most the number in flight."""
+    since = clock.iso(clock.now() - timedelta(seconds=60))
+    stored = db.table("smart_bin_readings").select("id", count="exact").eq("bin_id", bin_uuid).gte("received_at", since).range(0, 0).execute().count or 0
+    return 30 if stored >= limit else None
 
 
 class DeviceContext:
@@ -91,6 +102,11 @@ def require_device(x_device_key: str = Header(""), db=Depends(get_db)) -> Device
     if wait is not None:
         raise BinError(429, "RATE_LIMITED", "Too many readings from this device; slow down",
                        headers={"Retry-After": str(int(wait) + 1)})
+    limit = get_bin_settings().bin_device_rate_per_minute
+    shared = shared_wait(db, context.bin["id"], limit)
+    if shared is not None:
+        raise BinError(429, "RATE_LIMITED", "Too many readings stored for this bin in the last minute; slow down",
+                       headers={"Retry-After": str(shared)})
     last_used = clock.parse(context.device.get("last_used_at"))
     now = clock.now()
     if last_used is None or (now - last_used).total_seconds() >= _TOUCH_EVERY_SECONDS:

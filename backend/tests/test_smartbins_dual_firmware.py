@@ -1,6 +1,6 @@
 """The DUAL-BIN ESP32 sketch (hardware/esp32_dual_bin) and the backend must agree.
 
-No C++ compiler or Arduino tooling is available on this machine, so the firmware was NOT compiled and NOT run. These tests therefore do two
+These tests are pure Python: they do not compile anything (the compile and the C++ host test are separate steps, see docs/HARDWARE_SETUP.md section 12). They do two
 things, and nothing more:
   * READ the firmware sources and pin down the rules that matter (pins, ids, keys, namespaces, the per-signal usability rules, the payload format,
     the ping guard, what is retried) so a later edit cannot change them silently;
@@ -130,7 +130,8 @@ def test_telemetry_keeps_one_queue_one_key_and_one_retry_clock_per_bin():
     assert "bin == 0 ? TELEMETRY_DEVICE_KEY_A : TELEMETRY_DEVICE_KEY_B" in TELEMETRY
     assert "postOne(keyFor(bin), q.front())" in TELEMETRY, "a bin's payload is sent with that bin's key"
     assert "dualbin::keysProblem(TELEMETRY_DEVICE_KEY_A, TELEMETRY_DEVICE_KEY_B)" in TELEMETRY
-    assert "q.failedAttempt(now)" in TELEMETRY and "const int candidate = (nextBin_ + k) % NUM_BINS" in TELEMETRY, "round robin, one request per call"
+    assert "q.failedAttempt(now)" in TELEMETRY and "dualbin::pickBinToSend(queue_, NUM_BINS, nextBin_, now)" in TELEMETRY, "round robin, one request per call"
+    assert "const int candidate = (start + k) % n" in CORE and "mayTrySend(nowMs)" in body("inline int pickBinToSend", CORE)
     assert "telemetry::submit(i, payload)" in INO and "idFor(bin)" in TELEMETRY
     assert "X-Device-Key" not in INO and "TELEMETRY_DEVICE_KEY" not in INO, "the sketch itself never touches a key"
 
@@ -169,7 +170,7 @@ def test_each_bin_has_its_own_calibration_rating_interval_and_health():
     for member in ("Calibration cal;", "Reading last;", "HX711 loadCell;", "SensorHealth distHealth, hxHealth;", "uint32_t lastReportMs;", "const char* binId;", "const char* prefsNs;"):
         assert member in channel, member
     assert "c.cal.ratedKg" in INO and not re.findall(r"(?<![\w.>])cal\.", INO), "the rating and every calibration value are per bin: no global `cal.`"
-    assert "static Calibration cal" not in INO and "static HX711" not in INO and "static Reading" not in INO
+    assert "static Calibration cal" not in INO and "static HX711" not in INO and not re.search(r"static Reading\b(?!Identity)", INO)   # ReadingIdentity is shared on purpose: it holds one counter PER bin
 
 
 def test_the_load_cell_is_5_or_10_kg_per_bin_and_never_50():
@@ -304,14 +305,15 @@ def usable(reading, cal):
     return fill, weight
 
 
-def build_payload(bin_id, reading, cal, iso=None):
-    """buildPayload(): what the sketch prints. None when nothing is usable."""
+def build_payload(bin_id, reading, cal, iso=None, reading_id=None):
+    """buildPayload(): what the sketch prints. None when nothing is usable. `reading_id` is appended last, and only when there is one."""
     fill, weight = usable(reading, cal)
     if not fill and not weight:
         return None
     text = {"w": f"{reading['weight']:.2f}" if weight else "null", "f": f"{round(reading['fill']):.0f}" if fill else "null", "d": f"{reading['distance']:.1f}" if fill else "null",
             "t": f'"{iso}"' if iso else "null"}
-    return json.loads('{"bin_id":"%s","weight_kg":%s,"fill_level_percent":%s,"distance_cm":%s,"timestamp":%s}' % (bin_id, text["w"], text["f"], text["d"], text["t"]))
+    rid = ',"reading_id":"%s"' % reading_id if reading_id else ""
+    return json.loads('{"bin_id":"%s","weight_kg":%s,"fill_level_percent":%s,"distance_cm":%s,"timestamp":%s%s}' % (bin_id, text["w"], text["f"], text["d"], text["t"], rid))
 
 
 def calibrated(rated=5.0, **overrides):
@@ -325,25 +327,31 @@ def test_the_mirror_matches_the_cpp_rules():
     """The Python above is a copy of these C++ lines; if the C++ changes, this test fails and the mirror must be revisited."""
     assert re.search(r"fmtOrNull\(w, sizeof w, sendWeight \? r\.weightKg : NAN, 2\)", CORE) and "fmtOrNull(f, sizeof f, sendFill ? roundf(r.fillPct) : NAN, 0)" in CORE
     assert "fmtOrNull(d, sizeof d, sendFill ? r.distanceCm : NAN, 1)" in CORE
-    assert '"{\\"bin_id\\":\\"%s\\",\\"weight_kg\\":%s,\\"fill_level_percent\\":%s,\\"distance_cm\\":%s,\\"timestamp\\":%s}"' in CORE
+    assert '"{\\"bin_id\\":\\"%s\\",\\"weight_kg\\":%s,\\"fill_level_percent\\":%s,\\"distance_cm\\":%s,\\"timestamp\\":%s%s}"' in CORE
+    assert '",\\"reading_id\\":\\"%s\\""' in CORE and "if (readingId && readingId[0])" in CORE          # the id is optional and always the LAST field
     assert "if (weightKg >= -NEGATIVE_NOISE_FRACTION_OF_RATED * ratedKg) return 0.0f;" in CORE
     assert 'if (isoUtc && isoUtc[0]) snprintf(ts, sizeof ts, "\\"%s\\"", isoUtc); else snprintf(ts, sizeof ts, "null");' in CORE
 
 
 def test_the_payload_has_exactly_the_servers_fields_and_the_old_sketchs_order():
     payload = build_payload("IND-001", GOOD, calibrated(), "2026-12-20T10:15:30Z")
-    assert list(payload) == ["bin_id", "weight_kg", "fill_level_percent", "distance_cm", "timestamp"] and set(payload) == FIELDS
+    assert list(payload) == ["bin_id", "weight_kg", "fill_level_percent", "distance_cm", "timestamp"] and set(payload) == FIELDS - {"reading_id"}
+    with_id = build_payload("IND-001", GOOD, calibrated(), "2026-12-20T10:15:30Z", "9f3a51c2-17")
+    assert list(with_id) == [*payload, "reading_id"] and set(with_id) == FIELDS and with_id["reading_id"] == "9f3a51c2-17"
     single = (SINGLE / "esp32_sensor_test.ino").read_text(encoding="utf-8")
     fmt = lambda text: re.search(r'snprintf\(out, cap,\s*"(\{.*?\})",', text, re.S).group(1)       # noqa: E731
-    assert fmt(CORE) == fmt(single), "byte for byte the same format string as the single-bin sketch"
+    assert fmt(CORE) == fmt(single)[:-1] + "%s}", "the single-bin sketch's format string, byte for byte, plus one optional trailing %s for ,\"reading_id\":..."
 
 
 def test_the_max_payload_fits_the_queue_slot_and_the_servers_limit():
     longest = build_payload("A" * 40, {"distance": 400.0, "fill": 100, "weight": 12345.67}, calibrated(), "2026-12-20T10:15:30Z")
     slot = int(re.search(r"PAYLOAD_MAX\s*=\s*(\d+)", CORE).group(1))
     assert len(json.dumps(longest, separators=(",", ":"))) < slot
-    stack = int(re.search(r"char payload\[(\d+)\]", INO).group(1))
-    assert len(json.dumps(build_payload("IND-002", GOOD, calibrated(), "2026-12-20T10:15:30Z"), separators=(",", ":"))) < stack <= slot
+    longest_id = build_payload("A" * 40, {"distance": 400.0, "fill": 100, "weight": 12345.67}, calibrated(), "2026-12-20T10:15:30Z", "ffffffff-4294967295")
+    assert len(json.dumps(longest_id, separators=(",", ":"))) < slot, "even the longest identity must fit the queue slot"
+    stack = re.search(r"char payload\[(\w+)\]", INO).group(1)
+    stack = slot if stack == "PAYLOAD_MAX" else int(stack)
+    assert len(json.dumps(build_payload("IND-002", GOOD, calibrated(), "2026-12-20T10:15:30Z", "9f3a51c2-17"), separators=(",", ":"))) < stack <= slot
     from app.smartbins.settings import BinSettings
     assert BinSettings().bin_max_body_bytes > slot
 
@@ -475,7 +483,7 @@ def test_the_sketch_never_names_another_servers_secret():
 def test_the_host_test_exists_covers_the_new_rules_and_says_it_has_not_been_run():
     for needle in ("PingGuard", "weight-only", "fill-only", "PayloadQueue", "classifyHttp", "parseCommand", "ONE_BIN_ONLY", "NEEDS_BIN", "settleWeight", "keysProblem"):
         assert needle in HOST_TEST, needle
-    assert "NOT been compiled or run" in HOST_TEST
+    assert "compiled and run" in HOST_TEST and "all checks passed" in HOST_TEST
 
 
 def test_the_firmware_documents_that_it_is_not_compiled_or_tested():

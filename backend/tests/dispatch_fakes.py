@@ -13,6 +13,11 @@ Also modelled, from what Member 2 has AGREED BUT NOT YET PUSHED (so everything b
     approval is needed (this part IS in their pushed contract, section 4).
 With additive_fields=False the status answer is exactly what their pushed code returns today (request status only).
 
+Also modelled, from Member 2's FINALIZED contract (checkpoint 58db937, docs/member2/API_CONTRACT.md sections 18-19, the `parent_counts` example
+in MIGRATION_010_CONTRACT_EXAMPLES.json): every status answer carries `open_follow_ups` and `cancelled_follow_ups`, the counts of the request's
+leftover / driver-assistance descendants (counts only: a child's id is never shown and a complaints key gets 404 for it). `follow_up_counts=False`
+models an answer WITHOUT them (an older or malformed fleet). Controls: leave_leftover / collect_leftover / cancel_leftover / ask_assistance.
+
 What it cannot show: that Member 2's real service behaves like this. That is covered separately by
 tests/integration_member2/ (run against their actual routes) and still needs a real deployment.
 """
@@ -50,9 +55,13 @@ NEEDS_KG = 180
 class FakeFleet:
     is_mock = False
 
-    def __init__(self, trucks: dict[str, int] | None = None, *, guard_in_progress: bool = True, additive_fields: bool = True):
+    def __init__(self, trucks: dict[str, int] | None = None, *, guard_in_progress: bool = True, additive_fields: bool = True,
+                 follow_up_counts: bool = True):
         self.guard_in_progress = guard_in_progress
         self.additive_fields = additive_fields
+        self.follow_up_counts = follow_up_counts
+        self.follow_ups: dict[str, dict[str, int]] = {}          # request id -> {"open": n, "cancelled": n}
+        self.raw_counts: dict[str, dict] = {}                    # request id -> the literal count fields to send (malformed-answer tests)
         self.free = dict(trucks or {"TR-001": 50, "TR-002": 200, "TR-003": 300})    # free capacity per truck, kg
         self.requests: dict[str, dict] = {}
         self.calls: list[tuple[str, dict]] = []
@@ -94,6 +103,33 @@ class FakeFleet:
         req = self.requests[request_id]
         self.free[truck] -= NEEDS_KG
         req.update(status="ASSIGNED", truck=truck, reserved=NEEDS_KG, assignment_status="ASSIGNED", cancelled_at=None)
+
+    # ---- leftover work (finalized contract): the driver collected part of the waste, or asked for help while still serving the request
+    def _counts(self, request_id):
+        self._get(request_id)
+        return self.follow_ups.setdefault(request_id, {"open": 0, "cancelled": 0})
+
+    def leave_leftover(self, request_id, n=1):
+        """The driver completed with a leftover (kg left behind): n DRIVER_ASSISTANCE request(s) are open for it."""
+        self._counts(request_id)["open"] += n
+
+    ask_assistance = leave_leftover      # EXTRA_WASTE / TRUCK_FULL asked while the request is still being served: counted the same way
+
+    def collect_leftover(self, request_id):
+        counts = self._counts(request_id)
+        assert counts["open"] > 0
+        counts["open"] -= 1
+
+    def cancel_leftover(self, request_id):
+        """An official cancels a leftover request: that waste will NOT be collected by the fleet."""
+        counts = self._counts(request_id)
+        assert counts["open"] > 0
+        counts["open"] -= 1
+        counts["cancelled"] += 1
+
+    def child_status(self, request_id):
+        """A complaints key cannot read a DRIVER_ASSISTANCE child: the fleet answers 404 (counts of the parent are all it shows)."""
+        raise refusal(404, "REQUEST_NOT_FOUND", "Request not found")
 
     def collect(self, request_id):        # a driver completes: capacity stays used (it is now load)
         self.requests[request_id]["status"] = "COLLECTED"
@@ -208,6 +244,13 @@ class FakeFleet:
     def _status(self, request_id):
         req = self._get(request_id)
         out = {"request_id": request_id, "source": "CITIZEN_COMPLAINT", "status": req["status"], "source_id": req["source_id"]}
-        if self.additive_fields:
+        # A finished collection is only verifiable through the assignment that completed it. Every Member 2 build that reports the follow-up
+        # counts also reports these fields, so a COLLECTED record always carries them, in both shapes.
+        if self.additive_fields or req["status"] == "COLLECTED":
             out |= {"truck_id": req["truck"], "assignment_status": req["assignment_status"], "cancelled_at": req["cancelled_at"]}
+        if request_id in self.raw_counts:
+            out |= self.raw_counts[request_id]
+        elif self.follow_up_counts:
+            counts = self.follow_ups.get(request_id, {"open": 0, "cancelled": 0})
+            out |= {"open_follow_ups": counts["open"], "cancelled_follow_ups": counts["cancelled"]}
         return out

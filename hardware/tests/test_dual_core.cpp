@@ -1,7 +1,7 @@
 // Host-side unit test for esp32_dual_bin/dual_core.h (no ESP32, no Arduino needed).
 // Build and run on a PC with any C++11 compiler, from the repository root:
 //   g++ -std=c++11 -Wall -Wextra -o test_dual_core hardware/tests/test_dual_core.cpp && ./test_dual_core
-// STATUS: written 2026-12-20 on a machine without a C++ compiler, so it has NOT been compiled or run yet.
+// STATUS: compiled and run 2026-12-20 with zig c++ 0.17.1 (-std=c++11 and -std=c++17, -Wall -Wextra, no warnings): all checks passed. Host test only: it says nothing about real sensors.
 // The same behaviours are mirrored and checked against the real backend in backend/tests/test_smartbins_dual_firmware.py.
 #include <cstdio>
 #include <cstdlib>
@@ -122,6 +122,49 @@ int main() {
     CHECK(q.failedAttempt(1000) && q.count == 0 && q.droppedAttempts == 1); }                                     // the last attempt drops it
   { CHECK(sendRetryDelayMs(1) == SEND_RETRY_MIN_MS && sendRetryDelayMs(2) == 2 * SEND_RETRY_MIN_MS && sendRetryDelayMs(200) == SEND_RETRY_MAX_MS); }
 
+  // ---- uptime beyond 2^31 ms (24.8 days): a queue that may send "now" must still send (regression: nextSendMs == 0 used to stall it)
+  { const uint32_t late[] = {2147483648u, 3000000000u, 4000000000u, 0xFFFFFFF0u};
+    for (uint32_t t : late) {
+      PayloadQueue q; q.clear(); q.push("p", t);
+      CHECK(q.mayTrySend(t));                                          // fresh queue, never failed
+      q.push("q", t); q.pop(); CHECK(q.mayTrySend(t));                 // after a successful send
+      q.failedAttempt(t); CHECK(!q.mayTrySend(t) && !q.mayTrySend(t + SEND_RETRY_MIN_MS - 1) && q.mayTrySend(t + SEND_RETRY_MIN_MS));   // retry delay still honoured, wrap-safe
+      q.clear(); q.push("old", t - 250000u); q.push("new", t); q.expire(t, QUEUE_MAX_AGE_MS); CHECK(q.count == 1 && q.mayTrySend(t));   // after an expiry
+      q.deferSend(t, 5000); CHECK(!q.mayTrySend(t + 4999) && q.mayTrySend(t + 5000));
+    } }
+
+  // ---- two queues, one radio: the round robin never lets one bin hold the other back
+  { PayloadQueue qs[2]; qs[0].clear(); qs[1].clear();
+    CHECK(pickBinToSend(qs, 2, 0, 1000) == -1);                        // nothing queued
+    qs[1].push("b", 1000); CHECK(pickBinToSend(qs, 2, 0, 1000) == 1);  // only bin B has something: B goes first even when A is "next"
+    qs[0].push("a", 1000); CHECK(pickBinToSend(qs, 2, 0, 1000) == 0 && pickBinToSend(qs, 2, 1, 1000) == 1);
+    qs[0].failedAttempt(1000);                                         // bin A waits for its retry delay ...
+    CHECK(pickBinToSend(qs, 2, 0, 1001) == 1);                         // ... and bin B is served at once
+    qs[1].pop(); CHECK(pickBinToSend(qs, 2, 0, 1001) == -1 && pickBinToSend(qs, 2, 0, 1000 + SEND_RETRY_MIN_MS) == 0); }
+
+  // ---- a whole outage / revocation timeline, driven exactly as telemetry::tick() drives the queues (no Arduino, a scripted server)
+  { PayloadQueue qs[2]; qs[0].clear(); qs[1].clear();
+    int nextBin = 0; uint32_t t = 100000; int sentA = 0, sentB = 0, droppedA = 0;
+    int serverA = 503, serverB = 200;                                  // bin A's key is failing at first, bin B's server is fine
+    for (int step = 0; step < 400; step++) {
+      t += 1000;
+      if (step % 5 == 0) { qs[0].push("{\"bin\":\"A\"}", t); qs[1].push("{\"bin\":\"B\"}", t); }
+      if (step == 150) serverA = 200;                                  // bin A recovers
+      if (step == 250) serverA = 401;                                  // later bin A's key is revoked
+      for (int i = 0; i < 2; i++) qs[i].expire(t, QUEUE_MAX_AGE_MS);
+      const int bin = pickBinToSend(qs, 2, nextBin, t);
+      if (bin < 0) continue;
+      nextBin = (bin + 1) % 2;
+      const int code = bin == 0 ? serverA : serverB;
+      const SendOutcome o = classifyHttp(code);
+      if (o == SendOutcome::SENT) { qs[bin].pop(); (bin == 0 ? sentA : sentB)++; }
+      else if (o != SendOutcome::RETRY) { qs[bin].pop(); if (bin == 0) droppedA++; }
+      else qs[bin].failedAttempt(t);
+    }
+    CHECK(sentB == 80);                                                // every one of bin B's 80 readings arrived, whatever happened to bin A
+    CHECK(sentA > 0 && droppedA > 0);                                  // bin A delivered after recovering and dropped (not retried) after the 401
+    CHECK(qs[0].count <= QUEUE_LEN && qs[1].count == 0); }
+
   // ---- HTTP answers: what is retried and what is dropped
   CHECK(classifyHttp(200) == SendOutcome::SENT && classifyHttp(201) == SendOutcome::SENT);
   CHECK(classifyHttp(401) == SendOutcome::DROP_KEY_REJECTED && classifyHttp(403) == SendOutcome::DROP_WRONG_BIN);
@@ -158,6 +201,59 @@ int main() {
   { char l[] = "a frobnicate"; Command c; CHECK(parseCommand(l, &c) == ParseResult::UNKNOWN); }
   { char l[] = "c tare"; Command c; CHECK(parseCommand(l, &c) == ParseResult::UNKNOWN); }
   { char l[] = "   "; Command c; CHECK(parseCommand(l, &c) == ParseResult::EMPTY); }
+
+  // ---- reading identity: what makes a retry recognisable without a clock
+  { // nothing changes while telemetry is off: no id is offered and the payload is the old one, byte for byte
+    ReadingIdentity ids; char rid[24]; CHECK(!ids.peek(0, rid, sizeof rid));
+    Calibration c = calibrated(); Reading r = good();
+    char before[PAYLOAD_MAX], after[PAYLOAD_MAX];
+    CHECK(buildPayload(before, sizeof before, "IND-001", r, c, nullptr));
+    CHECK(buildPayload(after, sizeof after, "IND-001", r, c, nullptr, nullptr));
+    STREQ(before, after);
+    STREQ(before, "{\"bin_id\":\"IND-001\",\"weight_kg\":3.21,\"fill_level_percent\":88,\"distance_cm\":14.0,\"timestamp\":null}");
+    CHECK(strstr(before, "reading_id") == nullptr); }
+  { // the identity is "<nonce>-<n>", per bin, and only commit() uses a number
+    ReadingIdentity ids; ids.begin(0x9f3a51c2u); char a[24], b[24], a2[24];
+    CHECK(ids.peek(0, a, sizeof a)); STREQ(a, "9f3a51c2-1");
+    CHECK(ids.peek(0, a2, sizeof a2)); STREQ(a2, "9f3a51c2-1");                 // peeking twice does not use the number
+    ids.commit(0);
+    CHECK(ids.peek(0, a, sizeof a)); STREQ(a, "9f3a51c2-2");
+    CHECK(ids.peek(1, b, sizeof b)); STREQ(b, "9f3a51c2-1");                    // bin B counts on its own
+    ids.commit(1); ids.commit(1); ids.commit(1);
+    CHECK(ids.peek(1, b, sizeof b)); STREQ(b, "9f3a51c2-4");
+    CHECK(ids.peek(0, a, sizeof a)); STREQ(a, "9f3a51c2-2");                    // and bin A did not move
+    CHECK(!ids.peek(2, a, sizeof a) && !ids.peek(-1, a, sizeof a));             // only the two bins exist
+    char tiny[8]; CHECK(!ids.peek(0, tiny, sizeof tiny)); }                      // a buffer that is too small is refused, never truncated
+  { // a restart or an erased flash gets a new nonce, so an old identity can never come back
+    ReadingIdentity boot1, boot2; boot1.begin(0x11111111u); boot2.begin(0x22222222u);
+    for (int i = 0; i < 5; i++) boot1.commit(0);
+    char a[24], b[24]; boot1.peek(0, a, sizeof a); boot2.peek(0, b, sizeof b);
+    STREQ(a, "11111111-6"); STREQ(b, "22222222-1");
+    boot1.begin(0x33333333u); boot1.peek(0, a, sizeof a); STREQ(a, "33333333-1"); }
+  { // the identity rides INSIDE the payload, which the queue stores once: every retry re-sends exactly the same bytes
+    ReadingIdentity ids; ids.begin(0xdeadbeefu); Calibration c = calibrated(); Reading r = good();
+    char rid[24], payload[PAYLOAD_MAX];
+    CHECK(ids.peek(0, rid, sizeof rid)); CHECK(buildPayload(payload, sizeof payload, "IND-001", r, c, nullptr, rid)); ids.commit(0);
+    CHECK(strstr(payload, "\"reading_id\":\"deadbeef-1\"") != nullptr);
+    STREQ(payload, "{\"bin_id\":\"IND-001\",\"weight_kg\":3.21,\"fill_level_percent\":88,\"distance_cm\":14.0,\"timestamp\":null,\"reading_id\":\"deadbeef-1\"}");
+    PayloadQueue q; q.clear(); CHECK(q.push(payload, 1000));
+    std::string first = q.slot[q.head];
+    for (uint32_t t = 2000; t < 200000; t += 7000) {                         // many failed attempts and retries
+      if (q.mayTrySend(t)) { q.failedAttempt(t); }
+      CHECK(first == q.slot[q.head]);                                        // the stored text never changes
+    }
+    // the next reading of the same bin is a NEW identity; a reading that could not be built used none
+    Reading none; clearReading(&none); char skipped[PAYLOAD_MAX];
+    CHECK(ids.peek(0, rid, sizeof rid)); CHECK(!buildPayload(skipped, sizeof skipped, "IND-001", none, c, nullptr, rid));
+    CHECK(ids.peek(0, rid, sizeof rid)); STREQ(rid, "deadbeef-2"); }
+  { // the longest payload there can be still fits the queue slot with an identity (40 character bin id, 22 character time, big numbers)
+    ReadingIdentity ids; ids.begin(0xffffffffu); for (int i = 0; i < 100; i++) ids.commit(0);
+    ids.seq[0] = 4294967294u;                                               // last numbers of a 32 bit counter
+    char rid[24]; CHECK(ids.peek(0, rid, sizeof rid)); STREQ(rid, "ffffffff-4294967295");
+    Calibration c = calibrated(1000.0f); Reading r = good(); r.weightKg = 999.99f;
+    std::string longBin(40, 'A'); char payload[PAYLOAD_MAX];
+    CHECK(buildPayload(payload, sizeof payload, longBin.c_str(), r, c, "2026-12-20T10:15:30.123Z", rid));
+    CHECK(strlen(payload) < PAYLOAD_MAX - 1); }
 
   if (failures == 0) std::printf("test_dual_core: all checks passed\n");
   else std::printf("test_dual_core: %d FAILED\n", failures);

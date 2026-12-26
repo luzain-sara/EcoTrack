@@ -679,3 +679,80 @@ git commit -m "Record final acceptance stabilization and harden verification har
 ```
 
 Actual checks: git diff --cached --check exits 2 solely for required unified-patch context whitespace; the nonpatch source/document check exits 0. Unified-patch artifacts require their single-space blank context lines; retain valid patch syntax. Review any whitespace findings by file rather than stripping required context. The agent has not executed the commit. **STOP here for the operator to create and confirm this checkpoint.** Only afterward may the exact Member 1 no-commit merge begin; a separate manual intermediate commit must precede the exact Member 3 merge. Final combined-branch acceptance still must be rerun. No merge, commit, push, hosted access or firmware action occurred in this checkpoint review.
+
+
+## Phase 6D.2A - controlled Member 1 integration - 2026-12-26
+
+**PASS WITH ACCEPTED LIMITATIONS; first merge prepared, staged and UNCOMMITTED. STOP for the operator's manual intermediate merge commit.** This section supersedes the preceding checkpoint's next-step instructions only. Earlier findings, evidence, corrective artifacts and limitations remain preserved. Member 3 has NOT been merged. This is local acceptance of the intermediate Member 1 tree, not hosted or final three-member acceptance.
+
+### Exact merge and recovery state
+
+- Branch: `feature/truck-dispatch`.
+- HEAD remains `d31cbb7306d4a572ea6f14e7a3b777723a6ce584` (operator-created documentation/harness checkpoint).
+- MERGE_HEAD: `b83fc55e6623372a4f547b1aad03cc7b856ab7da`, exact authorized Member 1; no newer branch tip was substituted.
+- New pre-merge recovery: `recovery/pre-member1-b83fc55-d31cbb7-20261226` at `d31cbb7306d4a572ea6f14e7a3b777723a6ce584`.
+- Original recovery remains `recovery/pre-final-integration-58db937-20261224` at `58db93788edf94ba71f8b20af0606bc3ca8548ff`.
+- Deferred Member 3: `637a455810aea74bfc34463c22d5b0b0c6e71e93`. The exact incoming checkpoints are independent; no second merge was attempted.
+
+Preflight confirmed the correct branch, exact d31cbb7 HEAD, clean tracked tree and absent MERGE_HEAD before creating the additional recovery and running `git merge --no-commit --no-ff b83fc55e6623372a4f547b1aad03cc7b856ab7da`. Merge exit 1 represented one content conflict, not a test failure. The only conflict was `supabase/tests/package.json`: resolved individually to the duplicate-free union of both sides' 17 SQL test entries. All other package metadata/dependencies match both inputs. The optional proposal entry is preserved but explicitly excluded from numbered-migration execution. The frontend package auto-merge preserves all prior test entries and adds the incoming browser command. No blanket ours/theirs resolution was used.
+
+### Corrective hunk ledger
+
+The committed original artifacts remain unchanged. Only appropriate test/infrastructure hunks were applied to the actual intermediate tree; no new production correction was made.
+
+| Disposition | Artifact and exact target | Result |
+|---|---|---|
+| Applied | `final-637a455-b83fc55-compatibility.patch`: `backend/tests/test_fleet_member3_contract.py` | Stateful approval/assignment and explicit lifecycle through arrival/completion; premature-completion control retained. |
+| Applied | Same patch: `backend/tests/test_fleet_member3_engine_bridge.py` | Actual scoped production GET, explicit fleet transitions, completed-assignment row, unconditional completion assertion; no permissive legacy fallback. |
+| Applied | Same patch: `backend/tests/test_fleet_phase6c_integration.py` | Explicit rearm fixture and meaningful durable hold checks: PENDING_SEND, zero attempts, no adoption, follow_up_checks incremented. |
+| Applied | `migration011-permission.corrected.patch`: `supabase/tests/realpg/check_011_populated.mjs` | Restricted-role identity checked; exact SQLSTATE 42501 required; own assertion/unrelated error cannot pass; rows unchanged; service_role SELECT/UPDATE work; both negative controls retained. Matches committed corrected inspection copy. |
+| Applied, present files only | `final-acceptance-stabilization.patch`: `backend/tests/test_verification_lookup.py`, `frontend/tests/browser/run.mjs` | Verified TLS fixture and event-synchronized DNS retain original deadlines/assertions plus unscaled 3/10 policy; browser failure evidence survives copy/cleanup failure. |
+| Already present | d31cbb7 verification scripts, helper, safety and redirected identity tests | Preserved, not reapplied or overwritten. |
+| Already present in b83fc55 | Original seven stale-completion and four contradiction regressions; shared authoritative parsing and bounded lookup production changes | The two regression sources match the committed corrective artifacts unchanged. Shared production changes arrived through exact Member 1; this does not constitute merging Member 3. |
+| Deferred until second merge | Stabilization hunks for `backend/tests/realpg/test_rate_limit_concurrency.py` and `frontend/tests/browser/member3/e2e.mjs` | Both targets absent in this intermediate tree. No files were fabricated, no expectations weakened and no skip/xfail introduced. Reinspect/apply after the separately controlled Member 3 merge. |
+| Manual adaptation | SQL package union; Phase 6C patch line endings | Original compatibility patch's Phase 6C CRLF context did not match the retained LF file. Only an ignored patch copy was normalized to LF; check/application then passed with identical semantic hunks. First two compatibility targets used the original patch. |
+
+The six corrected target files match accepted scratch sources after line-ending normalization. Existing migrations 001-010 and all Member 2 `backend/app/fleet/` Python files remain identical in content to d31cbb7. Incoming migration 011 is exact b83fc55. All staged changes to other application/frontend production and hardware files are exact incoming b83fc55 content; there are no additional locally invented business-logic changes. Original artifacts, including the teammate patch, stronger compatibility patch and permission correction, remain preserved in the checkpoint.
+
+### Actual intermediate verification
+
+Tests used a credential-free mirror of all 369 tracked working-tree files, copied after conflict resolution and corrections, under ignored `venv/member1-d31cbb7-b83fc55-20261226/tree/`. A retained SHA-256 manifest checks those executable sources against the real working tree; only the three appended Member 2 documents subsequently differ. Dependencies were reused through local junctions and the previously approved isolated psycopg installation; nothing new was installed. Python test sockets reject non-loopback destinations. Browser uses real local FastAPI/frontend with in-memory database, stubbed auth/Supabase and loopback-only headless Edge. No hosted verification script was executed.
+
+| Check actually run | Result | Process exit |
+|---|---|---|
+| Complete available backend, `run_tests.py -q -rs` (retained XML/log rerun) | **2,099 passed, 24 skipped**, zero failures/errors; same counts in both complete runs | 0 |
+| Focused original 7+4, lifecycle/real-route bridge, Phase 6C, harness/identity, callbacks and recovery set | **208 passed**, no skips | 0 |
+| Premature immediate-COLLECTED fixture mutation, mirror only | Target regression **failed as required** (COLLECTED vs ASSIGNED); original bytes restored and manifest rechecked | 1 expected; control wrapper 0 |
+| Numbered-migration SQL, exact union minus optional proposal suite, `node --test-concurrency=1 --liftoff-only --test ...` | **617 passed**, zero failures/skips | 0 |
+| Frontend `npm run test` | **272 passed**, zero failures/skips; Node webstorage disabled for SSR test compatibility | 0 |
+| Frontend lint, all JS/JSX/MJS enumerated with `--no-ignore` | Clean | 0 |
+| Configured frontend `npm run build` | Built with placeholder public configuration; existing >500 kB chunk warning | 0 |
+| Member 1 `node tests/browser/run.mjs member1` | **19/19**; shutdown/stale-data and persistent alert checks included | 0 |
+| Corrected `node check_011_populated.mjs`, private PostgreSQL 17.12 | **12 checks passed**, including successful-forbidden-UPDATE and unrelated-22012 negative controls; populated rows/lifecycle and service_role checks passed | 0 |
+| Member 1 `node run.mjs -- --deselect=...` real PostgreSQL 17.12 | **6 passed, 2 deselected**, zero failures; proposal disabled | 0 |
+| Migration 010 identity/concurrency on private PostgreSQL 16.16, full chain through 011 | **10 scenarios, 9 observed lock waits**, all capacity checks empty; private cluster stopped | 0 |
+| 010 `--mutate-unlocked-assistance` negative control on a fresh private cluster | Actual PostgreSQL deadlock detected; private cluster stopped | 1 expected; control wrapper 0 |
+| Staged source whitespace check excluding patch artifacts | Clean | 0 |
+| Full staged `git diff --cached --check` | Only required blank context lines in unchanged incoming `docs/proposals/combined_merge_member2_tests.patch`; preserved rather than corrupting patch | 1, reviewed non-source artifact warning |
+
+The 24 backend skips are inherited: eight opt-in real-PostgreSQL tests (six executed separately; two optional-proposal cases remain out of scope), eight legacy/additive assignment-status/truck-identity variants, and eight compiler-dependent firmware-output cases. No new skip or relaxed assertion was added. The two deliberately excluded real-PostgreSQL node IDs are `tests/realpg/test_ingest_concurrency.py::test_identical_retries_with_a_reading_id_are_stored_exactly_once` and `tests/realpg/test_ingest_concurrency.py::test_two_bins_with_the_same_id_string_never_collide_under_load`. The optional unnumbered reading-identity proposal was not applied. The SQL proposal suite's 28 tests were not counted. Missing Member 3 browser, rate-limit PostgreSQL and frontend session cases are deferred, not passed or skipped as acceptance substitutes. Intermediate counts need not equal the accepted final composition's 2,364 backend / 291 frontend / 11 PostgreSQL counts.
+
+Local reproducibility: from the repository root, run `venv/Scripts/python.exe venv/member1-d31cbb7-b83fc55-20261226/run_tests.py -q -rs`; the focused command supplies `tests/test_stale_completion_reproduction.py tests/test_p0_authoritative_contradictions_review.py tests/test_fleet_member3_contract.py tests/test_fleet_member3_engine_bridge.py tests/test_fleet_phase6c_integration.py tests/test_fleet_verification_safety.py tests/test_fleet_smart_bin_identity.py tests/test_fleet_callbacks.py tests/test_fleet_phase6b_recovery.py`. `run_node.py` accepts `frontend`, `lint`, `build`, `sql`, `member1`, `permission`, `realpg` and records exact child commands/exits. `m2_checks.py` runs the positive and unlocked-assistance negative, extending only the in-memory harness chain to 011. `compatibility_negative.py` restores its test-only mutation in finally. Evidence is local/ignored, not a tracked fixture or credential: `backend-confirmed.log`, `backend-confirmed.xml`, `backend-confirmed-exit.json`, mode execution logs, `stabilization/runs/*/{result.json,output.log}`, `m2-positive.log`, `m2-negative.log`, `compatibility-negative.log`, `tested-manifest.json`, `correction-ledger.json`, `final-audit.json` in that run directory.
+
+### Remaining limitations and exact stopping point
+
+No unexpected intermediate functionality failure or new material security/data-integrity/lifecycle defect was found. Previously accepted limitations remain: refused-callback metadata diagnostic unresolved (not rerun or represented as passing here; Member 3 follow-up before live approval), exactly synchronized rate-limit over-refusal, synchronous TLS preparation outside the asynchronous deadline, unverified hosted database/callback timing, optional proposal exclusion, firmware compiler skips and pending physical hardware validation. Local green checks do not authorize hosted migrations, fixtures, scheduler/callback activity or integration URL enablement.
+
+The full local environment file remains byte-for-byte unchanged: CALLBACK_TIMEOUT_SECONDS=20 and all four integration URLs disabled. All nine earlier ignored verification journals remain unchanged and outside staging. No credentials were printed, regenerated, copied into the mirror or staged. No dependency lock, numbered migration, existing corrective artifact, remote branch, normal service or unrelated file was changed beyond the authorized incoming merge. No commit, push, hosted access, firmware flashing or second merge occurred.
+
+Final staging comprises **106 intended paths**: 103 incoming/resolution/corrective paths plus appended `docs/member2/FINAL_INTEGRATION_REPORT.md`, `docs/member2/IMPLEMENTATION_PLAN.md` and `docs/member2/INTEGRATION_HANDOFF.md`. Unresolved conflicts: zero. Unstaged tracked changes: zero. Untracked nonignored paths: zero. Existing ignored environments, scratch evidence and preserved journals remain outside Git. The 28 d31cbb7 checkpoint paths are retained unchanged except these three documents, whose earlier bytes remain intact. Staged-secret scan against actual configured key/token/password values found no matches; the complete staged path/diff review found only intended merge content, the six reviewed test/harness targets, the one SQL package resolution and the three report appends.
+
+Operator-only next step after reviewing the staged merge (not executed):
+
+```powershell
+git status
+git diff --cached --stat
+git commit -m "Merge Member 1 b83fc55 with reviewed integration safety tests"
+```
+
+**STOPPED with MERGE_HEAD b83fc55 and HEAD d31cbb7.** Wait for the operator's manual intermediate commit. Do not start the separately controlled Member 3 merge in this task. After that checkpoint and explicit continuation, merge only exact 637a455, reinspect the deferred stabilization hunks and overlaps, then repeat the full final-tree matrix and preserve all documented live-enablement gates.

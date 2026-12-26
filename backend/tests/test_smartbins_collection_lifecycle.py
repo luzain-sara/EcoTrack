@@ -3,7 +3,7 @@ approval, assignment, reassignment, progress, completion, cancellation, partial 
 import pytest
 
 from app.smartbins import clock, dispatcher
-from tests.bins_fakes import ADMIN, api, bdb, bin_row, tick  # noqa: F401  (fixtures)
+from tests.bins_fakes import ADMIN, api, auto_rearm, bdb, bin_row, tick  # noqa: F401  (fixtures)
 from tests.bins_fleet_fake import cycle, enabled, fleet, push, refusal, rows, run, timeout, unit, unreachable, upstream_failure  # noqa: F401
 
 API = "/api/smart-bins"
@@ -42,7 +42,8 @@ def test_a_request_is_followed_from_recommendation_to_collection(live):
     done = cycle(live)
     assert done["state"] == "COLLECTED" and done["closed_at"] is not None and done["collected_at"] is not None and done["next_poll_at"] is None
     view = live.api.get(f"{API}/IND-001/collection", headers=ADMIN).json()
-    assert view["current"] is None and view["history"][0]["stage"] == "COLLECTED"
+    assert view["current"]["stage"] == "COLLECTED" and view["current"]["rearm"]["held"] is True        # waits for an official to confirm no leftover work
+    assert view["history"] == []
 
 
 def test_only_get_requests_for_the_stored_request_id_are_made_while_polling(live):
@@ -156,7 +157,7 @@ def test_a_request_cancelled_in_the_fleet_closes_the_cycle_without_a_new_automat
 
 
 # ================================================================ repeat cycles
-def test_a_bin_that_is_emptied_and_fills_again_gets_a_second_request_with_its_own_identity(live):
+def test_a_bin_that_is_emptied_and_fills_again_gets_a_second_request_with_its_own_identity(live, auto_rearm):
     live.fleet.assign("DR-5001", "TR-001")
     live.fleet.collect("DR-5001")
     push(live, weight=1.0)                                                                        # emptied BEFORE the poller noticed the collection
@@ -189,7 +190,7 @@ def test_a_partial_collection_leaves_the_bin_unarmed_until_it_is_seen_empty(live
         push(live, weight=weight)
     assert len(rows(live)) == 1 and cycle(live)["rearmed_at"] is None
     shown = live.api.get(f"{API}/IND-001/collection", headers=ADMIN).json()
-    assert shown["current"] is None and shown["history"][0]["leftover_status"] == "NOT_VISIBLE_TO_THIS_KEY"
+    assert shown["current"]["leftover_status"] == "NONE" and shown["current"]["rearm"]["held"] is True        # the fleet reported 0 open / 0 cancelled follow-ups
 
 
 def test_a_leftover_request_created_by_a_driver_is_not_visible_to_this_key_so_the_bin_must_read_empty_first(live, enabled):

@@ -49,6 +49,12 @@ def flow(client, sdb, monkeypatch):
                                                     "truck": {"truck_id": "TR-002"}, "assignment": {"id": str(uuid.uuid4()), "reserved_kg": 180}})
             response = client.post(f"/api/dispatch/requests/{request_id}/approve", json=body or None, headers=key(M3_KEY))
             assert response.status_code == 200, response.text
+            created[0]["status"] = "ASSIGNED"  # scripted approval must update the authoritative read model too
+            return response.json()
+
+        def get_status(self, request_id):                                               # her real GET route, as their HttpDispatchClient reads it
+            response = client.get(f"/api/dispatch/requests/{request_id}", headers=key(M3_KEY))
+            assert response.status_code == 200, response.text
             return response.json()
 
     app.dependency_overrides[get_dispatch_client] = lambda: Bridge()
@@ -116,6 +122,7 @@ def test_our_sender_against_their_real_callback_route(client, sdb, flow):
 
     # 2. after their approval the same state is accepted (200) and acknowledged by compare-and-clear
     assert client.post(f"/api/complaints/{cid}/dispatch/approve", headers=auth("admin")).status_code == 200
+    row["status"] = "IN_PROGRESS"  # driver has started; approval alone never completes the request
     second = deliver_pending(sdb, send, cfg, ignore_backoff=True)
     assert (second["delivered"], second["retry"]) == (1, 0)
     ack = [p for n, p in sdb.calls if n == "fleet_ack_callback"][-1]
@@ -123,7 +130,9 @@ def test_our_sender_against_their_real_callback_route(client, sdb, flow):
     assert client.get(f"/api/complaints/{cid}", headers=auth("asha")).json()["status"] == "IN_PROGRESS"
 
     # 3. COLLECTED resolves the complaint with OUR fixed template as the citizen-visible note
-    row.update(callback_pending="COLLECTED", callback_attempts=0)
+    row.update(status="COLLECTED", callback_pending="COLLECTED", callback_attempts=0)
+    sdb.rows("fleet_assignments").append({"id": "done-a", "request_id": row["id"], "truck_id": "t-TR-002", "status": "COMPLETED",
+                                          "reserved_kg": 180, "assigned_at": "2026-12-20T09:00:00+00:00"})
     third = deliver_pending(sdb, send, cfg, ignore_backoff=True)
     assert third["delivered"] == 1
     body = client.get(f"/api/complaints/{cid}", headers=auth("asha")).json()

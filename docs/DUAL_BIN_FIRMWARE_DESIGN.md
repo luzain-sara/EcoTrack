@@ -1,6 +1,6 @@
 # Two bins on one ESP32: feasibility and design (NOT built, NOT decided)
 
-**Status: APPROVED by Luzain and WRITTEN (not compiled, not tested on hardware).** The team approved building the two-bin variant (relayed by Rachana, 2026-12-20). It lives in the **separate folder**
+**Status: APPROVED by Luzain and WRITTEN, COMPILED 2026-12-20 (arduino-cli 1.6.1, esp32:esp32 4.0.0, HX711 0.7.0), NOT flashed or tested on hardware.** The team approved building the two-bin variant (relayed by Rachana, 2026-12-20). It lives in the **separate folder**
 `hardware/esp32_dual_bin/`. **One bin remains the default configuration**, and the single-bin firmware in `hardware/esp32_sensor_test/` is **unchanged** (a test pins its files byte for byte), so a rollback is just flashing the old sketch.
 The sections below are the original design; section 13 records what was built and where it differs. Nothing here was compiled, wired, measured or run on a board; GPIO suitability is argued from the ESP32 DevKit V1 pin roles and must be checked on the real board and its datasheet.
 
@@ -218,8 +218,8 @@ Hosted and hardware tests of any of this are **not done**; see [HOSTED_VERIFICAT
 ## 13. Implementation (2026-12-20) and differences from the design
 
 Files: `esp32_dual_bin.ino` (setup, loop, serial commands, hardware access), `dual_core.h` (decisions with no Arduino calls, host-testable), `telemetry.h` (optional Wi-Fi/HTTP, per-bin queues), `config.h`, `secrets.example.h`, `bin_math.h` (an identical copy of the single-bin header,
-checked by a test, so the folder is self-contained for the Arduino IDE). Host unit test: `hardware/tests/test_dual_core.cpp` (**written, not run**). Backend contract tests: `backend/tests/test_smartbins_dual_firmware.py` (run, pass; they read the sources and drive the real backend code with a Python mirror of the rules).
-**Compilation: PENDING** (no Arduino tooling on the machine that wrote it); exact commands are in [HARDWARE_SETUP.md](HARDWARE_SETUP.md) section 12.6.
+checked by a test, so the folder is self-contained for the Arduino IDE). Host unit test: `hardware/tests/test_dual_core.cpp` (**run, passes**; since 2026-12-23 it also guards the uptime-above-2^31 telemetry stall that it found, and a 400-step outage timeline). Backend contract tests: `backend/tests/test_smartbins_dual_firmware.py` (run, pass; they read the sources and drive the real backend code with a Python mirror of the rules) and `test_smartbins_firmware_emitted.py` (compiles the real payload builder and posts its output to the real routes).
+**Compilation: DONE** (re-run 2026-12-23: default, telemetry dry-run and two live-send variants, arduino-cli 1.6.1 / esp32:esp32 4.0.0 / HX711 0.7.0, no warnings; sizes in [HARDWARE_SETUP.md](HARDWARE_SETUP.md) section 12.1). **Not flashed, not run on a board.**
 
 Decisions F1 to F8 (section 12): F1 two bins: **yes**; F2 new folder: **yes**; F3 second id `IND-002` (placeholder in `config.h`, coordinates to be given); F4 any mix of 5 and 10 kg, set per bin; F5 pins GPIO 27, 34, 35, 16 for bin B (a compile-time check refuses duplicates, strapping, flash and serial pins and an input-only pin used as an output);
 F6 accepted; F7 5 V HC-SR04 with one divider per ECHO; F8 telemetry **off and dry-run by default**.

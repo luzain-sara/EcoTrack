@@ -28,9 +28,16 @@ few whitelisted numbers. Raw upstream text of a 5xx, headers, URLs and keys neve
 Every call we make is safe to repeat: create is idempotent on (source, source_id), approve of the
 same truck replays, cancel replays. That is why a connection failure is retried once
 automatically, and why "uncertain" outcomes are resolved by simply doing the action again.
+
+One exception: the status read that verifies a collection callback (get_status_for_verification).
+Member 2 is waiting on that callback and retries it herself, so the read is ONE attempt with a
+hard overall deadline and no retry here.
 """
+import asyncio
 import logging
 import re
+import time
+from datetime import datetime
 from urllib.parse import quote
 
 import httpx
@@ -44,6 +51,15 @@ BUSINESS, NETWORK, TIMEOUT, UPSTREAM, AUTH, CONTRACT = (
 
 _CODE = re.compile(r"^[A-Z][A-Z0-9_]{2,59}$")
 _SAFE_EXTRA_KEYS = {"available_kg", "required_kg", "current_version", "status", "max_actual_kg"}
+# Member 2's finalized SMART_BIN answers (migration 010 contract, docs/member2/MIGRATION_010_CONTRACT_EXAMPLES.json) carry these in `extra`:
+#   FOLLOW_UP_OPEN         {reason: OPEN_FOLLOW_UP | CHAIN_TOO_DEEP | CHAIN_MALFORMED, open_follow_ups?}
+#   ACTIVE_REQUEST_EXISTS  {request_id, status, reference}
+#   REFERENCE_AMBIGUOUS    {matches}
+# Each is kept only in its strict shape (a code-shaped word, a non-negative integer, a DR-<n> id, a short cleaned string); anything else is dropped,
+# so an unexpected value can neither crash the caller nor reach an official. Member 1's sender reads `reason` to tell a temporary hold from a
+# condition that needs an investigation.
+_SAFE_COUNT_KEYS = {"open_follow_ups", "matches"}
+_REQUEST_ID = re.compile(r"^DR-[0-9]{1,12}$")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
 
 # Codes whose meaning is "the recommendation we hold can no longer be used".
@@ -169,6 +185,14 @@ def _safe_extra(extra) -> dict:
             reasons = clean_reasons(value)
             if reasons:
                 out["reasons"] = reasons
+        elif key == "reason" and isinstance(value, str) and _CODE.match(value):            # FOLLOW_UP_OPEN: which kind of hold
+            out["reason"] = value
+        elif key in _SAFE_COUNT_KEYS and isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 1_000_000:
+            out[key] = value
+        elif key == "request_id" and isinstance(value, str) and _REQUEST_ID.match(value):   # ACTIVE_REQUEST_EXISTS: the other cycle's request
+            out["request_id"] = value
+        elif key == "reference" and isinstance(value, str) and value.strip():
+            out["reference"] = clean_text(value, 64)
     return out
 
 
@@ -292,38 +316,112 @@ ASSIGNMENT_STATUSES = frozenset({"ASSIGNED", "ACCEPTED", "EN_ROUTE", "ARRIVED", 
 UNDERWAY_ASSIGNMENT_STATUSES = frozenset({"EN_ROUTE", "ARRIVED"})
 # The request has no active truck and is waiting for a (new) recommendation / approval.
 AWAITING_REQUEST_STATUSES = frozenset({"OPEN", "PENDING_APPROVAL", "NO_TRUCK_AVAILABLE"})
-_TRUCK_CODE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+# Used with fullmatch only: `$` would also accept a trailing newline. Never trimmed or case-folded: a code that needs repair is not a code.
+_TRUCK_CODE = re.compile(r"[A-Z0-9][A-Z0-9-]{1,19}")                                     # their fleet_trucks.truck_code check
+_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}(:?[0-9]{2})?)")
 
 
 def _enum(value, allowed) -> str | None:
     return value if isinstance(value, str) and value in allowed else None
 
 
+def _is_assignment_status(value) -> bool:
+    return isinstance(value, str) and value in ASSIGNMENT_STATUSES
+
+
+def _is_truck_code(value) -> bool:
+    return isinstance(value, str) and _TRUCK_CODE.fullmatch(value) is not None
+
+
+def _is_timestamp(value) -> bool:
+    """An ISO 8601 date-time with an offset (their `cancelled_at` is a timestamptz)."""
+    if not isinstance(value, str) or not _TIMESTAMP.fullmatch(value):
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:                      # well shaped but not a real moment (month 13 ...)
+        return False
+    return True
+
+
+def _read_fleet_fields(body: dict) -> tuple[dict, list[str]]:
+    """(assignment_status / truck_id / cancelled_at, names of the fields that are malformed or contradict each other).
+
+    The assignment can be told twice: flat (`assignment_status`, `truck_id`: what Member 2 sends) and nested (`assignment.status`,
+    `assignment.truck_id`: the older documented shape). A field is read from whichever is PRESENT. A present value must be valid or null
+    (null = never assigned), and when both are present they must be identical. An invalid or contradicted field is None: a flat value is never
+    repaired by the nested one, nor the reverse. An absent field is simply unknown.
+    """
+    bad: list[str] = []
+    nested = body.get("assignment")
+    if nested is not None and not isinstance(nested, dict):
+        bad.append("assignment")
+    out = {}
+    for field, nested_field, valid in (("assignment_status", "status", _is_assignment_status), ("truck_id", "truck_id", _is_truck_code)):
+        told = [body[field]] if field in body else []
+        if isinstance(nested, dict) and nested_field in nested:
+            told.append(nested[nested_field])
+        elif "assignment" in body and nested is None and told and told[0] is not None:
+            told.append(None)                               # "there is no assignment" beside a flat value
+        sound = all(value is None or valid(value) for value in told) and all(value == told[0] for value in told)
+        if not sound:
+            bad.append(field)
+        out[field] = told[0] if told and sound else None
+    cancelled_at = body.get("cancelled_at")
+    if cancelled_at is not None and not _is_timestamp(cancelled_at):
+        bad.append("cancelled_at")
+        cancelled_at = None
+    out["cancelled_at"] = cancelled_at
+    return out, bad
+
+
+def fleet_record_problems(body) -> list[str]:
+    """What is wrong with a status answer that would be used as PROOF. Empty = every field present is well formed and consistent (absent
+    fields are not a problem here; the completion rule requires the ones it needs). Never raises."""
+    return _read_fleet_fields(body)[1] if isinstance(body, dict) else ["body"]
+
+
 def interpret_fleet_status(body) -> dict:
     """Reduce Member 2's GET /requests/{id} answer to the few facts we act on. Never raises.
 
-    Reads the additive fields (`assignment_status`, `truck_id`, `cancelled_at`, top level) and falls back to the
-    nested `assignment` object, and finally to the request `status` alone (what Member 2's pushed code
-    returns today; Member 2's SQL sets the request to IN_PROGRESS when the driver goes en route). Values
-    outside the documented sets are dropped, so a surprise from upstream can neither crash us nor reach an
-    official.
+    Reads the additive fields (`assignment_status`, `truck_id`, `cancelled_at`, top level), or the nested `assignment` object where the flat
+    ones are absent, and otherwise the request `status` alone (Member 2's code before Phase 6A; their SQL sets the request to IN_PROGRESS
+    when the driver goes en route). Malformed or contradictory values are dropped (see _read_fleet_fields), so a surprise from upstream can
+    neither crash us nor reach an official. A caller that treats the answer as proof must ALSO check fleet_record_problems: a dropped
+    value looks the same as an absent one here.
     """
     body = body if isinstance(body, dict) else {}
-    nested = body.get("assignment") if isinstance(body.get("assignment"), dict) else {}
+    fields = _read_fleet_fields(body)[0]
     request_status = _enum(body.get("status"), REQUEST_STATUSES)
-    assignment_status = _enum(body.get("assignment_status"), ASSIGNMENT_STATUSES) or _enum(nested.get("status"), ASSIGNMENT_STATUSES)
-    truck = body.get("truck_id") if body.get("truck_id") is not None else nested.get("truck_id")
-    truck = truck if isinstance(truck, str) and _TRUCK_CODE.match(truck) else None
-    cancelled_at = body.get("cancelled_at")
-    cancelled_at = cancelled_at[:40] if isinstance(cancelled_at, str) and cancelled_at.strip() else None
+    assignment_status = fields["assignment_status"]
     return {
         "request_status": request_status,
         "assignment_status": assignment_status,
-        "truck_id": truck,
-        "cancelled_at": cancelled_at,
+        "truck_id": fields["truck_id"],
+        "cancelled_at": fields["cancelled_at"],
         "underway": assignment_status in UNDERWAY_ASSIGNMENT_STATUSES or request_status == "IN_PROGRESS",
         "awaiting": request_status in AWAITING_REQUEST_STATUSES,
     }
+
+
+def _count(value) -> int | None:
+    """A non-negative whole number, or None. A bool, a string, a float, a negative or an absurd number is NOT a count."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 1_000_000 else None
+
+
+def interpret_follow_ups(body) -> dict:
+    """The finalized follow-up counts of Member 2's GET /requests/{id} (docs/member2/API_CONTRACT.md section 18-19): how many descendants
+    of this request (leftover / driver-assistance requests, any depth) are still open and how many an official cancelled.
+
+      open       descendants not yet COLLECTED / CANCELLED: waste is still owed or on its way
+      cancelled  descendants an official CANCELLED: that waste will not be collected by the fleet
+      known      True only when BOTH numbers are present and valid. A missing or malformed number is never read as 0: a caller that needs
+                 to know "nothing is left" must refuse to act when `known` is False.
+
+    Counts only: no child id or detail is ever exposed by the fleet service, and none is read here. Never raises."""
+    body = body if isinstance(body, dict) else {}
+    opened, cancelled = _count(body.get("open_follow_ups")), _count(body.get("cancelled_follow_ups"))
+    return {"open": opened, "cancelled": cancelled, "known": opened is not None and cancelled is not None}
 
 
 def interpret_fleet_identity(body) -> dict:
@@ -367,6 +465,10 @@ class MockDispatchClient:
 
 class HttpDispatchClient:
     is_mock = False
+    # Callback verification only (get_status_for_verification). Connect applies to the TCP connect and again to a TLS handshake; the
+    # deadline covers everything from name lookup to the last byte of the body.
+    verification_connect_timeout = 3.0
+    verification_deadline = 10.0
 
     def __init__(self, base_url: str, api_key: str, *, timeout: float = 15, http: httpx.Client | None = None):
         self.base_url = base_url.rstrip("/")
@@ -380,10 +482,13 @@ class HttpDispatchClient:
         with httpx.Client() as client:
             return client.request(method, url, json=json, headers=self.headers, timeout=self.timeout)
 
-    def _call(self, method: str, path: str, json: dict | None = None, *, write: bool = True) -> dict:
+    def _require_key(self) -> None:
         if not self.headers:
             # never send an unauthenticated call; Member 2 would answer 401 anyway
             raise DispatchError(AUTH, "DISPATCH_AUTH_ERROR", _FAILURE_MESSAGES[AUTH][1], retryable=False)
+
+    def _call(self, method: str, path: str, json: dict | None = None, *, write: bool = True) -> dict:
+        self._require_key()
         url = f"{self.base_url}{path}"
         response = None
         for attempt in (1, 2):
@@ -401,7 +506,9 @@ class HttpDispatchClient:
             except httpx.HTTPError as error:        # dropped mid-flight, protocol errors ...
                 log.warning("dispatch %s %s: transport failure (%s)", method, _log_path(path), type(error).__name__)
                 raise _failure(NETWORK, write=write, sent=True) from None
+        return self._answer(method, path, response, write=write)
 
+    def _answer(self, method: str, path: str, response: httpx.Response, *, write: bool) -> dict:
         body = None
         try:
             body = response.json()
@@ -436,6 +543,48 @@ class HttpDispatchClient:
 
     def get_status(self, request_id: str) -> dict:
         return self._call("GET", f"/api/dispatch/requests/{quote(request_id, safe='')}", write=False)
+
+    # -- the read that verifies a collection callback ---------------------
+    async def _get_within_deadline(self, url: str) -> httpx.Response:
+        async def get():
+            timeout = httpx.Timeout(self.verification_deadline, connect=self.verification_connect_timeout)
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                return await client.get(url, headers=self.headers)
+        return await asyncio.wait_for(get(), self.verification_deadline)     # cancels the request, whatever stage it is in
+
+    def get_status_for_verification(self, request_id: str) -> dict:
+        """get_status for a callback delivery: ONE attempt, no retry, and a real overall deadline (httpx's own timeouts restart on every
+        chunk received, so a slow answer could outlast them). Any failure is a DispatchError, so nothing is applied. Sync callers only."""
+        self._require_key()
+        path = f"/api/dispatch/requests/{quote(request_id, safe='')}"
+        url = f"{self.base_url}{path}"
+        loop = None
+        started = time.monotonic()
+        try:
+            if self._http is not None:       # an injected client (tests) owns its own timeouts
+                response = self._http.request("GET", url, headers=self.headers)
+            else:
+                # our own loop, not asyncio.run: closing it does not wait for a name lookup that is still blocked in a thread
+                loop = asyncio.new_event_loop()
+                response = loop.run_until_complete(self._get_within_deadline(url))
+                if time.monotonic() - started > self.verification_deadline:
+                    raise TimeoutError
+        except (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException) as error:
+            log.warning("dispatch verification read %s: timed out (%s)", _log_path(path), type(error).__name__)
+            raise _failure(TIMEOUT, write=False) from None
+        except httpx.HTTPError as error:
+            log.warning("dispatch verification read %s: transport failure (%s)", _log_path(path), type(error).__name__)
+            raise _failure(NETWORK, write=False) from None
+        finally:
+            if loop is not None:
+                loop.close()
+        return self._answer("GET", path, response, write=False)
+
+
+def read_for_verification(dispatcher, request_id: str) -> dict:
+    """The status read of a callback delivery: the bounded one where the client has it (a test double or the sample client has only get_status)."""
+    read = getattr(dispatcher, "get_status_for_verification", None) or dispatcher.get_status
+    return read(request_id)
 
 
 def _log_path(path: str) -> str:

@@ -258,3 +258,74 @@ def test_the_mock_client_supports_the_whole_contract():
     assert mock.approve("MOCK-R", truck_id="MOCK-TRK-01", recommendation_version=1)["status"] == "APPROVED"
     assert mock.cancel("MOCK-R", "r")["status"] == "CANCELLED"
     assert mock.get_status("MOCK-R")["request_id"] == "MOCK-R"
+
+
+# ================================================================ Member 2's FINALIZED migration-010 contract (checkpoint 58db937)
+# tests/fixtures/member2_migration_010_contract_examples.json is a byte-for-byte copy of docs/member2/MIGRATION_010_CONTRACT_EXAMPLES.json
+# at commit 58db93788edf94ba71f8b20af0606bc3ca8548ff (her 15 captured examples). The HTTP answers below are replayed through the real client.
+import hashlib
+from pathlib import Path
+
+FIXTURE = Path(__file__).parent / "fixtures" / "member2_migration_010_contract_examples.json"
+FIXTURE_SHA256 = "3da71ac24c65ea2ebdfcf5def5be80ac502931e758bb8b94a367455e2e5103c4"
+EXAMPLES = {example["name"]: example for example in json.loads(FIXTURE.read_text(encoding="utf-8"))}
+BUSINESS_409 = ["OPEN_FOLLOW_UP", "CHAIN_TOO_DEEP", "CHAIN_MALFORMED", "ACTIVE_REQUEST_EXISTS", "REFERENCE_AMBIGUOUS"]
+
+
+def test_the_contract_examples_are_her_exact_file_and_all_fifteen_are_there():
+    # the hash is of her file as committed (LF); a checkout that converts line endings must not fail the pin
+    assert hashlib.sha256(FIXTURE.read_bytes().replace(b"\r\n", b"\n")).hexdigest() == FIXTURE_SHA256
+    assert len(EXAMPLES) == 15 and set(BUSINESS_409) <= set(EXAMPLES)
+
+
+@pytest.mark.parametrize("name", BUSINESS_409)
+def test_every_finalized_409_keeps_its_code_and_its_extra_fields_through_the_real_client(name):
+    example = EXAMPLES[name]
+    error = failure_of(lambda: client_for(reply(example["http_status"], example["response"])).request_recommendation(example["payload"]))
+    assert (error.kind, error.code, error.upstream_status, error.uncertain) == (BUSINESS, example["response"]["code"], 409, False)
+    assert error.extra == example["response"]["extra"]                    # reason / open_follow_ups / request_id / status / reference / matches, exactly
+
+
+@pytest.mark.parametrize("name", [n for n, e in EXAMPLES.items() if e["http_status"] == 422])
+def test_every_finalized_422_validation_answer_is_a_contract_error_not_a_business_one(name):
+    example = EXAMPLES[name]
+    assert isinstance(example["response"]["detail"], list) and "code" not in example["response"]
+    error = failure_of(lambda: client_for(reply(422, example["response"])).request_recommendation(example["payload"]))
+    assert (error.kind, error.code, error.retryable) == (CONTRACT, "DISPATCH_CONTRACT_ERROR", False)
+    assert error.extra == {}                                               # none of the validation input is copied to an official
+
+
+@pytest.mark.parametrize("name", ["historical_COLLECTED", "historical_CANCELLED"])
+def test_a_finalized_historical_replay_is_a_normal_answer_for_the_original_request(name):
+    example = EXAMPLES[name]
+    answer = client_for(reply(200, example["response"])).request_recommendation(example["payload"])
+    assert answer["request_id"] == "DR-5001" and answer["is_new"] is False and answer["status"] == name.split("_")[1]
+
+
+def test_the_parent_counts_example_reads_as_one_open_and_one_cancelled_leftover():
+    from app.services.dispatch import interpret_follow_ups
+    left = interpret_follow_ups(EXAMPLES["parent_counts"]["response"])
+    assert (left["open"], left["cancelled"], left["known"]) == (1, 1, True)
+
+
+@pytest.mark.parametrize("extra, kept", [
+    ({"reason": "OPEN_FOLLOW_UP", "open_follow_ups": 2}, {"reason": "OPEN_FOLLOW_UP", "open_follow_ups": 2}),
+    ({"reason": "open follow up"}, {}),                                    # not code-shaped
+    ({"reason": 3}, {}),
+    ({"reason": "A" * 80}, {}),
+    ({"open_follow_ups": "2"}, {}),
+    ({"open_follow_ups": True}, {}),
+    ({"open_follow_ups": -1}, {}),
+    ({"open_follow_ups": 2.5}, {}),
+    ({"matches": 2}, {"matches": 2}),
+    ({"matches": "2"}, {}),
+    ({"request_id": "DR-5001"}, {"request_id": "DR-5001"}),
+    ({"request_id": "DR-5001; drop table"}, {}),
+    ({"request_id": "5001"}, {}),
+    ({"reference": "IND-001-C1"}, {"reference": "IND-001-C1"}),
+    ({"reference": ""}, {}),
+    ({"something_new": "x", "reason": "CHAIN_TOO_DEEP"}, {"reason": "CHAIN_TOO_DEEP"}),     # an unknown key is dropped, the known one kept
+])
+def test_unexpected_or_malformed_extra_values_are_dropped_not_passed_on(extra, kept):
+    error = failure_of(lambda: client_for(reply(409, {"detail": "x", "code": "FOLLOW_UP_OPEN", "extra": extra})).request_recommendation({"source_id": "x"}))
+    assert error.kind == BUSINESS and error.code == "FOLLOW_UP_OPEN" and error.extra == kept

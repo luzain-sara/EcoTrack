@@ -1,6 +1,6 @@
 // telemetry.h (DUAL BIN) - OPTIONAL Wi-Fi + HTTP sender, compiled only when ENABLE_TELEMETRY is 1 in config.h.
 // STATUS: written against the Member 1 backend contract (POST /api/telemetry/readings, header X-Device-Key; docs/SMART_BIN_BACKEND.md).
-// NOT compiled and NOT run on a real board. It is NOT connected to anything until you do these on purpose:
+// Compiled with ENABLE_TELEMETRY 1 and TELEMETRY_DRY_RUN 1 (placeholder secrets), but NOT run on a real board. It is NOT connected to anything until you do these on purpose:
 //   * put YOUR backend's URL and TWO device keys (one issued for bin A, one for bin B) in secrets.h (see secrets.example.h);
 //   * with TELEMETRY_DRY_RUN = 1 (default) it prints what it WOULD send and never calls the HTTP client;
 //   * it refuses to send to a placeholder URL, with a placeholder or shared key, with something that looks like a Supabase/JWT key,
@@ -95,7 +95,7 @@ static void submit(int bin, const char* payload) {
   queue_[bin].push(payload, millis());
 }
 
-static uint8_t pending(int bin) { return (uint8_t)queue_[bin].count; }
+__attribute__((unused)) static uint8_t pending(int bin) { return (uint8_t)queue_[bin].count; }
 
 static void reportOutcome(int bin, dualbin::SendOutcome outcome, int code) {
   switch (outcome) {
@@ -132,11 +132,7 @@ static void tick() {
   }
 
   // Pick the next bin (round robin) that has something to send and is allowed to try now.
-  int bin = -1;
-  for (int k = 0; k < NUM_BINS; k++) {
-    const int candidate = (nextBin_ + k) % NUM_BINS;
-    if (queue_[candidate].mayTrySend(now)) { bin = candidate; break; }
-  }
+  const int bin = dualbin::pickBinToSend(queue_, NUM_BINS, nextBin_, now);
   if (bin < 0) return;
   nextBin_ = (bin + 1) % NUM_BINS;
   dualbin::PayloadQueue& q = queue_[bin];
@@ -150,7 +146,7 @@ static void tick() {
   if (why) {
     static uint32_t lastWarn[NUM_BINS] = {0, 0};
     if (lastWarn[bin] == 0 || now - lastWarn[bin] > 60000) { Serial.printf("Telemetry bin %s: not sending (%s)\n", nameFor(bin), why); lastWarn[bin] = now; }
-    q.nextSendMs = now + 5000;                     // look again later; do not spin
+    q.deferSend(now, 5000);                       // look again later; do not spin (wrap-safe)
     return;
   }
   if (WiFi.status() != WL_CONNECTED) return;      // keep the queue; retry after reconnecting

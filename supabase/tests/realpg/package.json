@@ -1,0 +1,11 @@
+{
+  "name": "ecotrack-realpg-tests",
+  "private": true,
+  "description": "Opt-in: runs the backend's concurrency tests against a REAL, throwaway PostgreSQL started on this machine (never Supabase).",
+  "type": "module",
+  "scripts": { "test": "node run.mjs" },
+  "dependencies": {
+    "embedded-postgres": "17.12.0-beta.19",
+    "pg": "^8.23.1"
+  }
+}

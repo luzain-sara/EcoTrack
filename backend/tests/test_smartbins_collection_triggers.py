@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.smartbins import clock, cycles
-from tests.bins_fakes import ADMIN, alerts_of, api, bdb, bin_row, issue_key, reading, register_bin, send, tick  # noqa: F401  (fixtures)
+from tests.bins_fakes import ADMIN, alerts_of, api, auto_rearm, bdb, bin_row, issue_key, reading, register_bin, send, tick  # noqa: F401  (fixtures)
 
 CYCLES = "smart_bin_collection_cycles"
 
@@ -262,7 +262,7 @@ def test_a_bin_with_no_capacity_still_collects_on_the_fill_level_and_says_why_we
 
 
 # ================================================================ re-arm hysteresis and repeat cycles
-def test_after_a_collection_a_new_cycle_needs_the_bin_to_be_seen_below_70_percent_first(unit):
+def test_after_a_collection_a_new_cycle_needs_the_bin_to_be_seen_below_70_percent_first(unit, auto_rearm):
     push(unit, weight=9.5)
     close(unit, "COLLECTED")
     for weight in (9.5, 9.9, 8.0, 7.0):                                                            # full again, or between 70 % and 90 %: never re-armed
@@ -323,7 +323,7 @@ def test_a_refill_while_the_request_is_still_open_changes_nothing(unit):
     assert len(rows(unit)) == 1 and rows(unit)[0]["payload"] == before["payload"] and rows(unit)[0]["state"] == "PENDING_SEND"
 
 
-def test_two_readings_that_disagree_on_being_empty_do_not_rearm(unit):
+def test_two_readings_that_disagree_on_being_empty_do_not_rearm(unit, auto_rearm):
     push(unit, weight=9.5, fill=95)
     close(unit, "COLLECTED")
     push(unit, weight=1.0, fill=95)                                                                 # the load cell says empty, the ultrasonic says full
