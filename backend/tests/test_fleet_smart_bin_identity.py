@@ -4,6 +4,8 @@ The SQL itself runs on the real migrations in supabase/tests/fleet_smart_bin_010
 answers that file proves, and the REAL route, key scoping, error serialisation and recommendation logic are exercised.
 Contract for the sender (Member 1): see docs/member2/API_CONTRACT.md section 18."""
 import re
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -144,7 +146,10 @@ def test_the_concurrency_script_never_reports_a_pass_when_a_listing_fails_and_st
     monkeypatch.setattr(module, "call", call)
     monkeypatch.setattr(module, "race", lambda base, key, jobs: [(201, {"request_id": "DR-9", "is_new": True})] * len(jobs))
     monkeypatch.setenv("FLEET_MEMBER1_KEY", "k-not-printed")
-    assert module.main(["--base-url", "https://example.invalid", "--i-understand-this-writes-fixtures"]) == 1
+    # The script journals its fixtures beside its own parent folder: keep this simulated run out of the repository.
+    with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2] / "venv") as journal:
+        monkeypatch.setattr(module, "__file__", str(Path(journal) / "scripts" / "tool.py"))
+        assert module.main(["--base-url", "https://example.invalid", "--i-understand-this-writes-fixtures"]) == 1
     out = capsys.readouterr().out
     assert "FAIL the run completed" in out and "FAIL cleanup" in out and "NO VIOLATION" not in out
     assert [c for c in calls if c[0] == "GET"], "the cleanup still tried to read every fixture bin"

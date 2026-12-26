@@ -193,4 +193,4 @@ try {
 const relevant = consoleErrors.filter((m) => !/tile\.openstreetmap|ERR_INTERNET|ERR_NAME_NOT_RESOLVED|Failed to load resource/.test(m))
 check('no JavaScript errors in the console', relevant.length === 0, relevant.slice(0, 3).join(' | '))
 console.log(`TOTAL ${results.length} checks, ${results.filter((r) => !r[1]).length} failed`)
-ws.close(); process.exit(0)
+ws.close(); process.exit(results.some((result) => !result[1]) ? 1 : 0)

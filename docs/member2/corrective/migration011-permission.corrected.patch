@@ -1,0 +1,92 @@
+diff --git a/supabase/tests/realpg/check_011_populated.mjs b/supabase/tests/realpg/check_011_populated.mjs
+index dc097a2ddb042eb6ec3bfd612a16e42d658355ab..7e1de3cb2dfbc994bc983b1abaa112e2b5b5cef5 100644
+--- a/supabase/tests/realpg/check_011_populated.mjs
++++ b/supabase/tests/realpg/check_011_populated.mjs
+@@ -39,6 +39,14 @@
+   await c.query('begin')
+   try { await c.query(sql, params) } catch (e) { await c.query('rollback'); assert.match(e.message, pattern, e.message); return }
+   await c.query('rollback'); assert.fail(`was accepted: ${sql.slice(0, 90)}`)
++}
++
++// Unexpected success and unrelated SQL errors must escape as failures, never accepted by message text.
++async function requirePermissionDenied(c, sql, params = []) {
++  await assert.rejects(() => c.query(sql, params), (error) => {
++    assert.equal(error.code, '42501', `expected permission denial, received ${error.code}`)
++    return true
++  })
+ }
+ 
+ async function populated(database, first) {
+@@ -120,19 +128,62 @@
+     await rejects(c, `update public.smart_bin_collection_cycles set closed_at=null where id=$1`, [ids.completed], /closed collection cycle/)
+     await rejects(c, `update public.smart_bin_collection_cycles set payload='{}'::jsonb where id=$1`, [ids.completed], /frozen/)
+   })
+-  await check('restricted permissions: anon and authenticated are really refused (SET ROLE), service_role works', async () => {
++  await check('restricted roles: exact 42501, protected rows unchanged; service_role SELECT and UPDATE work', async () => {
++    const before = await snapshot(c)
++    const target = ids.active_legacy_official
++    const update = `update public.smart_bin_collection_cycles set last_polled_at='2099-01-01T00:00:00Z' where id=$1 returning id`
+     for (const role of ['anon', 'authenticated']) {
+-      await c.query('begin'); await c.query(`set local role ${role}`)
+-      await c.query('savepoint s'); try { await c.query('select count(*) from public.smart_bin_collection_cycles'); const n = (await c.query('select count(*)::int n from public.smart_bin_collection_cycles')).rows[0].n; assert.equal(n, 0, `${role} can read rows`) } catch (e) { assert.match(e.message, /permission denied/) }
+-      await c.query('rollback to savepoint s')
+-      await c.query('savepoint s'); try { await c.query(`update public.smart_bin_collection_cycles set follow_up_checks = 9`); assert.fail(`${role} could update`) } catch (e) { assert.match(e.message, /permission denied|violates|update/i) }
+-      await c.query('rollback');
++      await c.query('begin')
++      let failure
++      try {
++        await c.query(`set local role ${role}`)
++        assert.equal((await c.query('select current_user AS role')).rows[0].role, role)
++        await c.query('savepoint denied_select')
++        await requirePermissionDenied(c, 'select count(*) from public.smart_bin_collection_cycles')
++        await c.query('rollback to savepoint denied_select')
++        await requirePermissionDenied(c, update, [target])
++      } catch (error) { failure = error } finally { await c.query('rollback') }
++      assert.deepEqual(await snapshot(c), before)
++      if (failure) throw failure
+       for (const fn of ['smart_bin_cycle_guard', 'smart_bin_cycle_official_insert_guard'])
+-        assert.equal((await c.query(`select has_function_privilege('${role}', 'public.${fn}()', 'execute') ok`)).rows[0].ok, false, `${role} ${fn}`)
++        assert.equal((await c.query(`select has_function_privilege('${role}', 'public.${fn}()', 'execute') ok`)).rows[0].ok, false)
+     }
+-    await c.query('begin'); await c.query('set local role service_role')
+-    assert.ok((await c.query('select count(*)::int n from public.smart_bin_collection_cycles')).rows[0].n >= 8)
+-    await c.query('rollback')
++    await c.query('begin')
++    try {
++      await c.query('set local role service_role')
++      assert.equal((await c.query('select current_user AS role')).rows[0].role, 'service_role')
++      assert.ok((await c.query('select count(*)::int n from public.smart_bin_collection_cycles')).rows[0].n >= 8)
++      const changed = await c.query(update, [target])
++      assert.equal(changed.rowCount, 1)
++      assert.equal(changed.rows[0].id, target)
++    } finally { await c.query('rollback') }
++    assert.deepEqual(await snapshot(c), before)
++  })
++  await check('NEGATIVE CONTROL: intentionally permitted restricted-role UPDATE is detected, then rolled back', async () => {
++    const before = await snapshot(c)
++    await c.query('begin')
++    try {
++      await c.query('grant select, update on public.smart_bin_collection_cycles to anon')
++      // Test-only fault injection: make the granted UPDATE reach the actual protected row.
++      await c.query('alter table public.smart_bin_collection_cycles disable row level security')
++      await c.query('set local role anon')
++      assert.equal((await c.query('select current_user AS role')).rows[0].role, 'anon')
++      await assert.rejects(() => requirePermissionDenied(c,
++        `update public.smart_bin_collection_cycles set last_polled_at='2099-01-01T00:00:00Z' where id=$1 returning id`, [ids.active_legacy_official]),
++        (error) => error.code === 'ERR_ASSERTION' && /Missing expected rejection/.test(error.message))
++      assert.equal(new Date((await c.query('select last_polled_at from public.smart_bin_collection_cycles where id=$1', [ids.active_legacy_official])).rows[0].last_polled_at).getUTCFullYear(), 2099)
++    } finally { await c.query('rollback') }
++    assert.deepEqual(await snapshot(c), before)
++  })
++  await check('NEGATIVE CONTROL: unrelated division-by-zero SQLSTATE 22012 cannot pass as 42501', async () => {
++    const before = await snapshot(c)
++    await c.query('begin')
++    try {
++      await c.query('set local role authenticated')
++      await assert.rejects(() => requirePermissionDenied(c, 'select 1/0'),
++        (error) => error.code === 'ERR_ASSERTION' && error.actual === '22012' && error.expected === '42501')
++    } finally { await c.query('rollback') }
++    assert.deepEqual(await snapshot(c), before)
+   })
+   await check('re-executing 011 twice changes nothing and leaves one of each trigger', async () => {
+     const first = await snapshot(c)

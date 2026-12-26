@@ -41,6 +41,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.verification_safety import save_manifest
 
 N = 8
 
@@ -92,10 +96,17 @@ def race(base: str, key: str, jobs: list) -> list:
 
 
 def all_requests(base: str, key: str, bin_id: str) -> list[dict]:
-    status, body = call(base, key, "GET", f"/api/dispatch/requests?source=SMART_BIN&source_id={bin_id}&limit=100")
-    if status != 200 or not isinstance(body, list):
-        raise ListFailed(f"listing the requests of {bin_id} answered {status}")
-    return body
+    rows, offset = [], 0
+    for _ in range(1000):
+        query = urllib.parse.urlencode({"source": "SMART_BIN", "source_id": bin_id, "limit": 100, "offset": offset})
+        status, body = call(base, key, "GET", "/api/dispatch/requests?" + query)
+        if status != 200 or not isinstance(body, list) or any(not isinstance(r, dict) or not r.get("request_id") for r in body):
+            raise ListFailed("fixture listing failed or was malformed")
+        if not body:
+            return rows
+        rows += body
+        offset += len(body)
+    raise ListFailed("fixture listing exceeded pagination bound")
 
 
 def live_requests(base: str, key: str, bin_id: str) -> list[dict]:
@@ -104,6 +115,8 @@ def live_requests(base: str, key: str, bin_id: str) -> list[dict]:
 
 def base_url_problem(base: str) -> str | None:
     parts = urllib.parse.urlsplit(base)
+    if parts.username or parts.password or parts.query or parts.fragment or parts.path not in ("", "/"):
+        return "base URL must not contain credentials, path, query or fragment"
     if parts.scheme == "https" and parts.hostname:
         return None
     if parts.scheme == "http" and parts.hostname in ("localhost", "127.0.0.1", "::1"):
@@ -128,31 +141,42 @@ def main(argv: list[str]) -> int:
         return 2
     n = args.callers
     print(f"target: {base}   fixtures: ZZ-C010-*   callers per race: {n}")
-    tag, failures = secrets.token_hex(3), []
+    tag, failures = secrets.token_hex(12), []
     bins = [f"ZZ-C010-{tag}-{suffix}" for suffix in "abcde"]
+    manifest = Path(__file__).resolve().parents[1] / f".env.verification-c010-{tag}.local"
+    save_manifest(manifest, {"bins": bins, "cleanup_complete": False})
 
     def check(name: str, ok: bool, detail: str = "") -> None:
-        print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"  [{detail}]"))
+        # Response fragments can contain arbitrary upstream data; emit labels only.
+        print(("PASS " if ok else "FAIL ") + name)
         if not ok:
             failures.append(name)
 
+    namespace_owned = False
     try:
+        for bin_id in bins:
+            if all_requests(base, key, bin_id):
+                raise ListFailed("fixture namespace already exists; no ownership claimed")
+        namespace_owned = True
         run_scenarios(base, key, tag, n, check)
-    except (ListFailed, urllib.error.URLError, OSError) as error:           # a vacuous verdict is worse than none
-        check("the run completed without a transport / listing error", False, f"{type(error).__name__}: {error}")
+    except Exception as error:
+        check("the run completed without a transport / listing error", False, type(error).__name__)
     finally:
         # cleanup ALWAYS runs: cancel what is still live (rows stay as history; nothing is deleted)
         leftovers, unreadable = [], []
-        for bin_id in bins:
+        for bin_id in bins if namespace_owned else []:
             try:
                 for item in live_requests(base, key, bin_id):
-                    call(base, key, "POST", f"/api/dispatch/requests/{item['request_id']}/cancel", {"reason": "m2_010 cleanup"})
+                    status, body = call(base, key, "POST", f"/api/dispatch/requests/{item['request_id']}/cancel", {"reason": "m2_010 cleanup"})
+                    check("cleanup cancellation accepted", status == 200 and body.get("status") == "CANCELLED")
                 leftovers += live_requests(base, key, bin_id)
-            except (ListFailed, urllib.error.URLError, OSError):
+            except Exception:
                 unreadable.append(bin_id)
-        check("cleanup: every fixture bin was read and no live fixture is left", not leftovers and not unreadable,
+        check("cleanup: every fixture bin was read and no live fixture is left", namespace_owned and not leftovers and not unreadable,
               f"live={len(leftovers)} unreadable={unreadable}")
-    print("fixtures written: bins ZZ-C010-%s-a|b|c|d|e (all cancelled; rows are not deleted)" % tag)
+        save_manifest(manifest, {"bins": bins, "cleanup_complete": namespace_owned and not leftovers and not unreadable,
+                                 "failed_checks": failures})
+    print("fixture history retained; cleanup result is recorded in the local manifest")
     print("RESULT:", "FAILED %d" % len(failures) if failures else "NO VIOLATION OBSERVED (see HOW TO READ A PASS)")
     return 1 if failures else 0
 
@@ -209,12 +233,23 @@ def run_scenarios(base: str, key: str, tag: str, n: int, check) -> None:
     b4 = f"ZZ-C010-{tag}-d"
     status, first = call(base, key, "POST", "/api/dispatch/requests", payload(b4, 1))
     rid4 = first.get("request_id")
-    if rid4:
+    check("S4 setup: first cycle created", status == 201 and bool(rid4), str(status))
+    if status == 201 and rid4:
         results = race(base, key, [("POST", f"/api/dispatch/requests/{rid4}/cancel", {"reason": "m2_010 race"}), ("POST", "/api/dispatch/requests", payload(b4, 2))])
+        cs, cancelled = results[0]
+        ns, created = results[1]
+        check("S4 cancel response", cs == 200 and cancelled.get("request_id") == rid4 and cancelled.get("status") == "CANCELLED")
+        check("S4 create response", (ns == 201 and created.get("is_new") is True and created.get("request_id") not in (None, rid4))
+              or (ns == 409 and created.get("code") == "ACTIVE_REQUEST_EXISTS" and (created.get("extra") or {}).get("request_id") == rid4))
+        rs, retry = call(base, key, "POST", "/api/dispatch/requests", payload(b4, 2))
+        check("S4 next cycle eventually exists", rs in (200, 201) and retry.get("request_id") not in (None, rid4)
+              and retry.get("status") not in (None, "CANCELLED", "COLLECTED"))
         live = live_requests(base, key, b4)
         old = next((r for r in all_requests(base, key, b4) if r.get("request_id") == rid4), {})
         check("S4 never two live requests", len(live) <= 1, str(len(live)))
         check("S4 the cancelled request was not reopened", old.get("status") == "CANCELLED", str(old.get("status")))
+        check("S4 exactly one live next-cycle identity", len(live) == 1 and live[0].get("request_id") == retry.get("request_id")
+              and live[0].get("reference") == f"{b4}-C2")
     else:
         check("S4 setup: first cycle created", False, str(status))
 

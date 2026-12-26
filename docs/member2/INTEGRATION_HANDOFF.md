@@ -2,6 +2,10 @@
 
 **Current status (2026-12-23): Member 2 implemented and locally verified; active merge remains uncommitted; newer teammate checkpoints reviewed only.** Historical proposal sections are retained below. Current API examples: [MIGRATION_010_CONTRACT_EXAMPLES.json](MIGRATION_010_CONTRACT_EXAMPLES.json). Current blockers/evidence: [CONTINUATION_REPORT_2026-12-23.md](CONTINUATION_REPORT_2026-12-23.md).
 
+## Coordinated checkpoint review (2026-12-24): BLOCKED before merge
+
+Reviewed exact Member 1 f2665f216064bfdca10a8929705588b33ac14bf5 and Member 3 19cd6a489162c96f009dfc62832f8886bca2fd06. Original four blocker fixes appear implemented from source review, including legacy-compatible 011; runtime confirmation is NOT RUN. Stop findings in [FINAL_INTEGRATION_REPORT.md](FINAL_INTEGRATION_REPORT.md): unsafe supplied test-double lifecycle, false-positive real-PostgreSQL permission assertion, and separate existing stale-completion limitation for Member 3. Nothing merged/applied; HEAD remains 58db937. Both inputs are independent and need a manual intermediate checkpoint for sequential merges. Historical findings below remain dated context, not claims about the new checkpoints.
+
 ## Latest checkpoint compatibility (read-only review, 2026-12-23)
 
 Fetched tips exactly match Member 1 `cbdbdf9` and Member 3 `81fb855`; neither was merged. Member 1 now matches exact normalized cycle reference and bin, freezes explicit measured weight, retains identity after lease expiry, and accepts terminal historical replay. Remaining owner corrections: preserve `extra.reason` in Member 3's shared HTTP client, hold only OPEN_FOLLOW_UP, escalate CHAIN_TOO_DEEP/MALFORMED; reject multiple matching historical rows instead of adopting the first; paginate recovery past 100; handle ACTIVE_REQUEST_EXISTS through exact-identity reconciliation without adopting its competing ID. Parent counts remain unused by their re-arm workflow; manual officer confirmation is still the demo safeguard.
@@ -306,3 +310,23 @@ Both additive, RLS on with no policies, backend-only grants (with and without au
   6. **Accept historical replays (verify, probably no code change):** a `200` whose `status` is `COLLECTED` or `CANCELLED` (`is_new:false`) is the cycle's OWN request. `send_one` already adopts any 2xx carrying a DR id and `_adopted_changes` schedules an immediate poll that closes the cycle; add a test for it (collected => the request's `collected_at`; cancelled => the cancelled-cycle rule). Never treat it as an error or create again.
 * **Member 3 (`backend/app/services/dispatch.py`):** (a) the shared client classifies unknown 409 codes as non-retryable (`RETRYABLE_BUSINESS = {TRY_AGAIN, CONFLICT}`); (b) **`_SAFE_EXTRA_KEYS` (line 46) is `{available_kg, required_kg, current_version, status, max_actual_kg}` and `_safe_extra` drops every other key**, so `extra.reason`, `extra.request_id`, `extra.reference` and `extra.open_follow_ups` never reach Member 1's `DispatchError.extra`: the corrections above (#3, #4) are **unimplementable through the shared client until `reason`, `request_id`, `reference` and `open_follow_ups` are added to the safe keys** (short text/number values only; or Member 1 reads the raw response). Retry classification (retryable for `OPEN_FOLLOW_UP`, non-retryable for the two chain reasons) is then decided by whoever owns the dispatcher branch from #3/#4. Nothing else changes for complaints (their reopen, `REQUEST_ALREADY_COLLECTED` and callback behaviour are untouched by 010).
 * **Stale statements in Member 1's own documents (not edited by Member 2):** `docs/HARDWARE_INTEGRATION.md` (weight "must be 1–2000", "left out") and `docs/SMART_BIN_DISPATCH_PROPOSAL.md` ("omits it and takes the category default of 120 kg") describe an optional weight; the bins key now requires it.
+
+
+## Exact checkpoint verification - 2026-12-26
+
+Exact M3 637a455 and M1 b83fc55 parsing fixes passed our unchanged 7+4 regressions; focused safety/compatibility/harness/callback set204 passed. Conditional merge remains BLOCKED: full backend2354 passed/29 skipped/4 shortened timing failures, Member3 browser36/37, realPG10 passed/3 failed with proposal disabled (two proposal dependencies; one inconclusive negative control). Member1 browser19/19, numbered SQL617, frontend291/lint/build, M2 PostgreSQL01010 scenarios/9 waits and corrected01112 checks passed. No working-branch merge/commit/push. Local ignored CALLBACK_TIMEOUT_SECONDS=20 is the only authorized configuration change; all URLs remain disabled. Prior artifacts/harness/recovery preserved. See FINAL_INTEGRATION_REPORT.md for exact hashes, new compatibility patch, metadata limitation, test logs and required manual checkpoint boundaries.
+
+## Member 3 follow-ups from the 2026-12-26 acceptance stabilization
+
+No Member 3 code was edited. Details and measurements: FINAL_INTEGRATION_REPORT.md, "Final acceptance stabilization".
+
+1. A refused contradictory completion callback still refreshes `assigned_truck_id` and writes an internal note (before live approval).
+2. `exceeded_after_insert`: under exactly simultaneous submissions every request withdraws itself (0 of 12 stored, limit 3).
+3. The verification lookup builds a TLS context per call (about 1 s on the test host); build it once and pass `verify=`.
+
+Test-only corrections to apply after the Member 3 merge: `corrective/final-acceptance-stabilization.patch`.
+
+
+## Manual checkpoint review - 2026-12-26
+
+Accepted stabilization handoff inspected. Focused harness/identity89 and original7+4/policy12 passed; both actual local Edge profile cleanup paths passed. All9 stale owned mocked C010 journals retained/ignored. 28 reviewed paths prepared for explicit staging; full list and manual commit command in FINAL_INTEGRATION_REPORT.md. No merge started. Wait for the operator to create and confirm the documentation/harness checkpoint before Member1; retain the separate manual intermediate boundary before Member3. No hosted approval is implied.

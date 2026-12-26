@@ -2,6 +2,10 @@
 
 All commands from the repository root `EcoTrack/`. Nothing here touches a shared or production database.
 
+## Coordinated integration stop (2026-12-24)
+
+Exact inputs f2665f2 / 19cd6a4 were reviewed but NOT merged. See [FINAL_INTEGRATION_REPORT.md](FINAL_INTEGRATION_REPORT.md): supplied test patch fabricates COLLECTED after approval, and incoming realpg/check_011_populated permission assertion can accept its own failure. Do not apply that patch verbatim or rely on its 10/10 privilege verdict. Both checkpoint ancestry checks show independent branches, so sequential no-commit integration needs an operator's intermediate commit. Recovery: recovery/pre-final-integration-58db937-20261224. No hosted action is authorized by these notes. The reviewed revised 011 supports legacy OFFICIAL rows without backfill; the prior readiness report's zero-OFFICIAL condition describes the older draft.
+
 ## Migration 010 private PostgreSQL verification (verified 2026-12-23)
 
 An installed PostgreSQL 16.16 binary set is available on this machine. The following creates its own temporary cluster bound only to 127.0.0.1 on an ephemeral port, applies the actual 001–010 chain (no seed), runs backend-role RPCs through independent psql connections, stops the cluster and removes its temporary files. It never connects to the existing PostgreSQL service or reads .env. Windows may require execution outside the process sandbox because pg_ctl creates a restricted token. It changes no system service.

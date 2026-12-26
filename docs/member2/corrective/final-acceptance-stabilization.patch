@@ -1,0 +1,387 @@
+diff --git a/backend/tests/realpg/test_rate_limit_concurrency.py b/backend/tests/realpg/test_rate_limit_concurrency.py
+index 0003f7d67b6af2d649b0da3ae3e6782f19eb13a6..eca55db5080bef0bd14c1fd5340fb3e5dd359adb 100644
+--- a/backend/tests/realpg/test_rate_limit_concurrency.py
++++ b/backend/tests/realpg/test_rate_limit_concurrency.py
+@@ -3,6 +3,8 @@
+ STUBBED here, on purpose: Supabase Auth (a token -> user table; the users and profiles are real rows) and Supabase Storage (an in-memory bucket).
+ REAL here: the routers, the rate-limit code and every statement on the database."""
+ import threading
++import os
++import time
+ import uuid
+ from types import SimpleNamespace
+ 
+@@ -106,32 +108,134 @@ def check_consistency(db, results, table, column, history_table, history_fk, who
+     return created
+ 
+ 
++class CountInsertRace:
++    """Test-adapter coordination only: every early count finishes before any insert;
++    every insert commits before any recount. SQL and production routes stay real."""
++    def __init__(self, portal, monkeypatch):
++        self.portal, self.patch = portal, monkeypatch.context()
++        self.lock, self.local = threading.Lock(), threading.local()
++        self.counts, self.inserts, self.recounts, self.errors = [], [], [], []
++        self.committed = None
++        self.first = threading.Barrier(THREADS)
++        self.second = threading.Barrier(THREADS, action=self.capture_committed)
++        self.fault = os.environ.get("ECOTRACK_TEST_RACE_FAULT", "")
++        assert self.fault in ("", "transport", "sql", "setup")
++        self.injected = False
++
++    def capture_committed(self):
++        self.committed = self.portal.pg.scalar("select count(*) from public.complaints")
++        assert self.committed == THREADS, self.committed
++
++    def __enter__(self):
++        from tests.realpg.pg_adapter import PgQuery
++        patch = self.patch.__enter__()
++        original = PgQuery.execute
++        def execute(query):
++            if query.db is not self.portal.pg or query.table_name != "complaints":
++                return original(query)
++            counted = query.action == "select" and query.count == "exact"
++            early = counted and not getattr(self.local, "counted", False)
++            inserted = query.action == "insert"
++            try:
++                if inserted or (early and self.fault == "setup"):
++                    with self.lock:
++                        inject = bool(self.fault) and not self.injected
++                        if inject:
++                            self.injected = True
++                    if inject:
++                        if self.fault == "sql":
++                            self.portal.pg.execute("select 1 / 0")
++                        elif self.fault == "transport":
++                            raise ConnectionError("injected transport failure")
++                        else:
++                            raise RuntimeError("injected setup failure")
++                if counted and not early:
++                    with self.lock:
++                        self.recounts.append(time.monotonic())
++                started = time.monotonic()
++                result = original(query)
++                if early:
++                    self.local.counted = True
++                    with self.lock:
++                        self.counts.append((query.db.connection().info.backend_pid, result.count, time.monotonic()))
++                    self.first.wait(timeout=10)
++                elif inserted:
++                    with self.lock:
++                        self.inserts.append((started, time.monotonic()))
++                    self.second.wait(timeout=10)
++                return result
++            except BaseException as error:
++                with self.lock:
++                    state = getattr(error, "sqlstate", None)
++                    self.errors.append(type(error).__name__ + (":" + state if state else ""))
++                self.first.abort()
++                self.second.abort()
++                raise
++        patch.setattr(PgQuery, "execute", execute)
++        return self
++
++    def __exit__(self, *args):
++        self.first.abort()
++        self.second.abort()
++        return self.patch.__exit__(*args)
++
++    def assert_overlap(self, *, corrected):
++        assert not self.errors, f"race coordination errors (never defect evidence): {self.errors}"
++        assert len(self.counts) == len(self.inserts) == THREADS
++        assert len({pid for pid, _, _ in self.counts}) == THREADS, "sessions did not overlap"
++        assert all(count == 0 for _, count, _ in self.counts)
++        assert max(ended for _, _, ended in self.counts) <= min(started for started, _ in self.inserts)
++        assert self.committed == THREADS, "not all inserts were visible together"
++        if corrected:
++            assert len(self.recounts) == THREADS
++            assert min(self.recounts) >= max(ended for _, ended in self.inserts)
++        else:
++            assert not self.recounts
++
++
+ def test_control__without_the_recount_a_burst_stores_more_than_the_limit(portal, monkeypatch, capsys):
+     """The old behaviour on a real database. If this ever stops exceeding the limit the control proves nothing (and the tests below need rethinking)."""
+     monkeypatch.setattr(rate_limit, "exceeded_after_insert", lambda *a, **k: False)
+     seen = []
+     for _ in range(ROUNDS):
+         portal.execute("truncate public.complaints restart identity cascade")
+-        burst("/api/complaints", COMPLAINT, "asha", "image")
++        portal.files.clear()
++        with CountInsertRace(portal, monkeypatch) as race:
++            results = burst("/api/complaints", COMPLAINT, "asha", "image")
++        race.assert_overlap(corrected=False)
++        assert results == [201] * THREADS, f"unrelated request failure: {results}"
++        created = check_consistency(portal, results, "complaints", "citizen_id", "complaint_history", "complaint_id")
++        assert created == THREADS and len(portal.files) == created
+         seen.append(stored(portal, "complaints", "citizen_id", "asha"))
+     most = max(seen)
+     with capsys.disabled():
+         print(f"\n[measured] CONTROL (old behaviour): limit={LIMIT}, {THREADS} simultaneous requests: stored per round = {seen}")
++        print(f"[coordinated] {ROUNDS} rounds: {THREADS} distinct PostgreSQL sessions counted zero before inserts; all {THREADS} inserts committed together")
+     assert most > LIMIT, f"never exceeded the limit of {LIMIT} (most stored: {most}); the race did not happen"
+ 
+ 
+-def test_complaints_never_exceed_the_limit_and_every_acknowledged_one_is_complete(portal, capsys):
+-    counts = []
+-    for _ in range(ROUNDS):
+-        portal.execute("truncate public.complaints restart identity cascade")
+-        portal.files.clear()
+-        results = burst("/api/complaints", COMPLAINT, "asha", "image")
+-        created = check_consistency(portal, results, "complaints", "citizen_id", "complaint_history", "complaint_id")
+-        assert created <= LIMIT, f"{created} complaints stored with a limit of {LIMIT}"
+-        assert len(portal.files) == created, "a refused submission left its photo behind (or an accepted one lost it)"
+-        counts.append(created)
++def test_complaints_never_exceed_the_limit_and_every_acknowledged_one_is_complete(portal, capsys, monkeypatch):
++    measured = {}
++    # Natural scheduling first (the original coverage), then the forced worst-case interleaving used by the negative control.
++    for schedule in ("natural", "coordinated"):
++        counts = measured[schedule] = []
++        for _ in range(ROUNDS):
++            portal.pg.close()        # one connection per worker thread stays open: release them, or two sets of rounds exceed max_connections
++            portal.execute("truncate public.complaints restart identity cascade")
++            portal.files.clear()
++            if schedule == "coordinated":
++                with CountInsertRace(portal, monkeypatch) as race:
++                    results = burst("/api/complaints", COMPLAINT, "asha", "image")
++                race.assert_overlap(corrected=True)
++            else:
++                results = burst("/api/complaints", COMPLAINT, "asha", "image")
++            created = check_consistency(portal, results, "complaints", "citizen_id", "complaint_history", "complaint_id")
++            assert created <= LIMIT, f"{created} complaints stored with a limit of {LIMIT} ({schedule})"
++            assert len(portal.files) == created, "a refused submission left its photo behind (or an accepted one lost it)"
++            counts.append(created)
+     with capsys.disabled():
+-        print(f"\n[measured] complaints: limit={LIMIT}, {THREADS} simultaneous requests, {ROUNDS} rounds: stored per round = {counts} (never above the limit)")
++        for schedule, counts in measured.items():
++            print(f"\n[measured] complaints ({schedule}): limit={LIMIT}, {THREADS} simultaneous requests, {ROUNDS} rounds: stored per round = {counts} (never above the limit)")
+ 
+ 
+ def test_incident_reports_never_exceed_the_limit_and_every_acknowledged_one_is_complete(portal, capsys):
+diff --git a/backend/tests/test_verification_lookup.py b/backend/tests/test_verification_lookup.py
+index 5b877381f0a9d6cc1262311e1774f58891ad9130..4b95a40bdbbf313e5d204e584374ca111c53ebf6 100644
+--- a/backend/tests/test_verification_lookup.py
++++ b/backend/tests/test_verification_lookup.py
+@@ -5,6 +5,7 @@ delivery, 3 s to connect, a hard 10 s overall, shown here against real local soc
+ """
+ import json
+ import socket
++import ssl
+ import threading
+ import time
+ 
+@@ -98,6 +99,33 @@ def test_parser_keeps_sound_values_and_names_the_bad_fields():
+ 
+ 
+ # ---------------------------------------------------------------- the bounded lookup
++@pytest.fixture(scope="module")
++def network_tls_context():
++    # Same verified SSL configuration as HTTPX. Prepare it outside the deliberately
++    # sub-second network tests; Windows certificate loading is synchronous work.
++    from httpx._config import create_ssl_context
++    started = time.monotonic()
++    context = create_ssl_context()
++    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
++    return context, time.monotonic() - started
++
++
++@pytest.fixture
++def prepared_network_tls(monkeypatch, network_tls_context, record_property):
++    context, elapsed = network_tls_context
++    record_property("tls_preparation_seconds", elapsed)
++    original = httpx.AsyncClient
++    def real_client(*args, **kwargs):
++        assert "verify" not in kwargs
++        started = time.monotonic()
++        client = original(*args, verify=context, **kwargs)
++        record_property("prepared_client_seconds", time.monotonic() - started)
++        return client
++    # Real AsyncClient, real transport, real sockets and real clocks. No method or
++    # deadline is replaced; unscaled production-policy tests below do not use this fixture.
++    monkeypatch.setattr(httpx, "AsyncClient", real_client)
++
++
+ class Server:
+     """A real listening socket: `mode` is ok | silent | slow_headers | slow_body."""
+ 
+@@ -169,7 +197,7 @@ def test_the_shipped_policy():
+ 
+ 
+ @pytest.mark.parametrize("mode", ["silent", "slow_headers", "slow_body"])
+-def test_the_overall_deadline_is_enforced(server, mode):
++def test_the_overall_deadline_is_enforced(server, mode, prepared_network_tls):
+     fake = server(mode, {"status": "COLLECTED"})
+     error, took = timed_failure(lookup(fake.url))
+     assert (error.kind, error.retryable, error.uncertain) == ("TIMEOUT", True, False)
+@@ -177,15 +205,30 @@ def test_the_overall_deadline_is_enforced(server, mode):
+     assert fake.connections == 1
+ 
+ 
+-def test_a_hung_name_lookup_is_cut_off_by_the_connect_timeout_and_by_the_deadline(monkeypatch):
++def test_a_hung_name_lookup_is_cut_off_by_the_connect_timeout_and_by_the_deadline(monkeypatch, prepared_network_tls):
+     real = socket.getaddrinfo
+-    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: time.sleep(3) or real(*a, **k))
+     for connect, deadline in ((0.5, 5.0), (5.0, 0.5)):
+-        error, took = timed_failure(lookup("http://fleet.invalid", deadline=deadline, connect=connect))
+-        assert error.kind == "TIMEOUT" and 0.4 <= took < 1.5, took
+-
+-
+-def test_a_sound_answer_is_returned(server):
++        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
++        def blocked_dns(host, *args, **kwargs):
++            if host not in ("fleet.invalid", b"fleet.invalid"):
++                return real(host, *args, **kwargs)
++            entered.set()
++            try:
++                assert release.wait(5), "DNS fixture was not released"
++                raise socket.gaierror(socket.EAI_NONAME, "controlled resolver released")
++            finally:
++                finished.set()
++        monkeypatch.setattr(socket, "getaddrinfo", blocked_dns)
++        try:
++            error, took = timed_failure(lookup("http://fleet.invalid", deadline=deadline, connect=connect))
++            assert entered.is_set() and not finished.is_set()
++            assert error.kind == "TIMEOUT" and 0.4 <= took < 1.5, took
++        finally:
++            release.set()
++            assert finished.wait(1), "resolver worker did not stop"
++
++
++def test_a_sound_answer_is_returned(server, prepared_network_tls):
+     fake = server("ok", {"status": "COLLECTED"})
+     assert lookup(fake.url).get_status_for_verification("DR-1") == {"status": "COLLECTED"} and fake.connections == 1
+ 
+@@ -207,7 +250,7 @@ def test_only_the_verification_read_gives_up_after_one_attempt():
+ 
+ 
+ @pytest.mark.parametrize("state", STATES)
+-def test_an_expired_lookup_changes_nothing_and_the_redelivery_resolves(client, db, fleet, server, state):
++def test_an_expired_lookup_changes_nothing_and_the_redelivery_resolves(client, db, fleet, server, state, prepared_network_tls):
+     cid = complaint_in(client, db, fleet, state)
+     rid = row(db, cid)["dispatch_request_id"]
+     fake = server("slow_body", {"request_id": rid, "source": "CITIZEN_COMPLAINT", "source_id": cid, "status": "COLLECTED",
+@@ -225,10 +268,31 @@ def test_an_expired_lookup_changes_nothing_and_the_redelivery_resolves(client, d
+     resolved_once(db, cid)
+ 
+ 
+-def test_the_truck_refresh_of_an_in_progress_report_uses_the_same_bound(client, db, fleet, server):
++def test_the_truck_refresh_of_an_in_progress_report_uses_the_same_bound(client, db, fleet, server, prepared_network_tls):
+     cid = assigned(client)
+     fake = server("silent")
+     app.dependency_overrides[get_dispatch_client] = lambda: lookup(fake.url)
+     started = time.monotonic()
+     assert callback(client, db, cid, "IN_PROGRESS").status_code == 200           # as before: the refresh is best effort
+     assert time.monotonic() - started < 2.5 and fake.connections == 1
++
++
++def test_unscaled_production_policy_returns_a_real_answer_including_ssl_setup(server, record_property):
++    fake = server("ok", {"status": "COLLECTED"})
++    dispatcher = HttpDispatchClient(fake.url, "key")
++    started = time.monotonic()
++    assert dispatcher.get_status_for_verification("DR-1") == {"status": "COLLECTED"}
++    took = time.monotonic() - started
++    record_property("production_healthy_seconds", took)
++    assert took < 10 and fake.connections == 1
++    assert (dispatcher.verification_connect_timeout, dispatcher.verification_deadline) == (3, 10)
++
++
++def test_unscaled_production_deadline_cancels_a_real_trickling_body(server, record_property):
++    fake = server("slow_body", {"status": "COLLECTED", "padding": "x" * 200})
++    dispatcher = HttpDispatchClient(fake.url, "key")
++    error, took = timed_failure(dispatcher)
++    record_property("production_deadline_seconds", took)
++    assert (error.kind, error.retryable, error.uncertain) == ("TIMEOUT", True, False)
++    assert 9.9 <= took < 11, took
++    assert fake.connections == 1
+diff --git a/frontend/tests/browser/member3/e2e.mjs b/frontend/tests/browser/member3/e2e.mjs
+index d0a5b3e437848c8a5d0323d3ec5b09053a880e0d..401a59c394187665207783ca2d7bca7b56aa8002 100644
+--- a/frontend/tests/browser/member3/e2e.mjs
++++ b/frontend/tests/browser/member3/e2e.mjs
+@@ -14,6 +14,20 @@ const check = (name, ok, extra = '') => { results.push({ name, ok: !!ok }); cons
+ const proc = await launch(PORT)
+ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+ let p
++const captureFailure = async (label, details = {}) => {
++  const evidence = { label, ...details }
++  const bounded = async (work) => {
++    let timer
++    try { return await Promise.race([work, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('evidence timeout')), 5000) })]) }
++    finally { clearTimeout(timer) }
++  }
++  try {
++    evidence.page = await bounded(p.eval('({ url: location.href, text: document.body.innerText })'))
++    evidence.console = p.logs
++    await bounded(p.shot(`${dir}/m3_${label}.png`, false))
++  } catch (error) { evidence.captureError = error.message }
++  fs.writeFileSync(`${dir}/m3_${label}.json`, JSON.stringify(evidence, null, 2))
++}
+ const visit = async (path, as, width = 390) => { if (p) await p.close(); p = await open(`${BASE}${path}${as ? (path.includes("?") ? "&" : "?") + "as=" + as : ""}`, PORT); await p.emulate(width); await p.go(`${BASE}${path}${as ? (path.includes('?') ? '&' : '?') + 'as=' + as : ''}`); await p.sleep(1200) }
+ const text = () => p.eval('document.body.innerText')
+ const until = async (fn, ms = 6000) => { const end = Date.now() + ms; while (Date.now() < end) { try { if (await fn()) return true } catch {} await sleep(250) } return false }
+@@ -104,8 +118,18 @@ try {
+   await fillByLabel('Officer note', 'Private remark for officers only')
+   await click('^Start review$'); await until(async () => /Under review/i.test(await text()) && !/Start review/.test(await text()))
+   check('the officer can move the incident to under review', /Under review/i.test(await text()), (await text()).slice(0, 300))
+-  await visit(incUrl, 'asha'); t = await text()
+-  check('the reporter sees the status but not the officer private note', /Under review/i.test(t) && !/Private remark/.test(t), t.slice(0, 300))
++  await visit(incUrl, 'asha')
++  // Wait for this incident's data, never for the private remark to disappear.
++  // A loaded page containing that remark must fail the original privacy predicate.
++  const incidentLoaded = await until(async () => {
++    const content = await text()
++    return content.includes(inc) && /Under review/i.test(content) && /sealed box/i.test(content) && !/Loading…/.test(content)
++  }, 8000)
++  t = await text()
++  if (!incidentLoaded || !(/Under review/i.test(t) && !/Private remark/.test(t))) {
++    await captureFailure('incident_privacy', { incident: inc, incidentLoaded })
++  }
++  check('the reporter sees the status but not the officer private note', incidentLoaded && /Under review/i.test(t) && !/Private remark/.test(t), t.slice(0, 300))
+ 
+   // ---- session ended on the server: 401 with a browser that still holds a session
+   await visit('/', 'revoked')
+@@ -121,7 +145,7 @@ try {
+   const sweep = [['asha', ['/', '/complaints', '/complaints/new', '/incidents', '/incidents/new', '/notifications', '/profile']], ['admin', ['/', '/admin/complaints', '/notifications', '/profile']], ['officer', ['/', '/admin/incidents']]]
+   for (const [who, paths] of sweep) for (const path of paths) { await visit(path, who); const o = await overflow(); const e = errorsOf(); check(`${who} ${path}: loads at 390px without overflow or console errors`, o <= 1 && e.length === 0 && (await text()).length > 40, `overflow=${o} errors=${e.join(' | ')}`) }
+   await visit('/complaints', 'asha'); await p.shot(dir + '/m3_complaints_390.png', false)
+-} catch (e) { console.log('SCRIPT ERROR', e.message); check('script ran to the end', false, e.message) }
++} catch (e) { await captureFailure('script_error', { error: e.message }); console.log('SCRIPT ERROR', e.message); check('script ran to the end', false, e.message) }
+ console.log(`\nRESULT ${results.filter((r) => r.ok).length}/${results.length}`)
+ if (p) await p.close()
+ await proc.stop()
+diff --git a/frontend/tests/browser/run.mjs b/frontend/tests/browser/run.mjs
+index 7b1855a9f3cf79d80880356a1112abeee2b07ac2..ff055ff50ce2c0b60af86b2fd3f03baea186e630 100644
+--- a/frontend/tests/browser/run.mjs
++++ b/frontend/tests/browser/run.mjs
+@@ -4,7 +4,7 @@
+ // through Vite with src/lib/supabase REPLACED BY A STUB, (3) headless Chrome that can only reach 127.0.0.1. Then it runs the suite's checks and stops
+ // everything it started. Nothing here can reach a hosted Supabase/Vercel project: see README.md "Safety".
+ import { spawn, spawnSync } from 'node:child_process'
+-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
++import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+ import { createServer } from 'node:net'
+ import { tmpdir } from 'node:os'
+ import { dirname, join, resolve } from 'node:path'
+@@ -49,8 +49,9 @@ for (const d of [emptyEnvDir, artifacts, emptyCwd]) spawnSync(process.execPath,
+ const [apiPort, webPort, cdpPort] = [await freePort(), await freePort(), await freePort()]
+ const api = `http://127.0.0.1:${apiPort}`; const web = `http://127.0.0.1:${webPort}`
+ const children = []
++let retainScratch = false
+ const start = (label, cmd, args, opts) => { const c = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32', ...opts }); c.label = label; children.push(c); c.stdout.on('data', (d) => { if (process.env.HARNESS_VERBOSE) process.stdout.write(`[${label}] ${d}`) }); c.stderr.on('data', (d) => { if (process.env.HARNESS_VERBOSE) process.stderr.write(`[${label}] ${d}`) }); return c }
+-const cleanup = () => { for (const c of children.reverse()) stopTree(c); try { rmSync(scratch, { recursive: true, force: true }) } catch { /* temp */ } }
++const cleanup = () => { for (const c of children.reverse()) stopTree(c); if (!retainScratch) { try { rmSync(scratch, { recursive: true, force: true }) } catch { /* temp */ } } }
+ process.on('SIGINT', () => { cleanup(); process.exit(130) })
+ process.on('SIGTERM', () => { cleanup(); process.exit(143) })
+ 
+@@ -77,6 +78,12 @@ try {
+ } catch (error) {
+   console.error('browser harness failed:', error.message)
+ } finally {
++  if (exitCode !== 0 && existsSync(artifacts)) {
++    // Keep failure evidence inside this test repository before removing owned temp files.
++    const evidence = join(repo, '.browser-test-failures', `${suiteName}-${Date.now()}`)
++    try { mkdirSync(evidence, { recursive: true }); cpSync(artifacts, evidence, { recursive: true }); console.error(`Failure evidence retained: ${evidence}`) }
++    catch (error) { retainScratch = true; console.error('Could not copy browser failure evidence:', error.code, `Original evidence retained: ${scratch}`) }
++  }
+   cleanup()
+ }
+ process.exit(exitCode)

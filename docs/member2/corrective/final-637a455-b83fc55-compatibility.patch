@@ -1,0 +1,193 @@
+diff --git a/backend/tests/test_fleet_member3_contract.py b/backend/tests/test_fleet_member3_contract.py
+index 0d62a3739a32d0007672bca367aad01833ef1145..8bfe3ca02ce87b186001158b37fb81327672ae00 100644
+--- a/backend/tests/test_fleet_member3_contract.py
++++ b/backend/tests/test_fleet_member3_contract.py
+@@ -71,6 +71,8 @@
+ 
+     def __init__(self):
+         self.recommend_calls, self.approve_calls, self.approve_args = [], [], []
++        self.request_status, self.assignment_status = "PENDING_APPROVAL", None
++        self.open_follow_ups = 0
+ 
+     def request_recommendation(self, payload):
+         self.recommend_calls.append(payload)
+@@ -82,16 +84,32 @@
+         return response.model_dump(mode="json")
+ 
+     def approve(self, request_id, truck_id=None, recommendation_version=None):     # Member 3's client signature since aa57d35 (M3-R2/R1)
++        assert request_id == "DR-5001"
++        self.request_status, self.assignment_status = "ASSIGNED", "ASSIGNED"
+         self.approve_calls.append(request_id)
+         self.approve_args.append({"truck_id": truck_id, "recommendation_version": recommendation_version})
+         return {"request_id": request_id, "status": "ASSIGNED"}
+ 
+     def get_status(self, request_id):
+-        """What their GET /api/dispatch/requests/{id} answers for a collected request with no leftover (migration 010 read model)."""
++        assert request_id == "DR-5001", "unknown request identity"
+         sent = self.recommend_calls[-1]
+-        return {"request_id": request_id, "status": "COLLECTED" if self.approve_calls else "PENDING_APPROVAL", "source": sent["source"],
+-                "source_id": sent["source_id"], "reference": sent.get("reference"), "truck_id": "TR-002",
+-                "assignment_status": "COMPLETED" if self.approve_calls else None, "open_follow_ups": 0, "cancelled_follow_ups": 0}
++        return {"request_id": request_id, "status": self.request_status,
++                "assignment_status": self.assignment_status, "truck_id": "TR-002" if self.assignment_status else None, "source": sent["source"], "source_id": sent["source_id"],
++                "reference": sent.get("reference"), "open_follow_ups": self.open_follow_ups, "cancelled_follow_ups": 0}
++
++    def transition(self, status):
++        allowed = {"ASSIGNED": {"ACCEPTED", "EN_ROUTE"}, "ACCEPTED": {"EN_ROUTE"}, "EN_ROUTE": {"ARRIVED"}}
++        if status not in allowed.get(self.assignment_status, set()):
++            raise ValueError("invalid assignment transition")
++        self.assignment_status = status
++        if status in {"EN_ROUTE", "ARRIVED"}:
++            self.request_status = "IN_PROGRESS"
++
++    def complete(self, *, open_follow_ups=0):
++        if self.assignment_status != "ARRIVED":
++            raise ValueError("completion requires ARRIVED")
++        self.assignment_status, self.request_status = "COMPLETED", "COLLECTED"
++        self.open_follow_ups = open_follow_ups
+ 
+ 
+ @pytest.fixture
+@@ -134,7 +152,12 @@
+     callback = lambda status: client.post(  # noqa: E731
+         "/api/integrations/collection-status", headers={"X-Integration-Key": INTEGRATION_KEY},
+         json=member3.build_collection_status(cid, "DR-5001", status))
++    assert dispatcher.get_status("DR-5001")["status"] == "ASSIGNED"
++    dispatcher.transition("ACCEPTED")
++    dispatcher.transition("EN_ROUTE")
+     assert callback("IN_PROGRESS").json() == {"status": "IN_PROGRESS"}
++    dispatcher.transition("ARRIVED")
++    dispatcher.complete()
+     assert callback("COLLECTED").json() == {"status": "RESOLVED"}
+     assert callback("COLLECTED").status_code == 200                                  # idempotent on their side
+     final = client.get(f"/api/complaints/{cid}", headers=auth("asha")).json()
+@@ -154,3 +177,21 @@
+     response = client.post("/api/integrations/collection-status", headers={"X-Integration-Key": INTEGRATION_KEY},
+                            json=member3.build_collection_status(cid, "DR-5001", "IN_PROGRESS"))
+     assert response.status_code == 409                                         # VERIFIED -> IN_PROGRESS is illegal for them
++
++
++def test_recording_fleet_rejects_premature_completion_and_skipped_transitions():
++    fleet = RecordingDispatcher()
++    fleet.recommend_calls.append({"source": "CITIZEN_COMPLAINT", "source_id": "complaint-1"})
++    fleet.approve("DR-5001")
++    assert fleet.get_status("DR-5001")["status"] == "ASSIGNED"
++    with pytest.raises(ValueError, match="requires ARRIVED"):
++        fleet.complete()
++    with pytest.raises(ValueError, match="invalid assignment"):
++        fleet.transition("ARRIVED")
++    for state in ["ACCEPTED", "EN_ROUTE", "ARRIVED"]:
++        fleet.transition(state)
++    fleet.complete(open_follow_ups=1)
++    result = fleet.get_status("DR-5001")
++    assert result["status"] == "COLLECTED" and result["open_follow_ups"] == 1
++    with pytest.raises(AssertionError, match="unknown request"):
++        fleet.get_status("DR-9999")
+diff --git a/backend/tests/test_fleet_member3_engine_bridge.py b/backend/tests/test_fleet_member3_engine_bridge.py
+index 811827089f2f775309f600d9aadcab4765c384dc..9f301fa235966e862624112ea101a6b55eeab530 100644
+--- a/backend/tests/test_fleet_member3_engine_bridge.py
++++ b/backend/tests/test_fleet_member3_engine_bridge.py
+@@ -1,7 +1,6 @@
+ """Member 3's REAL code against Member 2's REAL Phase 3 routes (read-only use of their modules):
+ a real recommendation flows into their complaint, their body-less approve reserves the quoted truck,
+ and our callback sender talks to THEIR callback route (409 before approval is retried, never 'delivered')."""
+-import importlib
+ import uuid
+ 
+ import pytest
+@@ -15,10 +14,6 @@
+ from tests.test_fleet_operations_api import M3_KEY, client, key, sdb  # noqa: F401 (fixtures)
+ 
+ CALLBACK_KEY = "callback-key-for-tests"
+-
+-# The finalized contract (migration 010) reports follow-up counts. An older copy of their fleet service does not, so it cannot confirm
+-# that a collection is complete and the complaint must stay open.
+-FLEET_REPORTS_FOLLOW_UPS = hasattr(importlib.import_module("app.fleet.repository"), "follow_up_counts")
+ 
+ 
+ @pytest.fixture
+@@ -54,9 +49,10 @@
+                                                     "truck": {"truck_id": "TR-002"}, "assignment": {"id": str(uuid.uuid4()), "reserved_kg": 180}})
+             response = client.post(f"/api/dispatch/requests/{request_id}/approve", json=body or None, headers=key(M3_KEY))
+             assert response.status_code == 200, response.text
++            created[0]["status"] = "ASSIGNED"  # scripted approval must update the authoritative read model too
+             return response.json()
+ 
+-        def get_status(self, request_id):                                               # their real GET route, as our HttpDispatchClient reads it
++        def get_status(self, request_id):                                               # her real GET route, as their HttpDispatchClient reads it
+             response = client.get(f"/api/dispatch/requests/{request_id}", headers=key(M3_KEY))
+             assert response.status_code == 200, response.text
+             return response.json()
+@@ -126,6 +122,7 @@
+ 
+     # 2. after their approval the same state is accepted (200) and acknowledged by compare-and-clear
+     assert client.post(f"/api/complaints/{cid}/dispatch/approve", headers=auth("admin")).status_code == 200
++    row["status"] = "IN_PROGRESS"  # driver has started; approval alone never completes the request
+     second = deliver_pending(sdb, send, cfg, ignore_backoff=True)
+     assert (second["delivered"], second["retry"]) == (1, 0)
+     ack = [p for n, p in sdb.calls if n == "fleet_ack_callback"][-1]
+@@ -133,15 +130,12 @@
+     assert client.get(f"/api/complaints/{cid}", headers=auth("asha")).json()["status"] == "IN_PROGRESS"
+ 
+     # 3. COLLECTED resolves the complaint with OUR fixed template as the citizen-visible note
+-    row.update(callback_pending="COLLECTED", callback_attempts=0, status="COLLECTED")   # their completion: request and assignment together
++    row.update(status="COLLECTED", callback_pending="COLLECTED", callback_attempts=0)
+     sdb.rows("fleet_assignments").append({"id": "done-a", "request_id": row["id"], "truck_id": "t-TR-002", "status": "COMPLETED",
+                                           "reserved_kg": 180, "assigned_at": "2026-12-20T09:00:00+00:00"})
+     third = deliver_pending(sdb, send, cfg, ignore_backoff=True)
++    assert third["delivered"] == 1
+     body = client.get(f"/api/complaints/{cid}", headers=auth("asha")).json()
+-    if not FLEET_REPORTS_FOLLOW_UPS:
+-        assert (third["delivered"], body["status"]) == (0, "IN_PROGRESS")
+-        return
+-    assert third["delivered"] == 1
+     assert body["status"] == "RESOLVED"
+     assert "The waste has been collected." in str(body)
+ 
+diff --git a/backend/tests/test_fleet_phase6c_integration.py b/backend/tests/test_fleet_phase6c_integration.py
+index d45193731c923992f1457a884a057d3393080cc8..2ceee901462bf7bb59754c84b9923380992cac37 100644
+--- a/backend/tests/test_fleet_phase6c_integration.py
++++ b/backend/tests/test_fleet_phase6c_integration.py
+@@ -15,6 +15,7 @@
+ from app.smartbins import clock, cycles, dispatcher  # noqa: E402
+ from app.smartbins import collection as rules  # noqa: E402
+ from tests.test_fleet_operations_api import M1_KEY, M3_KEY, _default_save_recommendation, client, key, put_request, sdb  # noqa: E402,F401
++from tests.bins_fakes import auto_rearm  # noqa: E402,F401  (fixture)
+ from tests.test_smartbins_real_fleet_routes import BIN, new_cycle, real, script_create  # noqa: E402,F401
+ 
+ THRESHOLDS = {"collect_weight_percent": 90, "collect_fill_percent": 90, "rearm_weight_percent": 70, "rearm_fill_percent": 70,
+@@ -95,7 +96,7 @@
+ 
+ 
+ # ================================================================ rearm, next cycle, duplicates
+-def test_after_a_confirmed_empty_bin_the_next_cycle_gets_its_own_key_and_a_fresh_post(real, bin_state):
++def test_after_a_confirmed_empty_bin_the_next_cycle_gets_its_own_key_and_a_fresh_post(real, bin_state, auto_rearm):
+     drive_to_collected(real, bin_state)
+     real.tick.advance(900)
+     bin_state(2.0)                                                                      # a low reading re-arms cycle 1
+@@ -113,20 +114,18 @@
+     assert bin_state(9.6)["action"] == "not_rearmed" and len(stored(real)) == 1
+ 
+ 
+-def test_member_1_re_arms_and_opens_a_new_cycle_while_the_leftover_is_open_but_the_fleet_now_refuses_it_and_member_1s_current_sender_parks_it(real, bin_state):
+-    """The duplicate the follow-up fields exist to prevent. Migration 010 makes the FLEET refuse it transactionally (FOLLOW_UP_OPEN, 409, proven on
+-    the real SQL in supabase/tests/fleet_smart_bin_010.test.mjs and scripted here exactly as that SQL answers). Member 1's re-arm still does not read
+-    the counts, and its sender classifies an unknown business 409 as PERMANENT: the cycle is parked FAILED at attempt 1. REQUIRED MEMBER 1 CHANGE
+-    (docs/member2/INTEGRATION_HANDOFF.md): treat FOLLOW_UP_OPEN as a temporary blocked condition (wait, do not count an attempt, do not park)."""
++def test_member_1_re_arms_and_opens_a_new_cycle_while_the_leftover_is_open_but_the_fleet_now_refuses_it_and_member_1s_sender_holds_it(real, bin_state, auto_rearm):
++    """Optional auto-rearm may propose a new cycle while a descendant is open. The real fleet refuses it and the
++    corrected sender retains its frozen identity in a durable hold without consuming ordinary attempts."""
+     request = drive_to_collected(real, bin_state)
+     children(real, request, "OPEN")
+     real.tick.advance(900); bin_state(2.0)                    # the bin reads empty (the leftover is in the truck's backlog, not in the bin)
+     real.tick.advance(900)
+     assert bin_state(9.4)["action"] == "created"              # Member 1 opens cycle 2
+     real.sdb.script("fleet_create_request", {"ok": False, "code": "FOLLOW_UP_OPEN", "message": "blocked", "extra": {"reason": "OPEN_FOLLOW_UP", "open_follow_ups": 1}})
+-    assert dispatcher.send_one(real.db, real.client, stored(real)[1], real.tick.now()) == "failed"       # CURRENT Member 1 behaviour (to be corrected)
++    assert dispatcher.send_one(real.db, real.client, stored(real)[1], real.tick.now()) == "held"          # corrected: a temporary hold, not a park
+     cycle2 = stored(real)[1]
+-    assert (cycle2["state"], cycle2["attempts"], cycle2["fleet_request_id"]) == ("FAILED", 1, None)
++    assert (cycle2["state"], cycle2["attempts"], cycle2["fleet_request_id"], cycle2["follow_up_checks"]) == ("PENDING_SEND", 0, None, 1)
+     assert real.client.get_status("DR-5001")["open_follow_ups"] == 1                    # the signal to wait is available to Member 1 today
+ 
+ 

@@ -299,4 +299,4 @@ for (const t of [admin, driver, citizen]) {
   check(`no JavaScript errors in the ${t.label} console`, relevant.length === 0, relevant.slice(0, 3).join(' | '))
 }
 console.log(`TOTAL ${results.length} checks, ${results.filter((r) => !r[1]).length} failed`)
-ws.close(); process.exit(0)
+ws.close(); process.exit(results.some((result) => !result[1]) ? 1 : 0)
