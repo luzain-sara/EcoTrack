@@ -74,6 +74,11 @@ Pick two of these:
   (it needs `E2E_PASSWORD`, and a clean database because of the spam limits).
 - Show that the browser holds only the public key: in DevTools → Network, every data call goes to
   `localhost:8000/api/...`, none to `/rest/v1/complaints`.
+- Run the generated permission check: `cd backend && python -m pytest tests/test_authorization_matrix.py -q`
+  (88 cases: every route, with no token, a forged token, a citizen, a driver, an ordinary admin and an officer).
+- Do **not** stage "session expired" live. The browser behaviour (a rejected login sends you to the login
+  page with "Your session has ended") was checked with a stand-in session, not with the real Supabase project.
+  If asked, say that and show `frontend/tests/session.test.mjs`.
 
 ## If something goes wrong on stage
 | Symptom | Quick answer |
@@ -88,6 +93,14 @@ Pick two of these:
 "Not yet. Members 1 and 2 have not pushed their modules. Their parts are mock adapters that are
 labelled MOCK DATA on screen. The contracts are in `docs/API.md` and `docs/INTEGRATION_GUIDE.md`,
 and switching to the real services needs only two environment variables."
+
+**Update 2026-12-23:** both teammates have pushed since (`feature/truck-dispatch`, and Member 1's
+backend on `feature/member1-backend`). The three modules were run together **locally only** (in process and
+against fakes), with the integration URLs left empty. Nothing was run on the shared project: migrations
+005 and 006 (the dispatch ones) are not applied there, so the real dispatch path is unproven end to end.
+See `docs/MEMBER3_TRACEABILITY.md`.
+
+**Update 2026-12-24:** Member 2's contract is finalized (migration 010) and partial collection is handled: a complaint with leftover work is not marked Resolved. This is verified locally only; nothing new has been applied to the shared project.
 
 ## Reset after the demo
 Only do this while no teammate has rows in these tables (the project was empty on 2026-12-19).

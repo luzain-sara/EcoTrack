@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { endSessionOn401 } from './session'
 import { supabase } from './supabase'
 
 export const api = axios.create({
@@ -12,6 +13,16 @@ api.interceptors.request.use(async (config) => {
   if (data.session) config.headers.Authorization = `Bearer ${data.session.access_token}`
   return config
 })
+
+// The server no longer accepts this login (signed out elsewhere, account removed): go back to the login page
+// instead of leaving every screen showing an error. The caller still gets the original error.
+api.interceptors.response.use(
+  (response) => response,
+  async (error) => {
+    await endSessionOn401(error, supabase)
+    return Promise.reject(error)
+  },
+)
 
 const BAD_LINK = 'This link is not valid. Go back and open the item from your list.'
 

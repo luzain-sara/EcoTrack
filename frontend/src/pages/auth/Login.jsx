@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Link, Navigate, useLocation } from 'react-router-dom'
 import { Alert } from '../../components/ui'
 import { useAuth } from '../../context/auth'
+import { SESSION_ENDED_MESSAGE, takeSessionEndedNotice } from '../../lib/session'
 import { supabase } from '../../lib/supabase'
 import AuthShell from './AuthShell'
 
@@ -10,7 +11,7 @@ export default function Login() {
   const location = useLocation()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [error, setError] = useState('')
+  const [error, setError] = useState(() => (takeSessionEndedNotice() ? SESSION_ENDED_MESSAGE : ''))
   const [busy, setBusy] = useState(false)
 
   if (session) return <Navigate to={location.state?.from || '/'} replace />

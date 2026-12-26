@@ -756,3 +756,140 @@ git commit -m "Merge Member 1 b83fc55 with reviewed integration safety tests"
 ```
 
 **STOPPED with MERGE_HEAD b83fc55 and HEAD d31cbb7.** Wait for the operator's manual intermediate commit. Do not start the separately controlled Member 3 merge in this task. After that checkpoint and explicit continuation, merge only exact 637a455, reinspect the deferred stabilization hunks and overlaps, then repeat the full final-tree matrix and preserve all documented live-enablement gates.
+
+
+## Phase 6D.2B - final controlled Member 3 integration - 2026-12-26
+
+**LOCAL INTEGRATION READY WITH ACCEPTED LIMITATIONS. Final merge staged and UNCOMMITTED; STOP for operator review and manual commit.** All mandatory corrective entries are resolved, and the full acceptance matrix was executed on the actual combined working tree. The separate failing metadata diagnostic remains an owner follow-up. This is not hosted deployment or live-enablement approval. Earlier report sections and all original corrective artifacts remain preserved; this section supersedes their historical next-step merge instructions.
+
+### Exact checkpoint, ancestry and recovery
+
+- Branch: `feature/truck-dispatch`; HEAD remains `6463b400cdd9041d4cf5e7638cb7ba3bb567cf84`, the operator's Member 1 merge.
+- Its exact parents remain `d31cbb7306d4a572ea6f14e7a3b777723a6ce584` and `b83fc55e6623372a4f547b1aad03cc7b856ab7da`, in that order.
+- MERGE_HEAD: exact authorized Member 3 `637a455810aea74bfc34463c22d5b0b0c6e71e93`; no newer tips fetched or substituted.
+- New recovery `recovery/pre-member3-637a455-6463b40-20261226` points to `6463b400cdd9041d4cf5e7638cb7ba3bb567cf84`.
+- Preserved recovery `recovery/pre-member1-b83fc55-d31cbb7-20261226` points to `d31cbb7306d4a572ea6f14e7a3b777723a6ce584`.
+- Preserved recovery `recovery/pre-final-integration-58db937-20261224` points to `58db93788edf94ba71f8b20af0606bc3ca8548ff`.
+
+Preflight verified exact HEAD/parents, clean tracked tree, no MERGE_HEAD, exact incoming commit and non-ancestor result, both previous recoveries, timeout20 and all four URLs disabled. After creating the new recovery, ran `git merge --no-commit --no-ff 637a455810aea74bfc34463c22d5b0b0c6e71e93`. Exit1 was the expected conflict stop; no commit was made.
+
+### Four individually resolved conflicts
+
+1. `frontend/package.json`: complete duplicate-free union of eight frontend test files (the existing seven plus Member 3 session tests). Existing approved Member 1 lucide-react/recharts dependencies and every dependency version remain unchanged; incoming dependencies are a matching subset. No lockfile change or dependency installation.
+2. `docs/INTEGRATION_GUIDE.md`: retained both the Member 1 SMART_BIN integration section and Member 3 finalized fleet-contract alignment section, including their existing warnings and timeout advice.
+3. `backend/tests/test_verification_lookup.py`: incoming content is exactly the uncorrected b83fc55 version after line-ending normalization. Reviewed the difference and preserved the already-tested TLS preparation, event-synchronized DNS and unscaled policy tests from the Member 1 merge; no incoming correction was discarded.
+4. `frontend/tests/browser/run.mjs`: incoming content likewise matches the original pre-correction version. Preserved the previously reviewed failure-evidence retention and copy-failure handling. These last two resolutions have no net staged diff from HEAD because their correct contents were already committed there.
+
+No blanket ours/theirs resolution was used. SQL package auto-merge preserves the complete 17-entry list from the first merge. Migrations 001-011 are unchanged from HEAD, as are Member 2 fleet code, smart-bin code, hardware/firmware, verification scripts and all committed corrective artifacts. Every staged application/frontend production change is exact authorized Member 3 content; no additional production fix was introduced.
+
+### Complete final corrective ledger
+
+| Status | Artifact / exact target | Preserved behavior |
+|---|---|---|
+| Already present, verified unchanged | `final-637a455-b83fc55-compatibility.patch` -> `backend/tests/test_fleet_member3_contract.py` | Approval ASSIGNED, real lifecycle transitions, ARRIVED-gated completion, stable request/truck identity and premature-completion regression. |
+| Already present, verified unchanged | Same patch -> `backend/tests/test_fleet_member3_engine_bridge.py` | Real scoped production GET bridge, explicit driver transitions, completed-assignment row, unconditional completion assertion. |
+| Already present, verified unchanged | Same patch -> `backend/tests/test_fleet_phase6c_integration.py` | Explicit rearm fixture, durable open-follow-up hold with zero attempts/no adoption and meaningful check count. |
+| Already present, verified unchanged | `migration011-permission.corrected.patch` -> `supabase/tests/realpg/check_011_populated.mjs` | Intended restricted role, exact 42501 only, forbidden UPDATE success fails, unrelated error fails, protected rows unchanged, authorized service_role works. Equals corrected inspection copy. |
+| Already present; conflicts resolved by preserving reviewed contents | `final-acceptance-stabilization.patch` -> `backend/tests/test_verification_lookup.py`, `frontend/tests/browser/run.mjs` | Trusted TLS/client preparation without changing original scaled deadline assertions, real unscaled 3/10 policy; browser failure evidence retained. |
+| Applied this phase; check/application exit0 | Same stabilization patch -> `backend/tests/realpg/test_rate_limit_concurrency.py` | Distinct real PostgreSQL sessions, count/insert/recount barriers, old unsafe 12-vs-3 control, corrected natural and coordinated coverage, worker connections released between rounds, infrastructure errors never counted as defect evidence. |
+| Applied this phase; check/application exit0 | Same stabilization patch -> `frontend/tests/browser/member3/e2e.mjs` | Wait for the specific loaded incident; unchanged private-note exclusion predicate; loaded-state/failure evidence retained. |
+| Already present, unchanged | d31cbb7 harness hardening, safety helper/tests and redirected identity journal fixture | 75 safety + 14 identity cases retained in the focused208; no hosted script executed. |
+| Already present, unchanged | Original seven stale-completion and four authoritative contradiction regressions | Both actual test files still match committed corrective artifacts; no new skips, xfails or weakened assertions. |
+
+All eight corrected targets match accepted final scratch contents after newline normalization. **Mandatory deferred entries: none.** No new semantic adaptation was necessary for the two final hunks. The four conflict resolutions above and package-union handling are the only merge adaptations. Six previously applied corrections were not blindly duplicated.
+
+### Actual combined-tree verification and differences from the reference
+
+All mandatory positive tests ran against the actual repository source, not the earlier composed scratch tree. Retained a SHA-256 manifest of all 379 tracked working files before execution; after verification, executable source identity is unchanged. Only the three report appends differ afterward. Backend pytest reports the actual `EcoTrack/backend` root; Node commands use actual frontend/SQL paths. Process-only guards redirect Pydantic dotenv loading to an absent owned file and reject non-loopback Python sockets; actual environment configuration is untouched. Frontend SSR tests override public variables with empty values and disable Node experimental webstorage. The configured build imports the actual Vite config with an empty test envDir and placeholder public values. Browser harnesses use the actual API/frontend with explicit in-memory database/auth/Supabase stubs, fresh profiles and loopback-only networking. No new dependencies were installed: existing approved Node dependencies and isolated psycopg were reused through ignored junctions.
+
+| Check actually executed | Actual result | Process exit |
+|---|---|---|
+| Complete actual backend pytest | **2,364 passed, 29 skipped**, zero failures/errors | 0 |
+| Focused original 7+4, compatibility/lifecycle, callback/recovery, harness/identity set | **208 passed**, no skips | 0 |
+| Focused lookup deadlines, healthy redelivery and real unscaled policy | **64 passed**, no skips | 0 |
+| Complete numbered-migration SQL scope, including existing-data/rerun/RLS/service-role regressions | **617 passed**, zero failures/skips | 0 |
+| Complete frontend tests | **291 passed**, zero failures/skips | 0 |
+| Lint including enumerated JS/JSX/MJS with `--no-ignore` | Clean | 0 |
+| Configured production build | Built; existing >500 kB chunk warning retained | 0 |
+| Member 1 browser workflow | **19/19** | 0 |
+| Member 3 browser workflow | **37/37**, loaded incident privacy predicate retained | 0 |
+| Corrected migration 011 populated-data/permissions, private PostgreSQL17.12 | **12 checks**; restricted roles/unchanged rows/service_role work; both permission negative controls passed | 0 |
+| Member 1/3 numbered real-PostgreSQL acceptance, three fresh independent PostgreSQL17.12 clusters | **11 passed, 2 deselected in EACH of three runs** | 0 each |
+| Migration 010 concurrency, full reviewed numbered chain through011 on private PostgreSQL16.16 | **10 scenarios, 9 observed lock waits**, all capacity checks empty; cluster stopped | 0 |
+| Final staged source/document whitespace check | Clean, including full staged diff | 0 |
+
+There is **no test-count difference** from the accepted final scratch reference: backend2364/29, SQL617, frontend291, browsers19/37 and PostgreSQL11x3 all match from actual execution. Independent comparison of every corresponding tracked backend/frontend-source/frontend-test/hardware/SQL file with that reference found no normalized content difference. Local performance/scheduling differs; counts were not forced and assertions were not changed. The dedicated unscaled timing run measured about1.792s for a healthy answer including SSL preparation and10.007s for the slow-body deadline. These are local host measurements, not a hosted end-to-end latency claim.
+
+The 29 inherited backend skips are13 opt-in PostgreSQL tests,8 legacy/additive assignment/truck-shape variants and8 missing-C++-compiler firmware-output cases. The separately run PostgreSQL suite executes11 of those13; the other two remain explicitly OUT OF SCOPE because the optional unnumbered reading-identity proposal is not applied: `tests/realpg/test_ingest_concurrency.py::test_identical_retries_with_a_reading_id_are_stored_exactly_once` and `tests/realpg/test_ingest_concurrency.py::test_two_bins_with_the_same_id_string_never_collide_under_load`. The proposal-only SQL file `smart_bin_reading_identity.test.mjs` (28 cases) remains in the package list for preservation but was excluded from this numbered-migration acceptance. Neither the two cases nor the28 proposal tests are claimed as passed. No proposal was applied; no skip was added.
+
+Every real-PostgreSQL run used local stand-ins for Supabase built-ins and this exact migration order: **001-004 -> 006 -> 007 -> 005 -> 008 -> 009 -> 010 -> 011**. No hosted database/schema/data/grant or fixture was inspected or modified.
+
+### Negative controls and the preserved failing diagnostic
+
+| Control actually executed | Observed evidence | Exit / interpretation |
+|---|---|---|
+| Exact old `19cd6a4` callback/reconciliation implementation in disposable copy | Original seven regressions **7 failed** | 1 expected; mutation wrapper0 |
+| Exact old `7b53db2` authoritative parser/reconciliation implementation in disposable copy | Original four contradiction regressions **4 failed** | 1 expected; mutation wrapper0 |
+| Immediate-COLLECTED/completed fixture mutation in disposable copy | Premature-completion lifecycle regression **1 failed**, COLLECTED vs ASSIGNED | 1 expected; mutation wrapper0 |
+| Permission harness intentionally grants anon UPDATE and temporarily disables RLS inside owned local transaction | Forbidden UPDATE really changes target to2099; permission-check assertion is detected; rollback restores protected rows | Embedded control passed; harness0 |
+| Permission harness unrelated division-by-zero | SQLSTATE22012 rejected as different from42501; rollback preserves rows | Embedded control passed; harness0 |
+| Controlled old rate-limit behavior on real PostgreSQL, each of three runs | Eight rounds each with12 distinct sessions counting zero before all12 inserts commit; **12 stored every round, limit3** | Test passed because unsafe behavior was actually reproduced; suite0 |
+| Corrected rate limit, same controlled interleaving plus natural scheduling | Stored counts never above3; acknowledgements/history/photos consistent; synchronized batches may store0 | All three suites0; availability limitation preserved |
+| Transport, division-by-zero SQL and setup faults in rate-limit control | Each rejected with explicit race-coordination errors and its expected fault marker, not mistaken for unsafe-race success | **1 each**, expected; fault verifier0 |
+| Old unlocked assistance function, fresh private PostgreSQL16 cluster | Actual PostgreSQL deadlock detected; owned cluster stopped | **1 expected**; control wrapper0 |
+| Unchanged metadata-refusal diagnostic in restored disposable copy | HTTP409 COLLECTION_NOT_CONFIRMED, complaint ASSIGNED/resolution snapshot unchanged, TR-002 becomesTR-003, internal note +1 | **1 failed / exit1, known unresolved limitation**; explicitly not a passing acceptance test |
+
+All production mutations were restricted to fresh ignored disposable copies; actual merged production files were never mutated for negative controls. Every mutated file was restored byte-for-byte in finally and compared with the tested-source manifest. The original7+4 test files were not altered. Rate-limit substitution/fault injection is scoped to its test process and private database. The metadata diagnostic source remains unchanged under corrective/ and outside the mandatory collected suite; its failure is preserved, not hidden by a changed expectation.
+
+### Commands and retained local evidence
+
+From the repository root, `venv/Scripts/python.exe venv/final-merge-6463b40-637a455-20261226/backend_checks.py` runs actual-tree `run_tests.py -q -rs -o junit_family=xunit1 --junitxml=<owned-output>` for full backend, focused208 and timing64. Focused nodes are the original seven/four, `test_fleet_member3_contract.py`, `test_fleet_member3_engine_bridge.py`, `test_fleet_phase6c_integration.py`, `test_fleet_verification_safety.py`, `test_fleet_smart_bin_identity.py`, `test_fleet_callbacks.py` and `test_fleet_phase6b_recovery.py`; timing selects `test_verification_lookup.py`.
+
+With the same Python prefix and run directory, `node_checks.py` invokes `run_node.py` modes frontend/lint/build/sql/member1/member3/permission. Children are actual `npm run test`, `npm run lint -- --no-ignore <enumerated files>`, `npm run build -- --config <owned config importing real Vite config>`, `node --test-concurrency=1 --liftoff-only --test <all16 numbered files>`, `node tests/browser/run.mjs member1|member3`, and `node check_011_populated.mjs`. `pg_checks.py` runs `node run.mjs -- --deselect=<two exact proposal nodes above>` three times, then three fault modes. `m2_checks.py` runs `m2_010_realpg_check.py` with PostgreSQL16 binaries and an in-memory chain extension to011, then `--mutate-unlocked-assistance`. `negative_controls.py` runs the exact old revisions and fixture mutation only under negative-tree/. The known metadata diagnostic ran separately through `run_tests.py -q -s tests/test_cross_state_metadata_refusal_review.py` with only its disposable backend selected. Exact child command arrays, cwd, exit and private PostgreSQL port are recorded in result.json, not inferred from tail output.
+
+Evidence, retained ignored under `venv/final-merge-6463b40-637a455-20261226/`: preflight.json, tested-manifest.json, backend/focused/timing.xml and logs/exit.json, timing-properties.json, mode execution logs, stabilization/runs/*/result.json and output.log, realpg-run-1/2/3.log, old-seven.log, old-four.log, premature-completion.log, m2-positive.log, m2-negative.log, metadata-diagnostic.log/exit.json, final-correction-ledger.json, baseline-source-differences.json, staged-paths.txt and final-audit.json. Raw actual credentials and environment files were not copied into test trees or recorded in these reports.
+
+### Readiness, limitations, final staging and manual boundary
+
+No new material security, data-integrity or lifecycle defect was discovered. Ready for the operator's **manual final local integration commit**, with the explicitly accepted limitations still open: Member3 refused-callback metadata/internal-note side effects (owner correction before live approval), exactly synchronized rate-limit over-refusal, production TLS preparation overhead and total hosted receiver latency unverified, optional reading-identity proposal excluded, compiler-dependent firmware skips and physical hardware outstanding. Callback timeout20 supplies configured headroom but proves no hosted timing guarantee. Hosted schema/grants/fixtures, deployed routing, live schedulers/callbacks and actual hardware remain outside this acceptance.
+
+The environment file remains byte-for-byte unchanged; CALLBACK_TIMEOUT_SECONDS=20 and DISPATCH_API_URL, BIN_API_URL, BIN_FLEET_URL and COLLECTION_STATUS_URL remain disabled. All9 preserved ignored verification journals are unchanged. Staged configured-secret scan found no matches; no credentials were displayed, regenerated or staged. All numbered migrations, capacity/reservation/request-identity/assistance-locking safeguards, fleet auth/recovery code, Member1 cycles/rearm and hardware remain protected. No automatic commit, push, main/remote branch change, silent stash, destructive reset/cleanup, hosted access, new dependency install, proposal application or firmware flashing occurred.
+
+Final state: **22 intended staged paths**, no unresolved conflicts, no unstaged tracked edits and no untracked nonignored paths; ignored test outputs, dependency junctions, environments and preserved journals stay outside Git. Relative to the committed Member1 merge, the exact staged paths are:
+
+```text
+backend/app/routers/complaints.py
+backend/app/routers/incidents.py
+backend/app/services/rate_limit.py
+backend/tests/fake_supabase.py
+backend/tests/realpg/test_rate_limit_concurrency.py
+backend/tests/test_authorization_matrix.py
+backend/tests/test_rate_limit_race.py
+docs/DEMO_SCRIPT.md
+docs/INTEGRATION_GUIDE.md
+docs/MEMBER3_TRACEABILITY.md
+docs/VIVA_QA.md
+docs/member2/FINAL_INTEGRATION_REPORT.md
+docs/member2/IMPLEMENTATION_PLAN.md
+docs/member2/INTEGRATION_HANDOFF.md
+frontend/package.json
+frontend/src/lib/api.js
+frontend/src/lib/session.js
+frontend/src/pages/auth/Login.jsx
+frontend/tests/browser/member3/e2e.mjs
+frontend/tests/browser/member3/server.py
+frontend/tests/browser/member3/supabase_stub.js
+frontend/tests/session.test.mjs
+```
+
+The six first-merge test/harness corrections remain in HEAD; this phase adds the two remaining reviewed targets and three Member2 report appends alongside exact incoming Member3 content and the guide/package resolutions. No corrective artifact was overwritten. Both full and nonpatch staged whitespace checks exit0 in this phase; the earlier Member1 patch-context warnings are not newly introduced changes here.
+
+Operator-only review and manual merge commit (not executed):
+
+```powershell
+git status
+git diff --cached --stat
+git commit -m "Merge Member 3 637a455 and complete local integration acceptance"
+```
+
+**STOPPED uncommitted with HEAD6463b40 and MERGE_HEAD637a455.** The operator will review and manually commit. Keep integration URLs disabled. Any hosted readiness/live rehearsal remains a separately authorized phase with the existing owner and deployment gates; no live action follows automatically from this local result.
